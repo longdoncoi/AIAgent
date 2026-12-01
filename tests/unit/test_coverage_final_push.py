@@ -557,15 +557,21 @@ def test_redis_saver_remaining_lines():
 
     # Lines 200-201: put raises in redis client
     mock_sync_err = MagicMock()
-    mock_sync_err.set.side_effect = RuntimeError("Redis set fail")
+    mock_sync_pipe_err = MagicMock()
+    mock_sync_pipe_err.execute.side_effect = RuntimeError("Redis set fail")
+    mock_sync_err.pipeline.return_value = mock_sync_pipe_err
     saver._redis_client = mock_sync_err
     saver.put(cfg, chk, meta, {"k": "v"})
 
     # Line 238: aput with async redis client
     mock_async = AsyncMock()
+    mock_async_pipe = MagicMock()
+    mock_async_pipe.execute = AsyncMock(return_value=[True, 1, True])
+    mock_async.pipeline = MagicMock(return_value=mock_async_pipe)
     saver._async_redis_client = mock_async
     asyncio.run(saver.aput(cfg, chk, meta, {"k": "v"}))
-    mock_async.expire.assert_awaited()
+    mock_async_pipe.expire.assert_called()
+    mock_async_pipe.execute.assert_awaited()
 
     # Line 322: aget_tuple with blobs restored
     payload = saver._sign_and_serialize(

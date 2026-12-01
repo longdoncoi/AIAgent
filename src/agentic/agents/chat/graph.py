@@ -29,3 +29,10 @@ def get_chat_graph() -> Any:
                 prompt=prompt_path,
             )
     return _chat_graph_instance
+
+
+def reset_chat_graph() -> None:
+    """Reset the cached ChatAgent graph so config/tool reloads take effect."""
+    global _chat_graph_instance
+    with _graph_lock:
+        _chat_graph_instance = None

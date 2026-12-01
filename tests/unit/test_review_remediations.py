@@ -104,7 +104,12 @@ async def test_reflector_judge_receives_complete_bounded_evidence() -> None:
         await reflector_node(AgentState(plan=plan, messages=[]))
 
     prompt = structured.ainvoke.await_args.args[0]
-    assert tail in prompt
+    prompt_text = (
+        prompt
+        if isinstance(prompt, str)
+        else "\n".join(str(getattr(msg, "content", msg)) for msg in prompt)
+    )
+    assert tail in prompt_text
 
 
 def test_audit_hmac_covers_trace_and_risk() -> None:

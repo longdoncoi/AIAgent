@@ -156,7 +156,12 @@ async def test_p0_1_idempotency_never_leaks_across_tenants_users_or_threads() ->
     seen_keys: list[str] = []
 
     async def _cap_post(url: str, *, json: dict[str, Any], headers: dict[str, Any], timeout: float) -> Any:
-        seen_keys.append(str(json.get("idempotency_key")))
+        idem = (
+            json.get("idempotency_key")
+            or (json.get("params") or {}).get("metadata", {}).get("idempotency_key")
+        )
+        assert idem and idem == headers.get("X-Idempotency-Key")
+        seen_keys.append(str(idem))
         return SimpleNamespace(
             status_code=200,
             json=lambda: {"task_id": "step_1", "status": "completed", "output": "ok", "error": None},

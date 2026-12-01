@@ -7,8 +7,8 @@
 
 ## 1. Giao Thức A2A (Agent-to-Agent)
 
-- Hiện triển khai **A2A-inspired REST/SSE profile nội bộ**, không tuyên bố tương thích JSON-RPC A2A SDK: `A2AAgentExecutor` phục vụ `/a2a/tasks` và `/a2a/tasks/stream`, kèm `AgentCard` và envelope Ed25519 (`src/agentic/a2a/executor.py`).
-- **Giao thức**: JSON over HTTP/gRPC.
+- Triển khai chuẩn **Official `a2a-sdk` JSON-RPC 2.0**: `A2AAgentExecutor` kế thừa `a2a.server.agent_execution.AgentExecutor`, được điều phối bởi `DefaultRequestHandler` + `InMemoryTaskStore` và phục vụ qua `A2AStarletteApplication` (`POST /a2a` & `POST /` cho `message/send`, `message/stream`, `tasks/get`, `tasks/cancel`, discovery tại `/.well-known/agent-card.json` và `/.well-known/agent.json`), kèm envelope Ed25519 và legacy `/a2a/tasks` compatibility (`src/agentic/a2a/executor.py`, `src/agentic/a2a/cards.py`, `src/agentic/a2a/client.py`).
+- **Giao thức**: A2A JSON-RPC 2.0 over HTTP/SSE (`A2ACardResolver`, `ClientFactory`, `SendMessageRequest`, `SendStreamingMessageRequest`).
 - **Cấu trúc gói tin A2A Task**:
   ```json
   {
@@ -39,11 +39,11 @@
 
 > Production bắt buộc dùng MCP **Streamable-HTTP** chế độ **stateless** (`/mcp`, `stateless_http=True, json_response=True`) tới các service độc lập (Kubernetes Service có `sessionAffinity: ClientIP` và `preStop` graceful shutdown). Local handler chỉ được bật ở development/test. Mọi request MCP mạng mang token `X-Internal-Service-Token`; allowlist, default-deny cho tool chưa khai báo, và capability HITL theo step/tool-call được kiểm tra lại ngay tại invocation boundary.
 
-- Các tool servers được triển khai bằng `MCPServer` (qua `run_mcp_server` mặc định `MCP_TRANSPORT="streamable-http"` trên `/mcp` và hỗ trợ fallback `sse` khi cấu hình tường minh):
-  - `code_exec_server.py` (Port 9001, cắt stdout/stderr tối đa 32 KiB)
-  - `repo_server.py` (Port 9002, chặn đọc `data/index`, `data/raw` và ngăn regex ReDoS)
-  - `web_search_server.py` (Port 9003, hỗ trợ backend HTTP cấu hình qua `WEB_SEARCH_API_URL`)
-- `mcp_client.py` quản lý kết nối qua `streamable_http_client` (sử dụng `httpx2.AsyncClient` tương thích `mcp>=2.0.0`, khai báo tường minh trong `pyproject.toml`), tự động phát hiện tools, áp dụng **Allowlist** + timeout từng tool (`policy.get_tool_timeout`) theo `configs/policies.yaml` (giữ bản cấu hình hợp lệ trước đó khi hot-reload gặp lỗi YAML). Sub-agent nào chỉ được phép bind những tools được khai báo cho sub-agent đó.
+- Các tool servers được triển khai bằng `MCPServer` (`FastMCP`, hỗ trợ đầy đủ `@mcp.tool()`, `@mcp.resource()`, và `@mcp.prompt()` với `run_mcp_server` mặc định `MCP_TRANSPORT="streamable-http"` trên `/mcp` và hỗ trợ fallback `sse` khi cấu hình tường minh):
+  - `code_exec_server.py` (Port 9001, cắt stdout/stderr tối đa 32 KiB; resources `sandbox://environment/capabilities`, `sandbox://policies/prohibited-patterns`; prompts `debug_execution_failure`, `write_unit_test`)
+  - `repo_server.py` (Port 9002, chặn đọc `data/index`, `data/raw` và ngăn regex ReDoS; resources `repo://workspace/tree`, `repo://files/{+file_path}`, `repo://config/policies`; prompts `code_review`, `bug_triage`)
+  - `web_search_server.py` (Port 9003, hỗ trợ backend HTTP cấu hình qua `WEB_SEARCH_API_URL`; resource `websearch://provider/status`; prompts `research_synthesis`, `fact_check_claim`)
+- `mcp_client.py` quản lý kết nối qua `streamable_http_client` (sử dụng `httpx2.AsyncClient` tương thích `mcp>=2.0.0`, khai báo tường minh trong `pyproject.toml`), cung cấp đầy đủ `call_tool`, `list_resources`/`read_resource` và `list_prompts`/`get_prompt`, áp dụng **Allowlist** + timeout từng tool (`policy.get_tool_timeout`) theo `configs/policies.yaml` (giữ bản cấu hình hợp lệ trước đó khi hot-reload gặp lỗi YAML). Sub-agent nào chỉ được phép bind những tools được khai báo cho sub-agent đó.
 - **Kustomize Self-Sufficiency**: Base Kubernetes (`deploy/k8s/kustomization.yaml`) gồm đầy đủ cả ứng dụng lẫn hạ tầng cốt lõi qua `serving.yaml` (`vllm`, `embedding`, `litellm`) và `datastores.yaml` (`postgres`, `redis-cache`, `redis-state`, `qdrant`, `temporal`).
 
 ---

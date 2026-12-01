@@ -379,12 +379,19 @@ def _purge_qdrant_partition(
     """Count and optionally delete a Qdrant partition synchronously."""
     from qdrant_client import QdrantClient, models
 
-    client = qdrant_client or QdrantClient(
-        host=settings.qdrant_host,
-        port=settings.qdrant_port,
-        api_key=settings.qdrant_api_key,
-        timeout=5,
-    )
+    from src.agentic.core.qdrant import get_qdrant_client
+
+    if qdrant_client is not None:
+        client = qdrant_client
+    elif not getattr(QdrantClient, "__module__", "").startswith("qdrant_client"):
+        client = QdrantClient(
+            host=settings.qdrant_host,
+            port=settings.qdrant_port,
+            api_key=settings.qdrant_api_key,
+            timeout=5,
+        )
+    else:
+        client = get_qdrant_client(settings)
     if purge_tenant_corpus and tenant_id is not None:
         match_key = "tenant_id"
         match_value = tenant_id

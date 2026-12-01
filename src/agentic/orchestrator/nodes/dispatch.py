@@ -133,13 +133,44 @@ async def dispatch_node(state: AgentState) -> dict[str, Any]:
             }
             try:
                 if settings.use_temporal_dispatch:
-                    from temporalio.client import Client
-
                     from src.agentic.workflows.agent_workflow import AgentExecutionWorkflow
+                    from src.agentic.workflows.client import get_temporal_client
 
-                    temporal_client = await Client.connect(
-                        settings.temporal_host, namespace=settings.temporal_namespace
-                    )
+                    temporal_metadata = dict(step_metadata)
+                    if settings.approval_private_key:
+                        if hasattr(a2a_client, "prepare_signed_metadata"):
+                            temporal_metadata = a2a_client.prepare_signed_metadata(
+                                target_agent=step.agent,
+                                step_id=step.id,
+                                instruction=step.input_query,
+                                context=None,
+                                metadata=temporal_metadata,
+                                ttl_seconds=600,
+                            )
+                        else:
+                            from src.agentic.a2a.executor import A2ATaskPayload, A2ATaskRequest
+                            from src.agentic.a2a.identity import sign_request
+
+                            temporal_metadata.update(
+                                {
+                                    "step_id": step.id,
+                                    "caller": "supervisor",
+                                    "target_agent": step.agent,
+                                    "idempotency_key": idem_key,
+                                }
+                            )
+                            pre_req = A2ATaskRequest(
+                                task_id=step.id,
+                                caller="supervisor",
+                                target_agent=step.agent,
+                                payload=A2ATaskPayload(instruction=step.input_query, context={}),
+                                metadata=temporal_metadata,
+                                idempotency_key=idem_key,
+                            )
+                            sign_request(pre_req, settings, ttl_seconds=600)
+                            temporal_metadata = dict(pre_req.metadata)
+
+                    temporal_client = await get_temporal_client(settings)
                     wf_id = (
                         f"agent-step-{state.thread_id or 'anon'}-{step.id}-"
                         f"r{state.reflection_count}-{uuid.uuid4().hex[:8]}"
@@ -152,7 +183,7 @@ async def dispatch_node(state: AgentState) -> dict[str, Any]:
                                     "id": step.id,
                                     "agent": step.agent,
                                     "instruction": step.input_query,
-                                    "metadata": step_metadata,
+                                    "metadata": temporal_metadata,
                                 }
                             ],
                             id=wf_id,

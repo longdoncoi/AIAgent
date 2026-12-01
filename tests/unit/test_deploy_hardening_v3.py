@@ -457,11 +457,15 @@ def test_sqlite_unit_tests_use_isolated_storage() -> None:
 
 def test_ci_signoff_validation_checks_commit_sha_and_signatures() -> None:
     text = CI.read_text(encoding="utf-8")
+    validator = (ROOT / "scripts" / "validate_release_signoff.py").read_text(
+        encoding="utf-8"
+    )
+    assert "python scripts/validate_release_signoff.py" in text
     for token in (
         "commit_sha", "production_ready is not True", "verdict",
-        "release_tag", "required_signers", "signature", "sys.exit(1)",
+        "release_tag", "REQUIRED_SIGNERS", "signature", "return 1",
     ):
-        assert token in text, f"CI sign-off validation missing {token!r}"
+        assert token in validator, f"Sign-off validator missing {token!r}"
 
 
 def test_ci_publish_downloads_prr_evidence_from_the_current_workflow() -> None:
@@ -513,15 +517,19 @@ def test_ci_signoff_uses_a_non_self_referential_two_commit_attestation() -> None
     text = CI.read_text(encoding="utf-8")
     publish_block = text.split("publish-and-deploy:", 1)[1]
     checkout_block = publish_block.split("# ---- Sign-off verification", 1)[0]
+    validator = (ROOT / "scripts" / "validate_release_signoff.py").read_text(
+        encoding="utf-8"
+    )
 
     assert "fetch-depth: 2" in checkout_block
-    assert "git', 'rev-parse', 'HEAD^'" in publish_block
-    assert "git', 'rev-list', '--parents', '-n', '1', 'HEAD'" in publish_block
-    assert "attestation commit must have exactly one parent" in publish_block
-    assert "git', 'diff-tree', '--no-commit-id', '--name-only', '-r'" in publish_block
-    assert "allowed_attestation_paths = {'evidence/signoff/release-board.json'}" in publish_block
-    assert "board.get('commit_sha') != subject_sha" in publish_block
-    assert "board.get('commit_sha') != expected_sha" not in publish_block
+    assert "python scripts/validate_release_signoff.py" in publish_block
+    assert '_git("rev-parse", "HEAD^")' in validator
+    assert '_git("rev-list", "--parents", "-n", "1", "HEAD")' in validator
+    assert "attestation commit must have exactly one parent" in validator
+    assert '"diff-tree"' in validator
+    assert '{"evidence/signoff/release-board.json"}' in validator
+    assert 'board.get("commit_sha") != expected_subject_sha' in validator
+    assert 'board.get("commit_sha") != expected_sha' not in validator
 
 
 def test_ci_publish_and_deploy_is_tag_only_with_mandatory_signoff() -> None:

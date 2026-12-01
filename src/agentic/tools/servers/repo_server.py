@@ -5,13 +5,17 @@ import asyncio
 import os
 import re
 from pathlib import Path
+from typing import Any
 
 import regex as safe_regex
 
 try:
     from mcp.server.mcpserver import MCPServer as FastMCP
+    from mcp.server.mcpserver.exceptions import ResourceError
 except ImportError:
     from mcp.server.fastmcp import FastMCP  # type: ignore
+
+    ResourceError = PermissionError  # type: ignore[misc,assignment]
 
 mcp = FastMCP(
     "repo_server",
@@ -279,6 +283,103 @@ async def repo_search_symbol(query: str, directory: str = ".") -> str:
 async def repo_write_file(file_path: str, content: str) -> str:
     """Write or overwrite a file with given content."""
     return await asyncio.to_thread(write_file_core, file_path, content)
+
+
+def read_repository_resource_core(file_path: str) -> str:
+    """Validate workspace and policy boundaries before exposing a file as an MCP resource."""
+    try:
+        _validate_safe_path(file_path)
+    except PermissionError as exc:
+        raise ResourceError(str(exc)) from exc
+    return read_file_core(file_path, start_line=1, end_line=2000)
+
+
+def build_code_review_prompt_core(
+    file_path: str, focus: str = "security and correctness"
+) -> list[dict[str, str]]:
+    """Build a structured code-review prompt grounded in a policy-checked file snippet."""
+    snippet = read_file_core(file_path, start_line=1, end_line=400)
+    return [
+        {
+            "role": "user",
+            "content": (
+                f"Review repository file '{file_path}' focusing on: {focus}.\n"
+                "Verify correctness, path/RBAC enforcement, input validation, error handling, "
+                "and concurrency safety.\n\n"
+                f"{snippet}"
+            ),
+        }
+    ]
+
+
+def build_bug_triage_prompt_core(symptom: str, symbol: str = "") -> list[dict[str, str]]:
+    """Build a structured bug-triage prompt optionally enriched by symbol search results."""
+    sections = [
+        f"Diagnose the reported symptom:\n{symptom.strip()}",
+        "Identify root cause, affected call sites, and minimal safe remediation steps.",
+    ]
+    if symbol.strip():
+        matches = search_symbol_core(symbol.strip(), directory="src")
+        sections.append(f"Symbol matches for '{symbol.strip()}':\n{matches}")
+    return [{"role": "user", "content": "\n\n".join(sections)}]
+
+
+@mcp.resource(
+    "repo://workspace/tree",
+    name="workspace_tree",
+    title="Repository Workspace Tree",
+    description="Top-level directory structure of the workspace.",
+    mime_type="text/plain",
+)
+async def repo_workspace_tree_resource() -> str:
+    """Expose the top-level repository tree as an MCP resource."""
+    return await asyncio.to_thread(list_files_core, ".", 2)
+
+
+@mcp.resource(
+    "repo://files/{+file_path}",
+    name="repository_file",
+    title="Repository File",
+    description="Read-only repository file resource enforcing workspace and secret deny-list rules.",
+    mime_type="text/plain",
+)
+async def repo_file_resource(file_path: str) -> str:
+    """Expose a bounded, policy-checked repository file as an MCP resource template."""
+    return await asyncio.to_thread(read_repository_resource_core, file_path)
+
+
+@mcp.resource(
+    "repo://config/policies",
+    name="workspace_policies",
+    title="Workspace Security Policies",
+    description="Configured MCP tool risk classifications and agent allowlists.",
+    mime_type="text/yaml",
+)
+async def repo_policies_resource() -> str:
+    """Expose tool risk policies and allowlist configuration as an MCP resource."""
+    return await asyncio.to_thread(read_repository_resource_core, "configs/policies.yaml")
+
+
+@mcp.prompt(
+    name="code_review",
+    title="Code Review Prompt",
+    description="Structured prompt for security and correctness review of a repository file.",
+)
+async def repo_code_review_prompt(
+    file_path: str, focus: str = "security and correctness"
+) -> list[dict[str, Any]]:
+    """Prompt template for reviewing a repository file."""
+    return await asyncio.to_thread(build_code_review_prompt_core, file_path, focus)
+
+
+@mcp.prompt(
+    name="bug_triage",
+    title="Bug Triage Prompt",
+    description="Structured prompt for triaging a defect using optional symbol lookup.",
+)
+async def repo_bug_triage_prompt(symptom: str, symbol: str = "") -> list[dict[str, Any]]:
+    """Prompt template for diagnosing a bug across the repository."""
+    return await asyncio.to_thread(build_bug_triage_prompt_core, symptom, symbol)
 
 
 def main() -> None:

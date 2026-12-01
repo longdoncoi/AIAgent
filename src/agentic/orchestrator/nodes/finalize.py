@@ -4,8 +4,9 @@ import asyncio
 import logging
 from typing import Any
 
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
+from src.agentic.cache.kv_cache import optimize_messages_for_kv_cache
 from src.agentic.llm.gateway import get_llm
 from src.agentic.memory.consolidation import consolidate_session_memory
 from src.agentic.observability.tracing import traced_operation
@@ -103,7 +104,7 @@ async def fast_finalize_node(state: AgentState) -> dict[str, Any]:
         }
     step = state.plan.steps[0]
     raw_answer = step.output or ""
-    sanitized_answer = get_guardrails().sanitize_output(raw_answer)
+    sanitized_answer = await asyncio.to_thread(get_guardrails().sanitize_output, raw_answer)
     return _consolidate_and_build_result(
         state=state,
         goal=state.plan.goal,
@@ -165,7 +166,7 @@ async def finalize_node(state: AgentState) -> dict[str, Any]:
                 if has_failures
                 else "All steps completed successfully."
             )
-            prompt = (
+            system_prompt = (
                 "You are the Supervisor. Synthesize a coherent final answer strictly "
                 "from the provided step outputs.\n\n"
                 "GROUNDING RULES (non-negotiable):\n"
@@ -173,13 +174,23 @@ async def finalize_node(state: AgentState) -> dict[str, Any]:
                 "2. Cite the step ID (e.g. [step_1]) for every factual claim.\n"
                 "3. If the outputs do not support a claim, say "
                 "'Insufficient information from step outputs to answer the request.'\n"
-                "4. Do not invent step IDs, sources, or results.\n\n"
-                f"User Goal: {goal}\n\n"
-                f"Step Details:\n{combined_steps}\n\n"
-                f"Guidance: {status_guidance}\n\n"
-                "Deliver a clear, professional, well-formatted response addressing the original request."
+                "4. Do not invent step IDs, sources, or results."
             )
-            ai_resp = await llm.ainvoke(prompt)
+            synth_messages = optimize_messages_for_kv_cache(
+                [
+                    SystemMessage(content=system_prompt),
+                    HumanMessage(
+                        content=(
+                            f"User Goal: {goal}\n\n"
+                            f"Step Details:\n{combined_steps}\n\n"
+                            f"Guidance: {status_guidance}\n\n"
+                            "Deliver a clear, professional, well-formatted response addressing the original request."
+                        )
+                    ),
+                ],
+                system_prompt=system_prompt,
+            )
+            ai_resp = await llm.ainvoke(synth_messages)
             raw_answer = str(ai_resp.content)
         except Exception as e:
             logger.warning(f"Synthesis LLM call failed ({e}). Using compiled step outputs.")
@@ -193,7 +204,7 @@ async def finalize_node(state: AgentState) -> dict[str, Any]:
 
     # Sanitize output via Guardrails
     guardrails = get_guardrails()
-    sanitized_answer = guardrails.sanitize_output(raw_answer)
+    sanitized_answer = await asyncio.to_thread(guardrails.sanitize_output, raw_answer)
 
     # Defense-in-depth citation gate. The reflector checks each RAG step, but
     # the synthesis model may still omit sources from the user-facing answer.

@@ -47,6 +47,17 @@ async def readyz() -> Response:
             import psycopg
 
             def probe_postgres() -> None:
+                if getattr(psycopg.connect, "__module__", "").startswith("psycopg"):
+                    try:
+                        from src.agentic.memory.short_term import get_postgres_pool
+
+                        pool = get_postgres_pool()
+                        if pool is not None:
+                            with pool.connection() as conn, conn.cursor() as cur:
+                                cur.execute("SELECT 1;")
+                            return
+                    except Exception:
+                        pass
                 with (
                     psycopg.connect(settings.postgres_uri, connect_timeout=1) as conn,
                     conn.cursor() as cur,

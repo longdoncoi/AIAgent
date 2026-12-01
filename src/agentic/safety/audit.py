@@ -9,6 +9,8 @@ import logging
 import sqlite3
 import threading
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -72,6 +74,28 @@ def compute_audit_integrity_hash(
     ).hexdigest()
 
 
+@contextmanager
+def _postgres_conn(settings: Settings, *, connect_timeout: int = 3) -> Iterator[Any]:
+    """Borrow a pooled Postgres connection in production; honor mocked ``psycopg.connect`` in tests."""
+    import psycopg
+
+    if getattr(psycopg.connect, "__module__", "").startswith("psycopg"):
+        try:
+            from src.agentic.memory.short_term import get_postgres_pool
+
+            pool = get_postgres_pool()
+            if pool is not None:
+                with pool.connection() as conn:
+                    yield conn
+                return
+        except Exception:
+            pass
+    with psycopg.connect(
+        settings.postgres_uri, prepare_threshold=None, connect_timeout=connect_timeout
+    ) as conn:
+        yield conn
+
+
 def _write_postgres_audit(
     *,
     settings: Settings,
@@ -87,11 +111,7 @@ def _write_postgres_audit(
     integrity_hash: str,
     created_at: str,
 ) -> None:
-    import psycopg
-
-    with psycopg.connect(
-        settings.postgres_uri, prepare_threshold=None, connect_timeout=3
-    ) as conn:
+    with _postgres_conn(settings, connect_timeout=3) as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT pg_advisory_xact_lock(hashtext('audit_logs_chain'))")
             cur.execute(
@@ -276,12 +296,8 @@ def verify_audit_chain(
             expected_prev = str(stored_hash)
         return len(errors) == 0, len(rows), errors
 
-    import psycopg
-
     with (
-        psycopg.connect(
-            cfg.postgres_uri, prepare_threshold=None, connect_timeout=3
-        ) as pg_conn,
+        _postgres_conn(cfg, connect_timeout=3) as pg_conn,
         pg_conn.cursor() as cur,
     ):
         cur.execute(

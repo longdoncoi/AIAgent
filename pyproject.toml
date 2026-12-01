@@ -21,6 +21,8 @@ dependencies = [
     "langgraph-checkpoint-postgres>=3.0.0",
     # MCP (Model Context Protocol; requires v2 MCPServer / streamable_http_client)
     "mcp>=2.0.0",
+    # A2A (Agent-to-Agent Protocol official SDK: DefaultRequestHandler & A2AStarletteApplication)
+    "a2a-sdk[http-server]>=0.3.26,<1.0.0",
     # RAG & LlamaIndex
     "llama-index-core>=0.12.0",
     "llama-index-embeddings-openai>=0.3.0",
@@ -40,6 +42,9 @@ dependencies = [
     "prometheus-client>=0.21.0",
     # Temporal for Durable Workflows
     "temporalio>=1.7.1",
+    # Auth & Graph algorithms (explicit runtime dependencies)
+    "pyjwt>=2.10.0",
+    "networkx>=3.3",
     # Utilities
     "pyyaml>=6.0.2",
     "python-multipart>=0.0.12",
@@ -126,6 +131,10 @@ skip_covered = false
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+markers = [
+    "live_e2e: requires a deployed stack (E2E_BASE_URL + E2E_BEARER_TOKEN)",
+    "chaos: requires a real Kubernetes cluster and Chaos Mesh",
+]
 filterwarnings = [
     "ignore:.*langchain-community.*is being sunset:DeprecationWarning",
     "ignore:coroutine 'AsyncMockMixin.*' was never awaited:RuntimeWarning",

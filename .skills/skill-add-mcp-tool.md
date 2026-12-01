@@ -6,10 +6,10 @@
 
 ## 4 Bước Triển Khai Chuẩn
 
-### Bước 1: Khởi Tạo Server FastMCP
+### Bước 1: Khởi Tạo Server FastMCP (`MCPServer`)
 Tạo file trong `src/agentic/tools/servers/<tool_name>_server.py`:
 ```python
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer as FastMCP
 
 mcp = FastMCP("my_tool_server")
 
@@ -21,6 +21,16 @@ async def execute_task(param_1: str, param_2: int = 10) -> str:
         return "Kết quả xử lý"
     except Exception as exc:
         return f"Lỗi thực thi: {exc}"
+
+@mcp.resource("mytool://status", mime_type="application/json")
+async def get_status_resource() -> str:
+    """Cung cấp metadata trạng thái read-only (không lộ secrets)."""
+    return '{"status": "ready"}'
+
+@mcp.prompt(name="analyze_task")
+async def analyze_task_prompt(target: str) -> list[dict[str, str]]:
+    """Template prompt chuẩn hóa cho tác vụ của server."""
+    return [{"role": "user", "content": f"Analyze {target} safely."}]
 
 if __name__ == "__main__":
     mcp.run()

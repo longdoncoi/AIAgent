@@ -80,6 +80,41 @@ def test_production_rejects_placeholder_secrets() -> None:
             Settings(environment="production", **overrides)
 
 
+def test_production_rejects_reused_previous_checkpoint_key() -> None:
+    overrides = _prod_overrides()
+    overrides["checkpoint_hmac_previous_secrets"] = [overrides["s2s_internal_token"]]
+    with pytest.raises(ValueError, match="checkpoint_hmac_previous_secrets"):
+        Settings(environment="production", **overrides)
+
+
+def test_checkpoint_signing_keys_skip_blank_and_duplicate_rotation_keys() -> None:
+    settings = Settings(
+        environment="test",
+        checkpoint_hmac_secret="current-key",
+        checkpoint_hmac_previous_secrets=["", "current-key", "previous-key", "previous-key"],
+    )
+    assert settings.checkpoint_signing_keys == ("current-key", "previous-key")
+
+
+def test_previous_approval_key_ids_must_not_be_blank() -> None:
+    with pytest.raises(ValueError, match="empty key id"):
+        Settings(
+            environment="test",
+            approval_previous_public_keys={"  ": _TEST_APPROVAL_PRIVATE_KEY},
+        )
+
+
+def test_strict_environment_maps_local_qdrant_host_to_the_cluster_service() -> None:
+    settings = Settings(
+        environment="production",
+        enable_qdrant=True,
+        qdrant_host="localhost",
+        qdrant_api_key="real-qdrant-key-12345",
+        **_prod_overrides(),
+    )
+    assert settings.qdrant_host == "qdrant-svc"
+
+
 def test_approval_key_is_not_derived_from_s2s_token() -> None:
     base = _prod_overrides()
     rest = {k: v for k, v in base.items() if k != "approval_private_key"}

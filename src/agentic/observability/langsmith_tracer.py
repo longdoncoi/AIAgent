@@ -105,9 +105,11 @@ def get_langsmith_callback(
 
         settings = get_settings()
         effective_project = project_name or settings.langchain_project or "agentic-platform"
+        safe_metadata = redact_trace_payload(metadata) if metadata else None
         tracer = LangChainTracer(
             project_name=effective_project,
             tags=tags or ["agentic-platform"],
+            metadata=safe_metadata,
         )
         return tracer
     except Exception as e:
@@ -250,11 +252,41 @@ async def trace_langsmith_run_async(
     tags: list[str] | None = None,
     metadata: dict[str, Any] | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
-    """Context manager for tracing custom async code blocks with LangSmith run tree."""
-    with trace_langsmith_run(
-        name=name, run_type=run_type, inputs=inputs, tags=tags, metadata=metadata
-    ) as ctx:
-        yield ctx
+    """Context manager for tracing async blocks without blocking the event loop on RunTree HTTP."""
+    import asyncio
+
+    context_data: dict[str, Any] = {"name": name, "run_id": None}
+    client = get_langsmith_client()
+    if client and is_langsmith_enabled():
+        try:
+            from langsmith.run_trees import RunTree
+
+            settings = get_settings()
+            rt = cast(Any, RunTree)(
+                name=name,
+                run_type=cast(Any, run_type),
+                inputs=redact_trace_payload(inputs or {}),
+                tags=tags or ["agentic-platform"],
+                extra={"metadata": redact_trace_payload(metadata or {})},
+                session_name=settings.langchain_project,
+                ls_client=client,
+            )
+            await asyncio.to_thread(rt.post)
+            context_data["run_id"] = str(rt.id)
+            context_data["run_tree"] = rt
+            try:
+                yield context_data
+                rt.end(outputs=redact_trace_payload(context_data.get("outputs", {})))
+                await asyncio.to_thread(rt.patch)
+            except Exception as ex:
+                rt.end(error=str(ex))
+                await asyncio.to_thread(rt.patch)
+                raise
+            return
+        except Exception as e:
+            logger.debug(f"Async LangSmith RunTree context failed: {e}")
+
+    yield context_data
 
 
 def log_feedback(

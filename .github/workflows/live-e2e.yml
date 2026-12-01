@@ -1,0 +1,154 @@
+name: Live Stack E2E & Load Soak
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "GitHub environment providing approval and secrets"
+        type: choice
+        options: [staging, production]
+        default: staging
+      base_url:
+        description: "Deployed API base URL (https://...)"
+        required: true
+        type: string
+      run_load:
+        description: "Run the 100-user / 5-minute soak after E2E"
+        type: boolean
+        default: false
+      run_chaos:
+        description: "Run the Chaos Mesh drill after E2E (requires a cluster runner)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: live-e2e-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  live-e2e:
+    name: Live API E2E (${{ inputs.environment }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: ${{ inputs.environment }}
+    env:
+      E2E_BASE_URL: ${{ inputs.base_url }}
+      E2E_BEARER_TOKEN: ${{ secrets.E2E_BEARER_TOKEN }}
+      E2E_ALLOW_INSECURE_HTTP: ${{ vars.E2E_ALLOW_INSECURE_HTTP }}
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install uv Package Manager
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install Locked Dependencies
+        run: uv sync --frozen --extra dev
+
+      - name: Run Live Stack E2E
+        run: uv run --no-sync python -m pytest tests/e2e/test_live_stack.py -v
+
+      - name: Upload Live E2E Evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: live-e2e-evidence-${{ github.sha }}
+          path: evidence/e2e/live-stack.json
+          if-no-files-found: warn
+          retention-days: 90
+
+  load-soak:
+    name: 100-user / 5-minute soak
+    needs: [live-e2e]
+    if: ${{ inputs.run_load }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: ${{ inputs.environment }}
+    env:
+      LOCUST_AUTH_TOKEN: ${{ secrets.E2E_BEARER_TOKEN }}
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install uv Package Manager
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install Locked Dependencies
+        run: uv sync --frozen --extra dev
+
+      - name: Run 100-user Soak (fail-closed SLO gate)
+        run: |
+          mkdir -p evidence/load
+          uv run --no-sync locust \
+            -f tests/load/locustfile.py \
+            --headless \
+            --users 100 \
+            --spawn-rate 10 \
+            --run-time 5m \
+            --host "${{ inputs.base_url }}" \
+            --csv evidence/load/soak \
+            --only-summary
+
+      - name: Upload Load Evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: load-soak-evidence-${{ github.sha }}
+          path: evidence/load/
+          if-no-files-found: warn
+          retention-days: 90
+
+  chaos:
+    name: Chaos drill (${{ inputs.environment }})
+    needs: [live-e2e]
+    if: ${{ inputs.run_chaos }}
+    # Chaos Mesh must run inside the target cluster network. Register a runner
+    # with the labels below; a GitHub-hosted runner cannot reach an internal API.
+    runs-on: ${{ fromJSON(vars.CHAOS_RUNNER_LABELS || '["self-hosted","linux","agentic-chaos"]') }}
+    timeout-minutes: 45
+    environment: ${{ inputs.environment }}
+    env:
+      E2E_BASE_URL: ${{ inputs.base_url }}
+      E2E_BEARER_TOKEN: ${{ secrets.E2E_BEARER_TOKEN }}
+      KUBE_NAMESPACE: agentic-platform
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Verify cluster access
+        run: kubectl version --request-timeout=10s
+
+      - name: Run Chaos Drill
+        run: |
+          python -m pip install --disable-pip-version-check httpx==0.28.1 pyyaml==6.0.3
+          python scripts/run_chaos_drill.py \
+            --namespace "${KUBE_NAMESPACE}" \
+            --base-url "${E2E_BASE_URL}" \
+            --token "${E2E_BEARER_TOKEN}" \
+            --confirm
+
+      - name: Upload Chaos Evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: chaos-evidence-${{ github.sha }}
+          path: evidence/chaos/
+          if-no-files-found: warn
+          retention-days: 90

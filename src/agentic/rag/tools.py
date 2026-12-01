@@ -301,14 +301,21 @@ def search_policy(
         if isinstance(cached_private, str):
             return cached_private
 
-    # Compute first or reuse shared cache; if any document required owner-only ACL,
-    # write under private_scope and invalidate shared entry so private docs stay private.
+    # Compute before choosing write scope: private-ACL results are written
+    # directly into private_scope so they never enter shared_scope even briefly.
+    def _select_write_scope() -> str:
+        if used_private_acl and shared_scope != private_scope:
+            return private_scope
+        return shared_scope
+
     computed = cache.get_or_compute(
-        query, _do_retrieve, top_k=3, domain=str(domain), scope=shared_scope
+        query,
+        _do_retrieve,
+        top_k=3,
+        domain=str(domain),
+        scope=shared_scope,
+        cache_scope_fn=_select_write_scope,
     )
-    if used_private_acl and shared_scope != private_scope:
-        cache.invalidate_by_source(shared_scope)
-        cache.set_semantic(query, computed, domain=str(domain), top_k=3, scope=private_scope)
     return computed
 
 
@@ -318,12 +325,99 @@ async def asearch_policy(
     *,
     force_heuristic_reranker: bool = False,
 ) -> str:
-    """Asynchronously queries internal documentation, offloading CPU / disk retrieval to worker thread."""
-    return await asyncio.to_thread(
-        search_policy,
-        query,
-        filters,
-        force_heuristic_reranker=force_heuristic_reranker,
+    """Asynchronously queries internal docs via async retriever + async semantic cache."""
+    cache = get_rag_cache()
+    effective_filters = _build_effective_filters(filters)
+    shared_filters, owner_id = _build_shared_cache_filters(effective_filters)
+    shared_scope = json.dumps(shared_filters, sort_keys=True, ensure_ascii=False, default=str)
+    private_scope = json.dumps(effective_filters, sort_keys=True, ensure_ascii=False, default=str)
+    domain = (
+        (effective_filters.get("domain") or effective_filters.get("category") or "general")
+        if effective_filters
+        else "general"
+    )
+
+    retriever = get_hybrid_retriever()
+    aretrieve_fn = getattr(retriever, "aretrieve", None)
+    aget_or_compute = getattr(cache, "get_or_compute_async", None)
+    if not (callable(aretrieve_fn) and callable(aget_or_compute)):
+        return await asyncio.to_thread(
+            search_policy,
+            query,
+            filters,
+            force_heuristic_reranker=force_heuristic_reranker,
+        )
+
+    used_private_acl = False
+
+    async def _do_aretrieve() -> str:
+        nonlocal used_private_acl
+        reranker = CrossEncoderReranker(
+            top_n=3,
+            use_neural=not force_heuristic_reranker,
+        )
+        raw_nodes = await aretrieve_fn(query, top_k=6, filters=effective_filters)
+        if getattr(raw_nodes, "degraded", False) and not raw_nodes:
+            reasons = ", ".join(getattr(raw_nodes, "degraded_reasons", [])) or "unknown"
+            raise RuntimeError(f"RAG retrieval degraded and returned no results ({reasons}).")
+        if not raw_nodes:
+            return f"{NO_CONTEXT_MARKER} for query: '{query}'."
+
+        reranked = await asyncio.to_thread(reranker.rerank, query, raw_nodes)
+        if reranker.mode == "neural" and reranked:
+            max_score = max(float(item.score or 0.0) for item in reranked)
+            if max_score < 0.01:
+                return f"{NO_CONTEXT_MARKER} for query: '{query}'."
+            min_keep = 0.02 if max_score >= 0.05 else max_score * 0.5
+            reranked = [item for item in reranked if float(item.score or 0.0) >= min_keep]
+
+        if not _results_are_shared_cache_safe(reranked, shared_filters, owner_id):
+            used_private_acl = True
+
+        results: list[str] = []
+        citations: list[dict[str, Any]] = []
+        seen_texts: set[str] = set()
+        for item in reranked:
+            node_text = (
+                item.node.get_content()
+                if hasattr(item.node, "get_content")
+                else getattr(item.node, "text", "")
+            )
+            normalized_text = " ".join(node_text.split())
+            if not normalized_text or normalized_text in seen_texts:
+                continue
+            seen_texts.add(normalized_text)
+            rank_idx = len(results) + 1
+            metadata = getattr(item.node, "metadata", {}) or {}
+            source = str(metadata.get("file_name", "internal_doc"))
+            score = f"{item.score:.3f}" if item.score is not None else "N/A"
+            citations.append(_build_citation(item, rank_idx))
+            results.append(
+                f"--- Document Source [{rank_idx}]: {source} (Score: {score}) ---\n{node_text.strip()}"
+            )
+        return "\n\n".join(results) + "\n\n" + format_citations(citations)
+
+    if shared_scope != private_scope:
+        cached_private = await asyncio.to_thread(
+            cache.get_semantic, query, domain=str(domain), top_k=3, scope=private_scope
+        )
+        if isinstance(cached_private, str):
+            return cached_private
+
+    def _select_write_scope() -> str:
+        if used_private_acl and shared_scope != private_scope:
+            return private_scope
+        return shared_scope
+
+    return str(
+        await aget_or_compute(
+            query,
+            _do_aretrieve,
+            top_k=3,
+            domain=str(domain),
+            scope=shared_scope,
+            cache_scope_fn=_select_write_scope,
+        )
     )
 
 

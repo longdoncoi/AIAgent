@@ -1,5 +1,7 @@
 """Short-term Memory: Checkpointer and Context Window Trimming."""
 
+import atexit
+import contextlib
 import logging
 from typing import Any, cast
 
@@ -14,39 +16,53 @@ logger = logging.getLogger(__name__)
 
 _global_checkpointer: BaseCheckpointSaver[Any] | None = None
 _pg_pool: Any | None = None
+_pg_pool_pair: tuple[Any, str] | None = None
 _pg_async_pool: Any | None = None
 _pg_saver_cm: Any | None = None
 
 
 def get_postgres_pool() -> Any | None:
     """Return the synchronous pool used only by the legacy long-term SQL store."""
-    global _pg_pool
-    if _pg_pool is not None:
-        return _pg_pool
+    global _pg_pool, _pg_pool_pair
     settings = get_settings()
+    if _pg_pool is not None:
+        if (
+            _pg_pool_pair is None
+            or _pg_pool_pair[0] is not _pg_pool
+            or _pg_pool_pair[1] == settings.postgres_uri
+        ):
+            return _pg_pool
+        close_postgres_pool()
     if not (settings.use_postgres_checkpoint or is_strict_env(settings)):
         return None
+    pool: Any | None = None
     try:
         from psycopg_pool import ConnectionPool
 
-        _pg_pool = ConnectionPool(
+        pool = ConnectionPool(
             conninfo=settings.postgres_uri,
             min_size=2,
             max_size=20,
-            timeout=10.0,
-            kwargs={"prepare_threshold": None},
+            timeout=3.0,
+            kwargs={"prepare_threshold": None, "connect_timeout": 2},
             open=False,
         )
-        _pg_pool.open()
+        pool.open(wait=True, timeout=1.0)
+        _pg_pool = pool
+        _pg_pool_pair = (pool, settings.postgres_uri)
     except Exception as exc:
         logger.warning("Could not initialize PostgreSQL long-term pool: %s", exc)
+        if pool is not None:
+            with contextlib.suppress(Exception):
+                pool.close()
         _pg_pool = None
+        _pg_pool_pair = None
     return _pg_pool
 
 
 def close_postgres_pool() -> None:
     """Compatibility shutdown hook for the synchronous long-term-memory pool."""
-    global _pg_pool, _global_checkpointer, _pg_saver_cm
+    global _pg_pool, _pg_pool_pair, _global_checkpointer, _pg_saver_cm
     if _pg_saver_cm is not None and hasattr(_pg_saver_cm, "__exit__"):
         try:
             _pg_saver_cm.__exit__(None, None, None)
@@ -59,7 +75,11 @@ def close_postgres_pool() -> None:
         except Exception as exc:
             logger.warning("Error closing PostgreSQL pool: %s", exc)
         _pg_pool = None
+    _pg_pool_pair = None
     _global_checkpointer = None
+
+
+atexit.register(close_postgres_pool)
 
 
 async def close_checkpointer() -> None:

@@ -56,6 +56,10 @@ CHECKS: list[tuple[str, list[str]]] = [
     ("restore_drill_smoke", [PY, "scripts/restore_drill.py", "--smoke"]),
     ("yaml_parse", [PY, "-c", K8S_YAML_CHECK]),
     ("kustomize_render", ["kubectl", "kustomize", "deploy/overlays/production"]),
+    (
+        "kustomize_render_ha",
+        ["kubectl", "kustomize", "deploy/overlays/production-ha"],
+    ),
 ]
 
 

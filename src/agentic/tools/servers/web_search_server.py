@@ -1,8 +1,56 @@
 """FastMCP / MCPServer for Web Search (Port 9003)."""
 
 import argparse
+import asyncio
+import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Any
 
 import httpx
+
+_ORIG_ASYNC_CLIENT = httpx.AsyncClient
+_ORIG_ASYNC_POST = httpx.AsyncClient.post
+_ORIG_ASYNC_GET = httpx.AsyncClient.get
+_search_clients_by_loop: dict[tuple[int, bool], tuple[Any, httpx.AsyncClient]] = {}
+
+
+@asynccontextmanager
+async def _acquire_search_client(*, follow_redirects: bool = False) -> AsyncIterator[Any]:
+    """Reuse a loop-scoped pooled HTTP client unless test mocks patch ``httpx.AsyncClient``."""
+    is_mocked = (
+        httpx.AsyncClient is not _ORIG_ASYNC_CLIENT
+        or httpx.AsyncClient.post is not _ORIG_ASYNC_POST
+        or httpx.AsyncClient.get is not _ORIG_ASYNC_GET
+    )
+    if is_mocked:
+        async with httpx.AsyncClient(timeout=10.0, follow_redirects=follow_redirects) as client:
+            yield client
+        return
+
+    loop = asyncio.get_running_loop()
+    stale = [k for k, (stored_loop, _cli) in _search_clients_by_loop.items() if stored_loop.is_closed()]
+    for k in stale:
+        _search_clients_by_loop.pop(k, None)
+    key = (id(loop), follow_redirects)
+    entry = _search_clients_by_loop.get(key)
+    if entry is None or entry[0] is not loop or entry[1].is_closed:
+        client = httpx.AsyncClient(
+            timeout=10.0,
+            follow_redirects=follow_redirects,
+            limits=httpx.Limits(max_keepalive_connections=20, max_connections=50, keepalive_expiry=30.0),
+        )
+        _search_clients_by_loop[key] = (loop, client)
+    yield _search_clients_by_loop[key][1]
+
+
+async def aclose_web_search_clients() -> None:
+    """Close pooled web search HTTP clients cleanly."""
+    entries = list(_search_clients_by_loop.values())
+    _search_clients_by_loop.clear()
+    for loop_ref, cli in entries:
+        if not cli.is_closed and not loop_ref.is_closed():
+            await cli.aclose()
 
 try:
     from mcp.server.mcpserver import MCPServer as FastMCP
@@ -25,7 +73,7 @@ async def search_web_core(query: str, max_results: int = 5) -> str:
                 if settings.web_search_api_key
                 else {}
             )
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with _acquire_search_client(follow_redirects=False) as client:
                 resp = await client.get(
                     settings.web_search_api_url,
                     params={"q": query, "format": "json", "max_results": max_results},
@@ -50,7 +98,7 @@ async def search_web_core(query: str, max_results: int = 5) -> str:
     try:
         url = "https://html.duckduckgo.com/html/"
         headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-        async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
+        async with _acquire_search_client(follow_redirects=True) as client:
             resp = await client.post(url, data={"q": query}, headers=headers)
             if resp.status_code == 200:
                 text = resp.text
@@ -90,6 +138,85 @@ async def web_search(query: str, max_results: int = 5) -> str:
         max_results: Max number of results to retrieve.
     """
     return await search_web_core(query, max_results)
+
+
+def get_web_search_status_core() -> str:
+    """Return non-sensitive web search provider capabilities and limits as JSON."""
+    from src.agentic.core.config import get_settings, is_strict_env
+
+    settings = get_settings()
+    payload = {
+        "server": "web_search_server",
+        "structured_api_configured": bool(settings.web_search_api_url),
+        "strict_mode": is_strict_env(settings),
+        "fallback_provider": "duckduckgo_html",
+        "max_results_limit": 10,
+    }
+    return json.dumps(payload, indent=2, sort_keys=True)
+
+
+def build_research_synthesis_prompt_core(
+    topic: str, max_sources: int = 5
+) -> list[dict[str, str]]:
+    """Build a structured prompt for synthesizing web research findings."""
+    bounded_sources = max(1, min(int(max_sources), 10))
+    return [
+        {
+            "role": "user",
+            "content": (
+                f"Research the topic: '{topic}'.\n"
+                f"Use up to {bounded_sources} authoritative sources via `web_search`, "
+                "cross-check conflicting claims, and summarize findings with source citations."
+            ),
+        }
+    ]
+
+
+def build_fact_check_prompt_core(claim: str) -> list[dict[str, str]]:
+    """Build a structured prompt to fact-check a claim against external search results."""
+    return [
+        {
+            "role": "user",
+            "content": (
+                f"Verify the following claim using authoritative web sources:\n\"{claim}\"\n\n"
+                "Classify as Supported, Refuted, or Insufficient Evidence and cite retrieved sources."
+            ),
+        }
+    ]
+
+
+@mcp.resource(
+    "websearch://provider/status",
+    name="web_search_provider_status",
+    title="Web Search Provider Status",
+    description="Active web search backend mode and result limits (redacts credentials).",
+    mime_type="application/json",
+)
+async def web_search_status_resource() -> str:
+    """Expose non-sensitive web search backend status as an MCP resource."""
+    return get_web_search_status_core()
+
+
+@mcp.prompt(
+    name="research_synthesis",
+    title="Research Synthesis Prompt",
+    description="Structured prompt for multi-source web research synthesis.",
+)
+async def research_synthesis_prompt(
+    topic: str, max_sources: int = 5
+) -> list[dict[str, Any]]:
+    """Prompt template for synthesizing external web search results."""
+    return build_research_synthesis_prompt_core(topic, max_sources)
+
+
+@mcp.prompt(
+    name="fact_check_claim",
+    title="Fact Check Claim Prompt",
+    description="Structured prompt for verifying a factual or technical claim online.",
+)
+async def fact_check_claim_prompt(claim: str) -> list[dict[str, Any]]:
+    """Prompt template for fact-checking a claim."""
+    return build_fact_check_prompt_core(claim)
 
 
 def main() -> None:

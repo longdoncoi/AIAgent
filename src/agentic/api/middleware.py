@@ -1,7 +1,6 @@
 """FastAPI middlewares for distributed tracing, metrics, request-id, and rate limiting."""
 
 import asyncio
-import contextlib
 import ipaddress
 import logging
 import threading
@@ -10,13 +9,12 @@ import uuid
 from collections import defaultdict
 from typing import Any
 
-from fastapi import Request, Response
+from fastapi import Request
 from fastapi.responses import JSONResponse
 from opentelemetry import trace
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
-from starlette.background import BackgroundTask
-from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
-from starlette.responses import StreamingResponse
+from starlette.datastructures import MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from src.agentic.core.config import Settings, get_settings, is_strict_env
 from src.agentic.core.context import REQUEST_ID_VAR
@@ -153,6 +151,31 @@ class SlidingWindowRateLimiter:
             raise
         return _parse_retry(result)
 
+    async def ais_allowed(self, client_key: str, cost: int = 1) -> tuple[bool, int]:
+        """Async rate limit check using pooled ``redis.asyncio`` when active."""
+        if self._redis_client is not None and getattr(
+            type(self._redis_client), "__module__", ""
+        ).startswith("redis"):
+            from src.agentic.core.redis import get_async_redis_client
+
+            async_cli = get_async_redis_client(get_settings().redis_url)
+            if async_cli is not None:
+                now = time.time()
+                window_start = now - 60.0
+                redis_key = f"rl:{client_key}"
+                member = f"{now}:{uuid.uuid4().hex[:6]}"
+                try:
+                    res = await async_cli.eval(
+                        _RATE_LIMIT_SCRIPT, 1, redis_key, window_start, self.limit, now, member
+                    )
+                    return _parse_retry(res)
+                except Exception as ex:
+                    logger.error("Async Redis rate limiter evaluation failed: %s", ex)
+                    if self.enable_redis:
+                        raise RateLimiterUnavailable("Redis rate limiter unavailable") from ex
+                    raise
+        return self.is_allowed(client_key, cost=cost)
+
     def is_allowed(self, client_key: str, cost: int = 1) -> tuple[bool, int]:
         """Checks if request count is within limit_per_minute."""
         now = time.time()
@@ -185,6 +208,41 @@ class SlidingWindowRateLimiter:
             valid_times.append(now)
             self.requests[client_key] = valid_times
             return True, 0
+
+    async def ais_token_allowed(self, client_key: str, tokens: int) -> tuple[bool, int]:
+        """Async token quota check using pooled ``redis.asyncio`` when active."""
+        if not self.enable_token_limit:
+            return True, 0
+        if self._redis_client is not None and getattr(
+            type(self._redis_client), "__module__", ""
+        ).startswith("redis"):
+            from src.agentic.core.redis import get_async_redis_client
+
+            async_cli = get_async_redis_client(get_settings().redis_url)
+            if async_cli is not None:
+                now = time.time()
+                window_start = now - 60.0
+                redis_key = f"rl:tokens:{client_key}"
+                member = f"{now}:{tokens}:{uuid.uuid4().hex[:6]}"
+                try:
+                    res = await async_cli.eval(
+                        _TOKEN_LIMIT_SCRIPT,
+                        1,
+                        redis_key,
+                        window_start,
+                        tokens,
+                        self.token_limit,
+                        now,
+                        member,
+                    )
+                    return _parse_retry(res)
+                except Exception as ex:
+                    logger.error("Async Redis token limiter evaluation failed: %s", ex)
+                    if self.enable_redis:
+                        raise RateLimiterUnavailable("Redis rate limiter unavailable") from ex
+                    raise
+        return self.is_token_allowed(client_key, tokens)
+
     def is_token_allowed(self, client_key: str, tokens: int) -> tuple[bool, int]:
         """Checks if token consumption is within token_limit_per_minute."""
         if not self.enable_token_limit:
@@ -289,6 +347,24 @@ class FailClosedRateLimiter:
     def is_ready(self) -> bool:
         """Return True once a Redis-backed limiter is active."""
         return self.try_recover() is not None
+
+    async def ais_allowed(self, client_key: str, cost: int = 1) -> tuple[bool, int]:
+        recovered = self.try_recover()
+        if recovered is not None:
+            return await recovered.ais_allowed(client_key, cost=cost)
+        local_limiter = self._get_degraded_local()
+        if local_limiter is not None:
+            return local_limiter.is_allowed(client_key, cost=cost)
+        raise RateLimiterUnavailable("Authoritative Redis rate limiter is unavailable")
+
+    async def ais_token_allowed(self, client_key: str, tokens: int) -> tuple[bool, int]:
+        recovered = self.try_recover()
+        if recovered is not None:
+            return await recovered.ais_token_allowed(client_key, tokens)
+        local_limiter = self._get_degraded_local()
+        if local_limiter is not None:
+            return local_limiter.is_token_allowed(client_key, tokens)
+        raise RateLimiterUnavailable("Authoritative Redis rate limiter is unavailable")
 
     def is_allowed(self, client_key: str, cost: int = 1) -> tuple[bool, int]:
         recovered = self.try_recover()
@@ -398,20 +474,37 @@ def estimate_tokens_from_request(
     return max(floor, int(effective_bytes / 3.2))
 
 
-async def _read_body_with_cap(request: Request) -> int:
-    """Read the body via ``body()`` so BaseHTTPMiddleware replays it downstream.
-
-    Calling ``stream()`` here would consume the receive channel and hand an
-    empty body to the endpoint. ``body()`` is cached by Starlette and replayed
-    by ``_CachedRequest.wrapped_receive``.
-    """
+async def _read_asgi_body_with_cap(request: Request, receive: Receive) -> tuple[int, Receive]:
+    """Read and replay a size-capped ASGI HTTP request body without BaseHTTPMiddleware buffering."""
     declared = _parse_content_length(request)
     if declared > _MAX_BODY_BYTES:
         raise ValueError("Request body exceeds maximum permitted size")
-    body = await request.body()
-    if len(body) > _MAX_BODY_BYTES:
-        raise ValueError("Request body exceeds maximum permitted size")
-    return len(body)
+    buffered_events: list[Message] = []
+    total_bytes = 0
+    while True:
+        event = await receive()
+        buffered_events.append(event)
+        if event.get("type") == "http.request":
+            chunk = event.get("body", b"")
+            total_bytes += len(chunk)
+            if total_bytes > _MAX_BODY_BYTES:
+                raise ValueError("Request body exceeds maximum permitted size")
+            if not event.get("more_body", False):
+                break
+        elif event.get("type") == "http.disconnect":
+            break
+
+    idx = 0
+
+    async def replay_receive() -> Message:
+        nonlocal idx
+        if idx < len(buffered_events):
+            ev = buffered_events[idx]
+            idx += 1
+            return ev
+        return await receive()
+
+    return total_bytes, replay_receive
 
 
 def resolve_rate_limit_key(
@@ -443,166 +536,189 @@ def resolve_rate_limit_key(
     return f"ip:{resolve_client_ip(request)}"
 
 
-class RequestIDAndMetricsMiddleware(BaseHTTPMiddleware):
-    """Enforces Rate Limiting, OpenTelemetry Distributed Tracing, and Prometheus latency measurement."""
+class RequestIDAndMetricsMiddleware:
+    """Pure ASGI middleware for Rate Limiting, OTel Tracing, and end-to-end Prometheus latency."""
 
-    async def dispatch(
-        self, request: Request, call_next: RequestResponseEndpoint
-    ) -> Response:
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
         from src.agentic.api.deps import reset_verified_jwt_context, set_verified_jwt_context
 
-        request_id = request.headers.get("X-Request-ID", str(uuid.uuid4()))
+        request = Request(scope, receive=receive)
+        request_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())
         token = REQUEST_ID_VAR.set(request_id)
         jwt_ctx_token: object | None = None
+        path = request.url.path
+        start_time = time.perf_counter()
+        effective_receive = receive
+
         try:
-            return await self._dispatch(
-                request, call_next, request_id, set_jwt_ctx=lambda tok, pl: set_verified_jwt_context(tok, pl)
-            )
+            # Preflight and health/metrics endpoints bypass rate limits.
+            if request.method != "OPTIONS" and not path.startswith(("/health", "/ready", "/metrics")):
+                verified_sink: dict[str, Any] = {}
+                rate_key = await asyncio.to_thread(resolve_rate_limit_key, request, verified_sink)
+                if "payload" in verified_sink:
+                    jwt_ctx_token = set_verified_jwt_context(
+                        verified_sink["token"], verified_sink["payload"]
+                    )
+                try:
+                    if isinstance(_rate_limiter, (SlidingWindowRateLimiter, FailClosedRateLimiter)):
+                        allowed, retry_after = await _rate_limiter.ais_allowed(rate_key)
+                    else:
+                        allowed, retry_after = await asyncio.to_thread(
+                            _rate_limiter.is_allowed, rate_key
+                        )
+                except RateLimiterUnavailable:
+                    RATE_LIMIT_REJECTIONS_TOTAL.labels(layer="unavailable").inc()
+                    resp = self._error_response(
+                        request_id, 503, "Rate limiter unavailable", None, start_time
+                    )
+                    await resp(scope, receive, send)
+                    return
+                if not allowed:
+                    RATE_LIMIT_REJECTIONS_TOTAL.labels(layer="request").inc()
+                    logger.warning("Rate limit exceeded for key: %s", rate_key)
+                    resp = self._error_response(
+                        request_id,
+                        429,
+                        "Rate limit exceeded. Please slow down.",
+                        {"Retry-After": str(retry_after)},
+                        start_time,
+                    )
+                    await resp(scope, receive, send)
+                    return
+
+                if _settings.enable_token_rate_limit and path.startswith(
+                    ("/api/v1/chat", "/a2a/tasks", "/tasks")
+                ):
+                    try:
+                        actual_bytes, effective_receive = await _read_asgi_body_with_cap(
+                            request, receive
+                        )
+                    except ValueError:
+                        resp = self._error_response(
+                            request_id, 413, "Payload too large", None, start_time
+                        )
+                        await resp(scope, receive, send)
+                        return
+
+                    estimated_tokens = estimate_tokens_from_request(
+                        _parse_content_length(request),
+                        request.headers.get("content-type", ""),
+                        is_chunked=request.headers.get("transfer-encoding", "").lower() == "chunked",
+                        actual_bytes=actual_bytes,
+                    )
+                    max_output = int(
+                        get_policy_manager().get_guardrails_config().get("max_output_tokens", 4096)
+                    )
+                    estimated_tokens += max_output
+                    try:
+                        if isinstance(
+                            _rate_limiter, (SlidingWindowRateLimiter, FailClosedRateLimiter)
+                        ):
+                            tok_allowed, tok_retry = await _rate_limiter.ais_token_allowed(
+                                rate_key, estimated_tokens
+                            )
+                        else:
+                            tok_allowed, tok_retry = await asyncio.to_thread(
+                                _rate_limiter.is_token_allowed, rate_key, estimated_tokens
+                            )
+                    except RateLimiterUnavailable:
+                        RATE_LIMIT_REJECTIONS_TOTAL.labels(layer="unavailable").inc()
+                        resp = self._error_response(
+                            request_id, 503, "Rate limiter unavailable", None, start_time
+                        )
+                        await resp(scope, receive, send)
+                        return
+                    if not tok_allowed:
+                        RATE_LIMIT_REJECTIONS_TOTAL.labels(layer="token").inc()
+                        logger.warning(
+                            "Token tier rate limit exceeded for key %s (estimated=%d)",
+                            rate_key,
+                            estimated_tokens,
+                        )
+                        resp = self._error_response(
+                            request_id,
+                            429,
+                            f"Token tier rate limit exceeded ({_settings.token_rate_limit_per_minute} tokens/min).",
+                            {"Retry-After": str(tok_retry)},
+                            start_time,
+                        )
+                        await resp(scope, receive, send)
+                        return
+
+            tracer = trace.get_tracer("agentic-api")
+            extracted_context = TraceContextTextMapPropagator().extract(carrier=request.headers)
+            span_name = f"HTTP {request.method} {path}"
+            with tracer.start_as_current_span(span_name, context=extracted_context) as span:
+                span.set_attribute("http.method", request.method)
+                span.set_attribute("http.url", str(request.url))
+                span.set_attribute("http.request_id", request_id)
+                trace_id = format(span.get_span_context().trace_id, "032x")
+
+                status_label = "error"
+                started_response = False
+                observed = False
+
+                def _observe_once() -> None:
+                    nonlocal observed
+                    if not observed:
+                        observed = True
+                        REQUEST_DURATION.labels(
+                            component="api", status=status_label
+                        ).observe(time.perf_counter() - start_time)
+
+                async def send_wrapper(message: Message) -> None:
+                    nonlocal status_label, started_response
+                    msg_type = message.get("type")
+                    if msg_type == "http.response.start":
+                        started_response = True
+                        status_code = int(message.get("status", 200))
+                        status_label = "success" if status_code < 500 else "error"
+                        headers = MutableHeaders(scope=message)
+                        headers["X-Request-ID"] = request_id
+                        headers["X-Trace-ID"] = trace_id
+                        headers["X-Response-Time"] = f"{time.perf_counter() - start_time:.4f}s"
+                    await send(message)
+                    if msg_type == "http.response.body" and not message.get("more_body", False):
+                        _observe_once()
+
+                try:
+                    await self.app(scope, effective_receive, send_wrapper)
+                except Exception as exc:
+                    logger.error(
+                        "Unhandled exception on %s %s: %s",
+                        request.method,
+                        path,
+                        exc,
+                        exc_info=True,
+                    )
+                    span.record_exception(exc)
+                    span.set_status(trace.StatusCode.ERROR, str(exc))
+                    status_label = "error"
+                    if not started_response:
+                        err_resp = self._error_response(
+                            request_id, 500, "Internal Server Error", None, start_time
+                        )
+                        err_resp.headers["X-Trace-ID"] = trace_id
+                        err_resp.headers["X-Response-Time"] = (
+                            f"{time.perf_counter() - start_time:.4f}s"
+                        )
+                        observed = True
+                        await err_resp(scope, effective_receive, send)
+                        return
+                finally:
+                    if started_response and not observed:
+                        _observe_once()
         finally:
-            if hasattr(request.state, "_jwt_ctx_token"):
-                reset_verified_jwt_context(request.state._jwt_ctx_token)
             if jwt_ctx_token is not None:
                 reset_verified_jwt_context(jwt_ctx_token)
             REQUEST_ID_VAR.reset(token)
-
-    async def _dispatch(
-        self,
-        request: Request,
-        call_next: RequestResponseEndpoint,
-        request_id: str,
-        *,
-        set_jwt_ctx: Any = None,
-    ) -> Response:
-        path = request.url.path
-        start_time = time.perf_counter()
-
-        # Preflight requests must never consume quota or be rejected.
-        if request.method != "OPTIONS" and not path.startswith(("/health", "/ready", "/metrics")):
-            verified_sink: dict[str, Any] = {}
-            rate_key = await asyncio.to_thread(resolve_rate_limit_key, request, verified_sink)
-            if set_jwt_ctx is not None and "payload" in verified_sink:
-                request.state._jwt_ctx_token = set_jwt_ctx(
-                    verified_sink["token"], verified_sink["payload"]
-                )
-            try:
-                allowed, retry_after = await asyncio.to_thread(
-                    _rate_limiter.is_allowed, rate_key
-                )
-            except RateLimiterUnavailable:
-                RATE_LIMIT_REJECTIONS_TOTAL.labels(layer="unavailable").inc()
-                return self._error_response(
-                    request_id, 503, "Rate limiter unavailable", None, start_time
-                )
-            if not allowed:
-                RATE_LIMIT_REJECTIONS_TOTAL.labels(layer="request").inc()
-                logger.warning("Rate limit exceeded for key: %s", rate_key)
-                return self._error_response(
-                    request_id,
-                    429,
-                    "Rate limit exceeded. Please slow down.",
-                    {"Retry-After": str(retry_after)},
-                    start_time,
-                )
-
-            if _settings.enable_token_rate_limit and path.startswith(
-                ("/api/v1/chat", "/a2a/tasks", "/tasks")
-            ):
-                try:
-                    actual_bytes = await _read_body_with_cap(request)
-                except ValueError:
-                    return self._error_response(request_id, 413, "Payload too large", None, start_time)
-
-                estimated_tokens = estimate_tokens_from_request(
-                    _parse_content_length(request),
-                    request.headers.get("content-type", ""),
-                    is_chunked=request.headers.get("transfer-encoding", "").lower() == "chunked",
-                    actual_bytes=actual_bytes,
-                )
-                # LLM cost includes generated tokens, not only prompt bytes.
-                max_output = int(
-                    get_policy_manager().get_guardrails_config().get("max_output_tokens", 4096)
-                )
-                estimated_tokens += max_output
-                try:
-                    tok_allowed, tok_retry = await asyncio.to_thread(
-                        _rate_limiter.is_token_allowed, rate_key, estimated_tokens
-                    )
-                except RateLimiterUnavailable:
-                    RATE_LIMIT_REJECTIONS_TOTAL.labels(layer="unavailable").inc()
-                    return self._error_response(
-                        request_id, 503, "Rate limiter unavailable", None, start_time
-                    )
-                if not tok_allowed:
-                    RATE_LIMIT_REJECTIONS_TOTAL.labels(layer="token").inc()
-                    logger.warning(
-                        "Token tier rate limit exceeded for key %s (estimated=%d)",
-                        rate_key,
-                        estimated_tokens,
-                    )
-                    return self._error_response(
-                        request_id,
-                        429,
-                        f"Token tier rate limit exceeded ({_settings.token_rate_limit_per_minute} tokens/min).",
-                        {"Retry-After": str(tok_retry)},
-                        start_time,
-                    )
-
-        tracer = trace.get_tracer("agentic-api")
-        extracted_context = TraceContextTextMapPropagator().extract(carrier=request.headers)
-        span_name = f"HTTP {request.method} {request.url.path}"
-        with tracer.start_as_current_span(span_name, context=extracted_context) as span:
-            span.set_attribute("http.method", request.method)
-            span.set_attribute("http.url", str(request.url))
-            span.set_attribute("http.request_id", request_id)
-
-            trace_id = format(span.get_span_context().trace_id, "032x")
-            status_label = "error"
-            streaming = False
-            try:
-                response = await call_next(request)
-                # Availability SLO counts only server failures as errors. Client
-                # mistakes/rejections (4xx) are successful API handling.
-                status_label = "success" if response.status_code < 500 else "error"
-                streaming = self._is_streaming_response(response)
-            except Exception as e:
-                logger.error(
-                    "Unhandled exception on %s %s: %s", request.method, request.url.path, e,
-                    exc_info=True,
-                )
-                span.record_exception(e)
-                span.set_status(trace.StatusCode.ERROR, str(e))
-                self._set_correlation_headers(response := self._error_response(
-                    request_id, 500, "Internal Server Error", None
-                ), request_id, trace_id, time.perf_counter() - start_time)
-                return response
-            finally:
-                duration = time.perf_counter() - start_time
-                # Streaming bodies are consumed after dispatch returns; observe
-                # their latency when the stream finishes or disconnects instead.
-                if not streaming:
-                    REQUEST_DURATION.labels(
-                        component="api", status=status_label
-                    ).observe(duration)
-
-            self._set_correlation_headers(response, request_id, trace_id, time.perf_counter() - start_time)
-            if streaming:
-                self._attach_stream_duration_observer(response, start_time, status_label)
-            return response
-
-    @staticmethod
-    def _observe_stream_duration(start_time: float, status_label: str) -> None:
-        """Observe streaming latency only after the response body has completed."""
-        REQUEST_DURATION.labels(component="api", status=status_label).observe(
-            time.perf_counter() - start_time
-        )
-
-    @staticmethod
-    def _set_correlation_headers(
-        response: Response, request_id: str, trace_id: str, duration: float
-    ) -> None:
-        response.headers["X-Request-ID"] = request_id
-        response.headers["X-Trace-ID"] = trace_id
-        response.headers["X-Response-Time"] = f"{duration:.4f}s"
 
     @staticmethod
     def _error_response(
@@ -624,56 +740,3 @@ class RequestIDAndMetricsMiddleware(BaseHTTPMiddleware):
                 component="api", status="success" if status_code < 500 else "error"
             ).observe(time.perf_counter() - start_time)
         return response
-
-    @staticmethod
-    def _is_streaming_response(response: Any) -> bool:
-        """Detects StreamingResponse, BaseHTTPMiddleware _StreamingResponse, or SSE."""
-        if isinstance(response, StreamingResponse):
-            return True
-        if getattr(response, "body_iterator", None) is not None:
-            return True
-        headers = getattr(response, "headers", None)
-        content_type = headers.get("content-type", "") if headers is not None else ""
-        return "text/event-stream" in str(content_type).lower()
-
-    def _attach_stream_duration_observer(
-        self, response: Any, start_time: float, status_label: str
-    ) -> None:
-        """Records full end-to-end streaming duration upon completion or disconnect."""
-        observed = False
-
-        def _record_once() -> None:
-            nonlocal observed
-            if not observed:
-                observed = True
-                self._observe_stream_duration(start_time, status_label)
-
-        body_iterator = getattr(response, "body_iterator", None)
-        if body_iterator is not None and hasattr(body_iterator, "__aiter__"):
-            async def _tracked_body_iterator() -> Any:
-                try:
-                    async for chunk in body_iterator:
-                        yield chunk
-                finally:
-                    aclose = getattr(body_iterator, "aclose", None)
-                    if callable(aclose):
-                        with contextlib.suppress(Exception):
-                            await aclose()
-                    _record_once()
-
-            response.body_iterator = _tracked_body_iterator()
-
-        response.background = self._compose_background(
-            getattr(response, "background", None),
-            BackgroundTask(_record_once),
-        )
-
-    @staticmethod
-    def _compose_background(current: Any, added: BackgroundTask) -> BackgroundTask:
-        from starlette.background import BackgroundTasks
-
-        if current is None:
-            return added
-        tasks = current if isinstance(current, BackgroundTasks) else BackgroundTasks([current])
-        tasks.add_task(added.func, *added.args, **added.kwargs)
-        return tasks

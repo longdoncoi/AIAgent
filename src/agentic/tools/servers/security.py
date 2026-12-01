@@ -88,7 +88,23 @@ class MCPServiceAuthMiddleware:
         requests = payload if isinstance(payload, list) else [payload]
         policy = get_policy_manager()
         for request in requests:
-            if not isinstance(request, dict) or request.get("method") != "tools/call":
+            if not isinstance(request, dict):
+                continue
+            method = request.get("method")
+            if method == "resources/read":
+                params = request.get("params") or {}
+                uri = params.get("uri") if isinstance(params, dict) else None
+                if (
+                    not isinstance(uri, str)
+                    or not uri.strip()
+                    or ".." in uri
+                    or "\x00" in uri
+                    or not uri.startswith(("repo://", "sandbox://", "websearch://"))
+                ):
+                    await self._deny(send, 403, "Disallowed or malformed MCP resource URI.")
+                    return False
+                continue
+            if method != "tools/call":
                 continue
             params = request.get("params") or {}
             tool_name = str(params.get("name") or "")

@@ -1,0 +1,27 @@
+# ==============================================================================
+# Chaos Mesh drill: partition API pods from the PostgreSQL primary.
+# Readiness must fail closed (HTTP 503) while the partition is active and
+# recover automatically after the experiment is removed.
+# ==============================================================================
+apiVersion: chaos-mesh.org/v1alpha1
+kind: NetworkChaos
+metadata:
+  name: agentic-api-postgres-partition
+  namespace: agentic-platform
+spec:
+  action: partition
+  mode: all
+  duration: "60s"
+  selector:
+    namespaces:
+      - agentic-platform
+    labelSelectors:
+      app: agentic-api
+  direction: to
+  target:
+    mode: all
+    selector:
+      namespaces:
+        - agentic-platform
+      labelSelectors:
+        cnpg.io/cluster: postgres

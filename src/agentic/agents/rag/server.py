@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager, suppress
 from urllib.parse import urlparse
 
 import uvicorn
-from fastapi import FastAPI
+from starlette.applications import Starlette
 
 from src.agentic.a2a.cards import RAG_AGENT_CARD
 from src.agentic.a2a.executor import create_a2a_server
@@ -34,7 +34,7 @@ async def _poll_rag_invalidation(stop: asyncio.Event) -> None:
 
 
 @asynccontextmanager
-async def _rag_lifespan(app: FastAPI) -> AsyncIterator[None]:
+async def _rag_lifespan(app: Starlette) -> AsyncIterator[None]:
     """Run the cross-replica invalidation poller on every RAGAgent pod."""
     stop_poller = asyncio.Event()
     poller = asyncio.create_task(_poll_rag_invalidation(stop_poller))

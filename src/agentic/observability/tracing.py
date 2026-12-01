@@ -66,6 +66,16 @@ def configure_tracing(settings: Settings | None = None) -> TracerProvider | None
 configure_tracing()
 
 
+def shutdown_tracing() -> bool:
+    """Flush and shut down the active TracerProvider on shutdown."""
+    provider = trace.get_tracer_provider()
+    if not isinstance(provider, TracerProvider):
+        return False
+    provider.force_flush()
+    provider.shutdown()
+    return True
+
+
 def get_tracer(name: str = "agentic-platform") -> trace.Tracer:
     """Returns an OpenTelemetry tracer."""
     return trace.get_tracer(name)

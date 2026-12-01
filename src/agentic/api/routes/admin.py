@@ -3,7 +3,7 @@
 import asyncio
 import logging
 import uuid
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
@@ -21,7 +21,12 @@ from src.agentic.memory.data_lifecycle import (
 from src.agentic.memory.redis_saver import RedisSaver
 from src.agentic.memory.short_term import get_checkpointer
 from src.agentic.safety.policy import reload_policy_manager
-from src.agentic.tools.mcp_client import reload_mcp_client_manager
+from src.agentic.tools.mcp_client import get_mcp_client_manager, reload_mcp_client_manager
+from src.agentic.workflows.client import get_temporal_client
+from src.agentic.workflows.rag_workflow import (
+    DeltaDocumentEvent,
+    RealtimeKnowledgeCdcWorkflow,
+)
 
 logger = logging.getLogger(__name__)
 _AUDIT_LOGGER = logging.getLogger("agentic.audit.data_lifecycle")
@@ -44,9 +49,24 @@ async def reload_configs_endpoint(
     user_id = current_user.get("user_id", "admin")
     logger.info(f"Admin '{user_id}' requested system configuration hot-reload.")
 
-    # 1. Reload policies
+    # 1. Reload policies & invalidate compiled sub-agent graphs so refreshed tools apply
     reload_policy_manager()
+    try:
+        await get_mcp_client_manager().aclose()
+    except Exception:
+        logger.debug("Ignoring MCP client close during reload", exc_info=True)
     reload_mcp_client_manager()
+    from src.agentic.a2a.client import get_a2a_client
+    from src.agentic.agents.chat.graph import reset_chat_graph
+    from src.agentic.agents.coding.graph import reset_coding_graph
+    from src.agentic.agents.rag.graph import reset_rag_graph
+
+    reset_chat_graph()
+    reset_coding_graph()
+    reset_rag_graph()
+    a2a_cli = get_a2a_client()
+    if hasattr(a2a_cli, "_local_executors"):
+        a2a_cli._local_executors.clear()
 
     # 2. Reset gateway circuit breaker & models
     reload_gateway_config()
@@ -150,24 +170,14 @@ async def purge_user_data_endpoint(
 
 @router.post("/rag/cdc")
 async def trigger_rag_cdc_endpoint(
-    payload: dict[str, Any],
+    payload: DeltaDocumentEvent,
     current_user: dict[str, Any] = Depends(require_role(["admin"])),
 ) -> dict[str, Any]:
     """Trigger durable CDC delta RAG ingestion via Temporal (or direct activity fallback)."""
-    from src.agentic.workflows.rag_workflow import (
-        DeltaDocumentEvent,
-        RealtimeKnowledgeCdcWorkflow,
-        ingest_delta_document_activity,
-    )
-
-    event = DeltaDocumentEvent(**payload)
+    event = payload
     settings = get_settings()
     try:
-        from temporalio.client import Client
-
-        client = await Client.connect(
-            settings.temporal_host, namespace=settings.temporal_namespace
-        )
+        client = await get_temporal_client(settings)
         handle = await client.start_workflow(
             RealtimeKnowledgeCdcWorkflow.run,
             event.model_dump(),
@@ -181,5 +191,107 @@ async def trigger_rag_cdc_endpoint(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail=f"Temporal CDC dispatch unavailable: {exc}",
             ) from exc
+        from src.agentic.workflows.rag_workflow import ingest_delta_document_activity
+
         result = await ingest_delta_document_activity(event.model_dump())
-        return {"status": "completed_inline", **result}
+        return {**result, "status": "completed_inline"}
+
+
+class WorkflowSignalRequest(BaseModel):
+    """Allowlisted Temporal signal request payload."""
+
+    signal_name: Literal[
+        "pause",
+        "resume",
+        "cancel_execution",
+        "submit_approval",
+        "cancel_ingestion",
+        "enqueue_delta_event",
+    ]
+    payload: dict[str, Any] | str | None = None
+
+
+class WorkflowUpdateRequest(BaseModel):
+    """Allowlisted Temporal synchronous update request payload."""
+
+    update_name: Literal[
+        "approve_and_continue",
+        "append_step",
+        "enqueue_delta_event_sync",
+        "update_ingestion_paths",
+    ]
+    payload: dict[str, Any]
+
+
+@router.get("/workflows/{workflow_id}/status")
+async def query_workflow_status_endpoint(
+    workflow_id: str,
+    query_name: Literal[
+        "get_status", "get_progress", "get_results", "get_pending_approval"
+    ] = Query(default="get_status"),
+    current_user: dict[str, Any] = Depends(require_role(["admin"])),
+) -> dict[str, Any]:
+    """Query live deterministic state from a running or completed Temporal workflow."""
+    settings = get_settings()
+    try:
+        client = await get_temporal_client(settings)
+        handle = client.get_workflow_handle(workflow_id)
+        result = await handle.query(query_name)
+        return {"workflow_id": workflow_id, "query": query_name, "result": result}
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Temporal workflow query failed: {exc}",
+        ) from exc
+
+
+@router.post("/workflows/{workflow_id}/signal")
+async def signal_workflow_endpoint(
+    workflow_id: str,
+    req: WorkflowSignalRequest,
+    current_user: dict[str, Any] = Depends(require_role(["admin"])),
+) -> dict[str, Any]:
+    """Send an allowlisted control or HITL approval signal to a Temporal workflow."""
+    settings = get_settings()
+    try:
+        client = await get_temporal_client(settings)
+        handle = client.get_workflow_handle(workflow_id)
+        if req.payload is not None:
+            await handle.signal(req.signal_name, req.payload)
+        else:
+            await handle.signal(req.signal_name)
+        return {
+            "status": "signaled",
+            "workflow_id": workflow_id,
+            "signal": req.signal_name,
+        }
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Temporal workflow signal failed: {exc}",
+        ) from exc
+
+
+@router.post("/workflows/{workflow_id}/update")
+async def update_workflow_endpoint(
+    workflow_id: str,
+    req: WorkflowUpdateRequest,
+    current_user: dict[str, Any] = Depends(require_role(["admin"])),
+) -> dict[str, Any]:
+    """Execute a validated, synchronous Temporal ``@workflow.update`` handler."""
+    settings = get_settings()
+    try:
+        client = await get_temporal_client(settings)
+        handle = client.get_workflow_handle(workflow_id)
+        result = await handle.execute_update(req.update_name, req.payload)
+        return {
+            "status": "updated",
+            "workflow_id": workflow_id,
+            "update": req.update_name,
+            "result": result,
+        }
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Temporal workflow update failed: {exc}",
+        ) from exc

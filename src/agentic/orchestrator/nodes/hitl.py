@@ -160,7 +160,9 @@ async def hitl_node(state: AgentState) -> dict[str, Any]:
             if modified_input is not None and str(modified_input).strip():
                 from src.agentic.safety.guardrails import get_guardrails
 
-                sanitized_input = get_guardrails().sanitize_input(str(modified_input))
+                sanitized_input = await asyncio.to_thread(
+                    get_guardrails().sanitize_input, str(modified_input)
+                )
                 updated_steps = [
                     s.model_copy(update={"input_query": sanitized_input})
                     if s.id == high_risk_step.id

@@ -1,5 +1,15 @@
 # activeContext.md — Trạng thái hoạt động hiện tại
 
+## Cập nhật 2026-12-01 — P0/P1 remediation: JWT production, release gate, E2E/HA/governance
+
+- **P0 JWT production**: giữ và kiểm chứng bản sửa trong working tree (`deploy/k8s/configmap-secrets.yaml`, `src/agentic/core/config.py`, `src/agentic/api/deps.py`, production overlay, CI release job). Production render nạp vào `Settings` đạt `RENDERED_PRODUCTION_API_SETTINGS=PASS`; regression `tests/unit/test_p0_jwt_deployment_coherence.py` PASS.
+- **Strict release gate**: thêm `evals/release_config.py` kiểm tra fail-closed JWT/JWKS/CORS/LiteLLM/embedding/Postgres/release flags; `evals/release_gate.py` ghi `evidence/prr/release-gate.json` với SHA, timestamp, từng stage, blockers, `all_passed`, `production_ready`, verdict. CI có `workflow_dispatch` để chạy gate và upload evidence. Local strict gate fail-closed đúng thiết kế (hiện báo thiếu toàn bộ release env; khi cấu hình đủ nhưng không có gateway thật sẽ fail `LLM gateway unreachable — no real generation or LLM judging possible`); không có bằng chứng release giả.
+- **Real E2E/load/chaos harness**: `tests/e2e/test_api.py` dùng compiled Supervisor graph thật (chỉ stub A2A client); `tests/e2e/test_live_stack.py` chạy khi có `E2E_BASE_URL` + bearer token và ghi `evidence/e2e/live-stack.json`; `.github/workflows/live-e2e.yml` có live E2E, soak 100 users/5 phút với SLO gate của `tests/load/quality_gate.py`, và chaos drill cần self-hosted runner + `--confirm`; manifests `deploy/chaos/{pod-kill,network-partition}.yaml` và `scripts/run_chaos_drill.py` ghi evidence fail-closed.
+- **HA/DR overlay**: `deploy/overlays/production-ha/` thay Postgres bằng CloudNativePG 3 instances + WAL archive/PITR 30 ngày + `ScheduledBackup`, Qdrant 3 node/RF3/WCF2 + bootstrap đúng peer + PDB + reconcile CronJob, Temporal 2 replica + database/role riêng + schema Job, xóa Redis single-node để buộc managed Redis multi-AZ qua `REDIS_URL`/`REDIS_STATE_URL`; ArgoCD production Application trỏ `deploy/overlays/production-ha`. Bổ sung NetworkPolicy cho CNPG, Qdrant P2P, Temporal→CNPG, PITR readiness; CronJob `postgres-pitr-readiness` fail-closed nếu archive lag > 900s hoặc <2 standby streaming. Overlay-added Qdrant CronJob được pin qua image transformer riêng và release workflow cập nhật cả `deploy/k8s/kustomization.yaml` lẫn overlay; `README.md` mô tả prerequisite, migration, verify sau sync và restore drill.
+- **Release governance**: `scripts/validate_release_signoff.py` là validator duy nhất cho mô hình hai commit (board ký parent, tag trỏ attestation-only commit); `evidence/signoff/release-board.template.json` có đủ 9 ghế nhưng `template=true`, `production_ready=false`; `scripts/setup_github_governance.py` dry-run/apply/verify branch protection, ruleset main + tag, production environment không admin bypass; runbook `docs/runbooks/github-governance.md` và `docs/runbooks/live-release-verification.md` (live E2E, soak, chaos, HA/PITR, evidence bundle). CI gọi validator thay vì inline script, kiểm tra template, render cả hai overlay và chạy HA regression tests.
+- **Đo kiểm local**: Ruff PASS; mypy PASS **108 files**; full suite `602 passed, 5 skipped`; coverage tổng **90.52%**, line **92.81%**, branch **82.92%**, core line **98.17%** (đạt gate 98%); `kubectl kustomize` render production + production-ha thành công, production-ha **141 resources**, không còn Redis single-node và không còn image placeholder ngoài `sha-REPLACE_WITH_COMMIT_SHA` được release workflow thay thế.
+- **Blocker bên ngoài vẫn giữ nguyên**: không có Docker/kind/K8s context, LiteLLM/embedding/Qdrant thật, GitHub token `admin: false`, chưa có tag/9 chữ ký Board. Vì vậy chưa thể tuyên bố production-ready; cần chạy live E2E/load/chaos, restore drill PITR thật, cấu hình GitHub governance và thu chữ ký trước go-live.
+
 ## Cập nhật 2026-11-28 — Khắc phục critical branch coverage CI
 
 - Run GitHub Actions `46152395575` đã qua Gitleaks, lint/audit và manifest validation; 554/554 test pass nhưng quality gate fail vì `src/agentic/memory/short_term.py` branch coverage `84.85% < 85.00%`.
@@ -72,7 +82,8 @@
 
 1. Provision cụm dịch vụ production/staging thật (LiteLLM với `reasoning-llm` Qwen3-72B/frontier + `BAAI/bge-m3`, Qdrant, Redis, PostgreSQL/PgBouncer, OTel/Tempo) và chạy `evals/release_gate.py` đạt PASS toàn bộ (`ragas` + `deepeval`).
 2. Chạy load/soak 100 users >=5 phút, chaos, cross-tenant probing, cross-pod approval-key probing, RTBF đối soát từng backend và migration/retention drill trên cluster thật.
-3. Cấu hình WAL archiving/off-cluster PITR và diễn tập restore (logical PVC backup hiện tại không đạt `RPO=0`).
-4. Xác thực ExternalSecret/Vault, Alertmanager/Slack, LiteLLM budget rejection và spend-log allocation trên runtime thật.
-5. Cấu hình GitHub secrets/variables, branch protection, push thay đổi và xác nhận mọi remote CI job xanh.
-6. Thu đủ 9 chữ ký Release Board theo giao thức `C -> A -> tag`; không tự tạo `evidence/signoff/release-board.json`.
+3. HA overlay đã cấu hình CNPG WAL/PITR, nhưng **chưa diễn tập restore PITR thật** trên cluster; logical PVC backup hiện tại không đạt `RPO=0`.
+4. Xác thực ExternalSecret/Vault, managed Redis multi-AZ, Alertmanager/Slack, LiteLLM budget rejection và spend-log allocation trên runtime thật.
+5. Chạy `scripts/setup_github_governance.py --apply` bằng token có quyền admin, xác nhận `--verify-only` PASS, cấu hình GitHub secrets/variables và push thay đổi.
+6. Chạy live E2E + soak 100 users/5 phút + chaos drill trên cluster thật; lưu evidence `evidence/e2e/live-stack.json`, `evidence/load/`, `evidence/chaos/chaos-drill.json`.
+7. Thu đủ 9 chữ ký Release Board theo giao thức `C -> A -> tag`; không tự tạo `evidence/signoff/release-board.json`.

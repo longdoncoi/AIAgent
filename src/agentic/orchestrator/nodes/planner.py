@@ -328,10 +328,14 @@ async def planner_node(state: AgentState) -> dict[str, Any]:
                     if memories:
                         from src.agentic.safety.guardrails import get_guardrails
 
-                        mem_lines = "\n".join(
-                            f"- [{m.category}] "
-                            f"{get_guardrails().sanitize_input(m.content[:240])}"
+                        guard = get_guardrails()
+                        sanitized_memories = [
+                            await asyncio.to_thread(guard.sanitize_input, m.content[:240])
                             for m in memories
+                        ]
+                        mem_lines = "\n".join(
+                            f"- [{m.category}] {clean_mem}"
+                            for m, clean_mem in zip(memories, sanitized_memories, strict=True)
                         )
                         raw_messages.append(
                             HumanMessage(content=f"Relevant Long-Term Memory:\n{mem_lines}")

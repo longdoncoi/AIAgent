@@ -977,6 +977,9 @@ async def test_redis_saver_full_lifecycle_with_mocked_redis():
     mock_async_redis = MagicMock()
 
     # Setup mocked redis client
+    mock_sync_pipe = MagicMock()
+    mock_sync_pipe.execute.return_value = [True, 1, True]
+    mock_sync_redis.pipeline.return_value = mock_sync_pipe
     mock_sync_redis.ping.return_value = True
     mock_sync_redis.get.return_value = None
     mock_sync_redis.set.return_value = True
@@ -984,6 +987,9 @@ async def test_redis_saver_full_lifecycle_with_mocked_redis():
     mock_sync_redis.rpush.return_value = 1
     mock_sync_redis.expire.return_value = True
 
+    mock_async_pipe = MagicMock()
+    mock_async_pipe.execute = AsyncMock(return_value=[True, 1, True])
+    mock_async_redis.pipeline.return_value = mock_async_pipe
     mock_async_redis.ping = AsyncMock(return_value=True)
     mock_async_redis.get = AsyncMock(return_value=None)
     mock_async_redis.set = AsyncMock(return_value=True)
@@ -1012,14 +1018,16 @@ async def test_redis_saver_full_lifecycle_with_mocked_redis():
             # Put
             saved_cfg = saver.put(config, checkpoint, metadata, new_versions={})
             assert saved_cfg["configurable"]["checkpoint_id"] == "cp_001"
-            assert mock_sync_redis.set.called
+            assert mock_sync_pipe.set.called
+            assert mock_sync_pipe.execute.called
 
             # Put writes
             saver.put_writes(saved_cfg, writes=[("msg", "val")], task_id="task_1")
 
             # Async methods with mocked Redis
             await saver.aput(config, checkpoint, metadata, new_versions={})
-            assert mock_async_redis.set.called
+            assert mock_async_pipe.set.called
+            assert mock_async_pipe.execute.await_count >= 1
 
             # Async get
             mock_async_redis.get = AsyncMock(return_value=saver._sign_and_serialize(checkpoint))

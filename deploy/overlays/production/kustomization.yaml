@@ -23,6 +23,16 @@ patches:
         path: /spec/rules/0/host
         value: api.prod.company.internal
   - target:
+      kind: ConfigMap
+      name: agentic-config
+    patch: |-
+      - op: replace
+        path: /data/ALLOWED_ORIGINS
+        value: '["https://app.prod.company.internal"]'
+      - op: replace
+        path: /data/JWT_JWKS_URL
+        value: https://auth.prod.company.internal/.well-known/jwks.json
+  - target:
       kind: SecretStore
       name: agentic-vault-store
     patch: |-

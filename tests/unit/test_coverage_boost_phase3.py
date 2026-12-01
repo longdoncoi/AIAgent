@@ -710,12 +710,22 @@ def test_build_react_graph_variants():
     """Test build_react_graph with str prompt, Path prompt, and None."""
     mock_model = MagicMock()
 
-    with patch("src.agentic.agents.base.create_react_agent") as mock_create:
+    with patch("src.agentic.agents.base.create_agent") as mock_create:
         build_react_graph(model=mock_model, tools=[], prompt="String prompt")
-        mock_create.assert_called_with(model=mock_model, tools=[], prompt="String prompt")
+        mock_create.assert_called_with(
+            model=mock_model,
+            tools=[],
+            system_prompt="String prompt",
+            middleware=(),
+        )
 
         build_react_graph(model=mock_model, tools=[], prompt=None)
-        mock_create.assert_called_with(model=mock_model, tools=[], prompt="")
+        mock_create.assert_called_with(
+            model=mock_model,
+            tools=[],
+            system_prompt=None,
+            middleware=(),
+        )
 
 
 # ============================================================================

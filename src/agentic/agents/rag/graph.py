@@ -29,3 +29,10 @@ def get_rag_graph() -> Any:
                 prompt=prompt_path,
             )
     return _rag_graph_instance
+
+
+def reset_rag_graph() -> None:
+    """Reset the cached RAGAgent graph so config/tool reloads take effect."""
+    global _rag_graph_instance
+    with _graph_lock:
+        _rag_graph_instance = None

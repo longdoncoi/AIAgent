@@ -6,6 +6,12 @@ on:
     tags: [ 'v*.*.*' ]
   pull_request:
     branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      run_release_gate:
+        description: "Run the strict release gate against the configured staging endpoints"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -198,14 +204,36 @@ jobs:
         run: |
           uv run --no-sync python -c "import yaml,glob; [list(yaml.safe_load_all(open(f,encoding='utf-8'))) for f in glob.glob('deploy/**/*.yaml',recursive=True)+glob.glob('.github/workflows/*.yml')]"
 
-      - name: Render production Kustomize overlay
-        run: kubectl kustomize deploy/overlays/production > /tmp/agentic-production.yaml
+      - name: Render production Kustomize overlays
+        run: |
+          kubectl kustomize deploy/overlays/production > /tmp/agentic-production.yaml
+          kubectl kustomize deploy/overlays/production-ha > /tmp/agentic-production-ha.yaml
+
+      - name: Validate release sign-off template
+        run: |
+          uv run --no-sync python - <<'PY'
+          import json, pathlib, sys
+          template = json.loads(
+              pathlib.Path('evidence/signoff/release-board.template.json').read_text(
+                  encoding='utf-8'
+              )
+          )
+          if template.get('template') is not True:
+              sys.exit('release-board template must set template=true')
+          signatures = template.get('signatures')
+          if not isinstance(signatures, dict) or len(signatures) != 9:
+              sys.exit('release-board template must contain exactly 9 signature slots')
+          if template.get('production_ready') is not False:
+              sys.exit('release-board template must not claim production_ready')
+          print('Release sign-off template shape verified')
+          PY
 
       - name: Run deployment-hardening regression tests
         run: |
           uv run --no-sync python -m pytest tests/unit/test_deploy_hardening_v3.py -v
           uv run --no-sync python -m pytest tests/unit/test_production_hardening_v10.py -v
           uv run --no-sync python -m pytest tests/unit/test_production_hardening_v11.py -v
+          uv run --no-sync python -m pytest tests/unit/test_production_ha_overlay.py -v
 
       - name: Check namespace / ingress / image-pin invariants
         run: |
@@ -284,19 +312,24 @@ jobs:
           uv run --no-sync python - <<'PY'
           from pathlib import Path
           ci = Path('.github/workflows/ci.yml').read_text(encoding='utf-8')
-          required = [
+          required_ci = [
               'python evals/release_gate.py',
               'release-gate:',
-              'commit_sha',
-              'production_ready',
-              'verdict',
-              'signature',
-              'release_tag',
               'environment: production',
+              'scripts/validate_release_signoff.py',
+              'deploy/overlays/production-ha',
           ]
-          missing = [x for x in required if x not in ci]
-          if missing:
-              raise SystemExit(f'ci.yml is missing required release controls: {missing}')
+          missing_ci = [x for x in required_ci if x not in ci]
+          validator = Path('scripts/validate_release_signoff.py').read_text(encoding='utf-8')
+          required_validator = [
+              'commit_sha', 'production_ready', 'verdict', 'signature', 'release_tag'
+          ]
+          missing_validator = [x for x in required_validator if x not in validator]
+          if missing_ci or missing_validator:
+              raise SystemExit(
+                  'release controls missing: '
+                  f'ci.yml={missing_ci}, validator={missing_validator}'
+              )
           print('CI release controls verified')
           PY
 
@@ -373,7 +406,9 @@ jobs:
   release-gate:
     name: Strict Release Quality Gate (production-readiness)
     needs: [test-and-eval, validate-deploy]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'workflow_dispatch' && inputs.run_release_gate)
     runs-on: ubuntu-latest
     timeout-minutes: 120
     # Manual approval is enforced by the protected GitHub production environment.
@@ -383,6 +418,10 @@ jobs:
       REQUIRE_AUTHENTICATION: "true"
       USE_POSTGRES_CHECKPOINT: "true"
       JWT_SECRET_KEY: ${{ secrets.JWT_SECRET_KEY }}
+      JWT_JWKS_URL: ${{ vars.JWT_JWKS_URL }}
+      JWT_ALGORITHM: "RS256"
+      JWT_ALLOWED_ALGORITHMS: '["RS256"]'
+      ALLOWED_ORIGINS: '["https://release-gate.agentic.example.com"]'
       S2S_INTERNAL_TOKEN: ${{ secrets.S2S_INTERNAL_TOKEN }}
       CHECKPOINT_HMAC_SECRET: ${{ secrets.CHECKPOINT_HMAC_SECRET }}
       APPROVAL_PRIVATE_KEY: ${{ secrets.APPROVAL_PRIVATE_KEY }}
@@ -416,10 +455,24 @@ jobs:
       - name: Install Release Dependencies (dev + eval + neural + real DeepEval)
         run: uv sync --frozen --extra dev --extra eval --extra neural --extra deepeval
 
+      - name: Validate Strict Release Configuration
+        # Fail before importing the application settings so operators see every
+        # missing JWT/OIDC, model-gateway and datastore variable at once.
+        run: uv run --no-sync python -m evals.release_config
+
       - name: Run Strict Release Gate
         # Uses the job-level staging endpoints/secrets above. Deliberately no
         # smoke/test override and no continue-on-error.
         run: uv run --no-sync python evals/release_gate.py
+
+      - name: Upload Strict Release Gate Evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-gate-evidence-${{ github.sha }}
+          path: evidence/prr/release-gate.json
+          if-no-files-found: warn
+          retention-days: 90
 
   # ----------------------------------------------------------------------------
   # 5. Continuous Deployment: immutable images & GitOps manifest update
@@ -458,122 +511,7 @@ jobs:
         env:
           EXPECTED_SHA: ${{ github.sha }}
           EXPECTED_TAG: ${{ github.ref_name }}
-        run: |
-          python - <<'PY'
-          import json, os, pathlib, subprocess, sys
-
-          evidence_path = pathlib.Path('evidence/prr/latest.json')
-          board_path = pathlib.Path('evidence/signoff/release-board.json')
-
-          if not evidence_path.exists() or not board_path.exists():
-              print('::error::Missing sign-off/attestation artifacts')
-              sys.exit(1)
-
-          evidence = json.loads(evidence_path.read_text(encoding='utf-8'))
-          board = json.loads(board_path.read_text(encoding='utf-8'))
-          if not isinstance(evidence, dict) or not isinstance(board, dict):
-              print('::error::Invalid attestation payload (expected JSON objects)')
-              sys.exit(1)
-
-          expected_sha = os.environ['EXPECTED_SHA']
-          expected_tag = os.environ['EXPECTED_TAG']
-          errors = []
-
-          # Avoid the impossible requirement for a tracked file to contain the
-          # SHA of the commit that contains itself. Release tags point to an
-          # attestation-only commit; the board signs its sole parent.
-          head_sha = subprocess.check_output(
-              ['git', 'rev-parse', 'HEAD'], text=True
-          ).strip()
-          subject_sha = subprocess.check_output(
-              ['git', 'rev-parse', 'HEAD^'], text=True
-          ).strip()
-          commit_with_parents = subprocess.check_output(
-              ['git', 'rev-list', '--parents', '-n', '1', 'HEAD'], text=True
-          ).split()
-          changed_paths = {
-              path
-              for path in subprocess.check_output(
-                  ['git', 'diff-tree', '--no-commit-id', '--name-only', '-r',
-                   subject_sha, expected_sha],
-                  text=True,
-              ).splitlines()
-              if path
-          }
-          allowed_attestation_paths = {'evidence/signoff/release-board.json'}
-          if head_sha != expected_sha:
-              errors.append(f'checked-out HEAD {head_sha!r} != {expected_sha!r}')
-          if len(commit_with_parents) != 2 or commit_with_parents[1] != subject_sha:
-              errors.append('attestation commit must have exactly one parent')
-          if changed_paths != allowed_attestation_paths:
-              errors.append(
-                  'attestation commit must change only release-board.json; '
-                  f'changed paths: {sorted(changed_paths)!r}'
-              )
-
-          # Auto-evidence is honest "PENDING" until a human signs; the board
-          # attestation below is the authority for approval.
-          if evidence.get('commit_sha') != expected_sha:
-              errors.append(f'PRR commit_sha {evidence.get("commit_sha")!r} != {expected_sha!r}')
-          allowed_evidence_verdicts = {
-              'APPROVED', 'APPROVED_WITH_WAIVER', 'AUTO-EVIDENCE PENDING REVIEW BOARD'
-          }
-          if evidence.get('verdict') not in allowed_evidence_verdicts:
-              errors.append(f'PRR verdict {evidence.get("verdict")!r} is not a recognised value')
-          checks = evidence.get('checks')
-          if evidence.get('all_checks_passed') is not True:
-              errors.append('PRR all_checks_passed is not true')
-          if not isinstance(checks, list) or not checks:
-              errors.append('PRR checks must be a non-empty list')
-          else:
-              failed_checks = [
-                  check.get('name', '<unnamed>')
-                  for check in checks
-                  if not isinstance(check, dict) or check.get('passed') is not True
-              ]
-              if failed_checks:
-                  errors.append(f'PRR contains failed checks: {failed_checks!r}')
-
-          # Human sign-off binds to the immutable source parent and release tag.
-          if board.get('commit_sha') != subject_sha:
-              errors.append(f'board commit_sha {board.get("commit_sha")!r} != {subject_sha!r}')
-          if board.get('release_tag') != expected_tag:
-              errors.append(f'board release_tag {board.get("release_tag")!r} != {expected_tag!r}')
-          if board.get('production_ready') is not True:
-              errors.append('board production_ready is not True')
-          if board.get('verdict') not in {'APPROVED', 'APPROVED_WITH_WAIVER'}:
-              errors.append(f'board verdict {board.get("verdict")!r} is not approved')
-
-          # All 9 required signatures must be present, non-empty and decided.
-          required_signers = [
-              'chief_ai_architect', 'lead_backend_engineer', 'qa_lead',
-              'secops_lead', 'legal_dpo', 'finops_lead',
-              'data_governance_lead', 'principal_sre', 'product_owner',
-          ]
-          signatures = board.get('signatures')
-          if not isinstance(signatures, dict):
-              errors.append('board.signatures must be an object with 9 signers')
-          else:
-              for signer in required_signers:
-                  entry = signatures.get(signer)
-                  if not isinstance(entry, dict):
-                      errors.append(f'missing signature: {signer}')
-                      continue
-                  for field in ('role', 'representative', 'decision', 'signature', 'date_utc'):
-                      value = entry.get(field)
-                      if not isinstance(value, str) or not value.strip():
-                          errors.append(f'{signer}.{field} is empty')
-                  if entry.get('decision') not in {'Go', 'Waiver'}:
-                      errors.append(f'{signer}.decision is not Go/Waiver')
-
-          if errors:
-              print('::error::Release sign-off validation FAILED (deploy blocked):')
-              for error in errors:
-                  print('  - ' + error)
-              sys.exit(1)
-
-          print('::notice::Release sign-off verified for', expected_tag, expected_sha)
-          PY
+        run: python scripts/validate_release_signoff.py
 
       - name: Lowercase Repository Name
         run: |
@@ -586,14 +524,16 @@ jobs:
           curl -fsSL -o kubeconform.tar.gz https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz
           echo '95f14e87aa28c09d5941f11bd024c1d02fdc0303ccaa23f61cef67bc92619d73  kubeconform.tar.gz' | sha256sum --check --strict
           tar -xzf kubeconform.tar.gz kubeconform
-          kubectl kustomize deploy/overlays/production | sed \
-            -e "s|ghcr.io/agentic-platform/|ghcr.io/${REPO_LOWER}/|g" \
-            -e "s/sha-REPLACE_WITH_COMMIT_SHA/sha-${GITHUB_SHA}/g" > /tmp/agentic-manifests.yaml
-          if grep -Eq 'image:.*(:latest|IMMUTABLE_SHA_REQUIRED|REPLACE_WITH_COMMIT_SHA)' /tmp/agentic-manifests.yaml; then
-            echo "::error::Rendered manifests contain a mutable/placeholder image tag"
-            exit 1
-          fi
-          ./kubeconform -strict -summary -ignore-missing-schemas /tmp/agentic-manifests.yaml
+          for overlay in production production-ha; do
+            kubectl kustomize "deploy/overlays/${overlay}" | sed \
+              -e "s|ghcr.io/agentic-platform/|ghcr.io/${REPO_LOWER}/|g" \
+              -e "s/sha-REPLACE_WITH_COMMIT_SHA/sha-${GITHUB_SHA}/g" > "/tmp/agentic-${overlay}.yaml"
+            if grep -Eq 'image:.*(:latest|IMMUTABLE_SHA_REQUIRED|REPLACE_WITH_COMMIT_SHA)' "/tmp/agentic-${overlay}.yaml"; then
+              echo "::error::Rendered ${overlay} manifests contain a mutable/placeholder image tag"
+              exit 1
+            fi
+            ./kubeconform -strict -summary -ignore-missing-schemas "/tmp/agentic-${overlay}.yaml"
+          done
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -676,19 +616,26 @@ jobs:
           import os
           from pathlib import Path
 
-          p = Path('deploy/k8s/kustomization.yaml')
-          text = p.read_text(encoding='utf-8')
           repo_lower = os.environ['REPO_LOWER']
-          for comp in ('api', 'agent', 'mcp'):
+          # The HA overlay has its own image transformer for resources that are
+          # added outside the base (for example the Qdrant reconcile CronJob).
+          for path in (
+              Path('deploy/k8s/kustomization.yaml'),
+              Path('deploy/overlays/production-ha/kustomization.yaml'),
+          ):
+              text = path.read_text(encoding='utf-8')
+              for comp in ('api', 'agent', 'mcp'):
+                  text = text.replace(
+                      f'newName: ghcr.io/agentic-platform/{comp}',
+                      f'newName: ghcr.io/{repo_lower}/{comp}',
+                  )
               text = text.replace(
-                  f'newName: ghcr.io/agentic-platform/{comp}',
-                  f'newName: ghcr.io/{repo_lower}/{comp}',
+                  'sha-REPLACE_WITH_COMMIT_SHA', f"sha-{os.environ['GITHUB_SHA']}"
               )
-          text = text.replace('sha-REPLACE_WITH_COMMIT_SHA', f"sha-{os.environ['GITHUB_SHA']}")
-          p.write_text(text, encoding='utf-8')
+              path.write_text(text, encoding='utf-8')
           PY
           git config user.name "agentic-release-bot"
           git config user.email "agentic-release-bot@users.noreply.github.com"
-          git add deploy/k8s/kustomization.yaml
+          git add deploy/k8s/kustomization.yaml deploy/overlays/production-ha/kustomization.yaml
           git commit -m "chore(deploy): pin release images to ${{ github.sha }} [skip ci]"
           git push origin HEAD:main

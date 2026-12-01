@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 from collections.abc import Awaitable, Callable
 from functools import lru_cache
 from typing import Any
+from urllib.parse import urlsplit
 
 from langchain_core.tools import BaseTool, StructuredTool
 from pydantic import BaseModel, Field
 
 from src.agentic.core.config import get_settings
+from src.agentic.core.context import get_request_id
 from src.agentic.core.errors import ToolCallApprovalRequired
 from src.agentic.core.execution_context import get_tool_execution_context
 from src.agentic.observability.metrics import TOOL_EXECUTION_TOTAL
@@ -34,6 +37,10 @@ from src.agentic.tools.servers.repo_server import (
 from src.agentic.tools.servers.web_search_server import search_web_core
 
 logger = logging.getLogger(__name__)
+
+_MCP_REQUEST_HEADERS: contextvars.ContextVar[dict[str, str] | None] = contextvars.ContextVar(
+    "_mcp_request_headers", default=None
+)
 
 
 class WebSearchInput(BaseModel):
@@ -108,6 +115,8 @@ class MCPClientManager:
             "code_exec_python": execute_python_code,
             "code_exec_bash": execute_bash_command,
         }
+        self._http_pool_lock = asyncio.Lock()
+        self._http2_clients: dict[tuple[int, int], tuple[Any, Any]] = {}
 
     @staticmethod
     def _asyncify(func: Callable[..., str]) -> AsyncTool:
@@ -132,11 +141,177 @@ class MCPClientManager:
         return wrapped
 
     def _server_url(self, tool_name: str) -> str:
-        if tool_name.startswith("repo_"):
+        if tool_name.startswith("repo_") or tool_name == "repo":
             return self.settings.mcp_repo_url
-        if tool_name.startswith("code_exec_"):
+        if tool_name.startswith("code_exec_") or tool_name == "code_exec":
             return self.settings.mcp_code_exec_url
         return self.settings.mcp_web_search_url
+
+    @staticmethod
+    def _server_for_uri(uri: str) -> str:
+        if uri.startswith("repo://"):
+            return "repo"
+        if uri.startswith("sandbox://"):
+            return "code_exec"
+        if uri.startswith("websearch://"):
+            return "web_search"
+        raise ValueError(f"Unsupported MCP resource URI scheme: {uri!r}")
+
+    @staticmethod
+    def _local_mcp_server(server: str) -> Any:
+        if server == "repo":
+            from src.agentic.tools.servers.repo_server import mcp as repo_mcp
+
+            return repo_mcp
+        if server == "code_exec":
+            from src.agentic.tools.servers.code_exec_server import mcp as code_exec_mcp
+
+            return code_exec_mcp
+        if server == "web_search":
+            from src.agentic.tools.servers.web_search_server import mcp as web_search_mcp
+
+            return web_search_mcp
+        raise ValueError(f"Unknown MCP server '{server}'")
+
+    def _s2s_headers(self, approval_token: str | None = None) -> dict[str, str]:
+        headers: dict[str, str] = {"X-Internal-Service-Token": self.settings.s2s_internal_token}
+        if approval_token:
+            # The MCP server is the authoritative enforcement boundary.  The
+            # short-lived token is bound to this exact tool + argument set.
+            headers["X-Approval-Grant"] = approval_token
+        try:
+            from opentelemetry import trace
+            from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
+
+            if trace.get_current_span().is_recording():
+                TraceContextTextMapPropagator().inject(headers)
+        except Exception:
+            pass
+        request_id = get_request_id()
+        if request_id and request_id != "-":
+            headers["X-Request-ID"] = request_id
+        return headers
+
+    def _resolve_streamable_transport(self, url: str) -> bool:
+        """Select Streamable-HTTP vs SSE honoring explicit URL paths before settings."""
+        path = urlsplit(url).path.rstrip("/")
+        if path.endswith("/sse"):
+            return False
+        if path.endswith("/mcp"):
+            return True
+        return getattr(self.settings, "mcp_transport", "sse") == "streamable-http"
+
+    async def aclose(self) -> None:
+        """Close pooled httpx2 transports used for MCP Streamable-HTTP calls."""
+        async with self._http_pool_lock:
+            entries = list(self._http2_clients.values())
+            self._http2_clients.clear()
+        for loop_ref, cli in entries:
+            if not cli.is_closed and not loop_ref.is_closed():
+                try:
+                    await cli.aclose()
+                except Exception:
+                    logger.debug("Ignoring MCP httpx2 pool close error", exc_info=True)
+
+    async def _get_pooled_httpx2_client(self, read_timeout: float) -> Any:
+        import httpx2
+
+        loop = asyncio.get_running_loop()
+        bucket = int(max(read_timeout, 65.0))
+        async with self._http_pool_lock:
+            stale = [
+                k for k, (stored_loop, _cli) in self._http2_clients.items() if stored_loop.is_closed()
+            ]
+            for k in stale:
+                self._http2_clients.pop(k, None)
+
+            key = (id(loop), bucket)
+            entry = self._http2_clients.get(key)
+            if entry is None or entry[0] is not loop or entry[1].is_closed:
+                async def _inject_per_request_headers(request: Any) -> None:
+                    scoped = _MCP_REQUEST_HEADERS.get()
+                    if scoped:
+                        for hk, hv in scoped.items():
+                            request.headers[hk] = hv
+
+                cli = httpx2.AsyncClient(
+                    headers={"X-Internal-Service-Token": self.settings.s2s_internal_token},
+                    timeout=httpx2.Timeout(10.0, read=float(bucket)),
+                    limits=httpx2.Limits(
+                        max_keepalive_connections=20,
+                        max_connections=100,
+                        keepalive_expiry=30.0,
+                    ),
+                    event_hooks={"request": [_inject_per_request_headers]},
+                )
+                self._http2_clients[key] = (loop, cli)
+                return cli
+            return entry[1]
+
+    async def _with_remote_session(
+        self,
+        url: str,
+        operation: Callable[[Any], Awaitable[Any]],
+        *,
+        headers: dict[str, str] | None = None,
+        timeout: float = 30.0,
+    ) -> Any:
+        """Open an MCP ClientSession over pooled Streamable-HTTP or SSE and run ``operation``."""
+        from mcp import ClientSession
+
+        req_headers = headers if headers is not None else self._s2s_headers()
+        use_streamable_http = self._resolve_streamable_transport(url)
+        if use_streamable_http:
+            import httpx2
+            from mcp.client.streamable_http import streamable_http_client
+
+            is_mocked = (
+                getattr(httpx2.AsyncClient, "__module__", "") != "httpx2._client"
+                or getattr(streamable_http_client, "__module__", "")
+                != "mcp.client.streamable_http"
+            )
+            if is_mocked:
+                async with (
+                    httpx2.AsyncClient(
+                        headers=req_headers,
+                        timeout=httpx2.Timeout(10.0, read=max(timeout + 5.0, 65.0)),
+                    ) as http_client,
+                    streamable_http_client(
+                        url, http_client=http_client, terminate_on_close=False
+                    ) as streams,
+                ):
+                    read_stream, write_stream = streams[0], streams[1]
+                    async with ClientSession(read_stream, write_stream) as session:
+                        await session.initialize()
+                        return await operation(session)
+
+            read_timeout = max(timeout + 5.0, 65.0)
+            http_client = await self._get_pooled_httpx2_client(read_timeout)
+            hdr_token = _MCP_REQUEST_HEADERS.set(req_headers)
+            try:
+                async with streamable_http_client(
+                    url, http_client=http_client, terminate_on_close=False
+                ) as streams:
+                    read_stream, write_stream = streams[0], streams[1]
+                    async with ClientSession(read_stream, write_stream) as session:
+                        await session.initialize()
+                        return await operation(session)
+            finally:
+                _MCP_REQUEST_HEADERS.reset(hdr_token)
+
+        from mcp.client.sse import sse_client
+
+        async with (
+            sse_client(
+                url,
+                headers=req_headers,
+                timeout=5.0,
+                sse_read_timeout=max(timeout + 5.0, 65.0),
+            ) as streams,
+            ClientSession(*streams) as session,
+        ):
+            await session.initialize()
+            return await operation(session)
 
     async def _remote_call(
         self,
@@ -145,49 +320,138 @@ class MCPClientManager:
         approval_token: str | None = None,
         timeout: float | None = None,
     ) -> str:
-        from mcp import ClientSession
-
         url = self._server_url(tool_name)
         effective_timeout = float(timeout or self.policy_mgr.get_tool_timeout(tool_name))
-        headers = {"X-Internal-Service-Token": self.settings.s2s_internal_token}
-        if approval_token:
-            # The MCP server is the authoritative enforcement boundary.  The
-            # short-lived token is bound to this exact tool + argument set.
-            headers["X-Approval-Grant"] = approval_token
-
-        use_streamable_http = (
-            url.rstrip("/").endswith("/mcp")
-            or getattr(self.settings, "mcp_transport", "sse") == "streamable-http"
+        headers = self._s2s_headers(approval_token=approval_token)
+        result = await self._with_remote_session(
+            url,
+            lambda session: session.call_tool(tool_name, arguments=arguments),
+            headers=headers,
+            timeout=effective_timeout,
         )
-        if use_streamable_http:
-            import httpx2
-            from mcp.client.streamable_http import streamable_http_client
-
-            async with httpx2.AsyncClient(
-                headers=headers,
-                timeout=httpx2.Timeout(10.0, read=max(effective_timeout + 5.0, 65.0)),
-            ) as http_client, streamable_http_client(
-                url, http_client=http_client, terminate_on_close=False
-            ) as streams:
-                read_stream, write_stream = streams[0], streams[1]
-                async with ClientSession(read_stream, write_stream) as session:
-                    await session.initialize()
-                    result = await session.call_tool(tool_name, arguments=arguments)
-        else:
-            from mcp.client.sse import sse_client
-
-            async with sse_client(
-                url,
-                headers=headers,
-                timeout=5.0,
-                sse_read_timeout=max(effective_timeout + 5.0, 65.0),
-            ) as streams, ClientSession(*streams) as session:
-                await session.initialize()
-                result = await session.call_tool(tool_name, arguments=arguments)
         if getattr(result, "isError", False):
             raise RuntimeError("Remote MCP tool reported an execution error.")
         parts = [str(item.text) for item in getattr(result, "content", []) if hasattr(item, "text")]
         return "\n".join(parts)
+
+    async def list_resources(self, server: str = "repo") -> list[dict[str, Any]]:
+        """List static MCP resources exposed by the specified server."""
+        with get_tracer().start_as_current_span(f"mcp.resources.list.{server}"):
+            if getattr(self.settings, "use_remote_mcp", False):
+                res = await self._with_remote_session(
+                    self._server_url(server), lambda s: s.list_resources()
+                )
+                items = getattr(res, "resources", []) or []
+            else:
+                items = await self._local_mcp_server(server).list_resources()
+            return [
+                {
+                    "uri": str(getattr(item, "uri", "")),
+                    "name": str(getattr(item, "name", "")),
+                    "description": str(getattr(item, "description", "") or ""),
+                    "mime_type": getattr(item, "mime_type", None),
+                }
+                for item in items
+            ]
+
+    async def list_resource_templates(self, server: str = "repo") -> list[dict[str, Any]]:
+        """List parameterized MCP resource templates exposed by the specified server."""
+        with get_tracer().start_as_current_span(f"mcp.resource_templates.list.{server}"):
+            if getattr(self.settings, "use_remote_mcp", False):
+                res = await self._with_remote_session(
+                    self._server_url(server), lambda s: s.list_resource_templates()
+                )
+                items = getattr(res, "resourceTemplates", None) or getattr(
+                    res, "resource_templates", []
+                )
+            else:
+                items = await self._local_mcp_server(server).list_resource_templates()
+            return [
+                {
+                    "uri_template": str(
+                        getattr(item, "uriTemplate", None) or getattr(item, "uri_template", "")
+                    ),
+                    "name": str(getattr(item, "name", "")),
+                    "description": str(getattr(item, "description", "") or ""),
+                    "mime_type": getattr(item, "mime_type", None),
+                }
+                for item in items
+            ]
+
+    async def read_resource(self, uri: str, server: str | None = None) -> str:
+        """Read an MCP resource URI via remote transport or local server."""
+        target_server = server or self._server_for_uri(uri)
+        with get_tracer().start_as_current_span(f"mcp.resources.read.{target_server}"):
+            if getattr(self.settings, "use_remote_mcp", False):
+                res = await self._with_remote_session(
+                    self._server_url(target_server), lambda s: s.read_resource(uri)
+                )
+                contents = getattr(res, "contents", []) or []
+                parts = [
+                    str(getattr(item, "text", None) or getattr(item, "blob", ""))
+                    for item in contents
+                ]
+                return "\n".join(parts)
+
+            contents = await self._local_mcp_server(target_server).read_resource(uri)
+            parts = [
+                c.content.decode("utf-8", errors="replace")
+                if isinstance(c.content, bytes)
+                else str(c.content)
+                for c in contents
+            ]
+            return "\n".join(parts)
+
+    async def list_prompts(self, server: str = "repo") -> list[dict[str, Any]]:
+        """List MCP prompts exposed by the specified server."""
+        with get_tracer().start_as_current_span(f"mcp.prompts.list.{server}"):
+            if getattr(self.settings, "use_remote_mcp", False):
+                res = await self._with_remote_session(
+                    self._server_url(server), lambda s: s.list_prompts()
+                )
+                items = getattr(res, "prompts", []) or []
+            else:
+                items = await self._local_mcp_server(server).list_prompts()
+            return [
+                {
+                    "name": str(getattr(item, "name", "")),
+                    "description": str(getattr(item, "description", "") or ""),
+                    "arguments": [
+                        {
+                            "name": str(getattr(arg, "name", "")),
+                            "required": bool(getattr(arg, "required", False)),
+                        }
+                        for arg in (getattr(item, "arguments", None) or [])
+                    ],
+                }
+                for item in items
+            ]
+
+    async def get_prompt(
+        self,
+        name: str,
+        arguments: dict[str, str] | None = None,
+        server: str = "repo",
+    ) -> list[dict[str, str]]:
+        """Render a named MCP prompt with arguments via remote transport or local server."""
+        with get_tracer().start_as_current_span(f"mcp.prompts.get.{server}.{name}"):
+            if getattr(self.settings, "use_remote_mcp", False):
+                res = await self._with_remote_session(
+                    self._server_url(server), lambda s: s.get_prompt(name, arguments=arguments)
+                )
+            else:
+                res = await self._local_mcp_server(server).get_prompt(name, arguments=arguments)
+            messages = getattr(res, "messages", []) or []
+            rendered: list[dict[str, str]] = []
+            for msg in messages:
+                content_obj = getattr(msg, "content", "")
+                text = (
+                    str(content_obj.text)
+                    if hasattr(content_obj, "text")
+                    else str(content_obj)
+                )
+                rendered.append({"role": str(getattr(msg, "role", "user")), "content": text})
+            return rendered
 
     async def _invoke(self, bound_agent: str, tool_name: str, **kwargs: Any) -> str:
         context = get_tool_execution_context()

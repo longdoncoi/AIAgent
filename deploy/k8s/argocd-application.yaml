@@ -17,7 +17,11 @@ spec:
     # Override repoURL for the target organization before applying this template.
     repoURL: 'https://github.com/agentic-platform/agentic-platform.git'
     targetRevision: main
-    path: deploy/overlays/production
+    # Production uses the HA overlay: CloudNativePG, 3-node Qdrant, dedicated
+    # Temporal database, and managed Redis endpoints. The overlay requires the
+    # CloudNativePG operator and the Vault properties documented in
+    # deploy/overlays/production-ha/README.md before the first sync.
+    path: deploy/overlays/production-ha
   destination:
     server: 'https://kubernetes.default.svc'
     namespace: agentic-platform

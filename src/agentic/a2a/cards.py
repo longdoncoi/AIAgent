@@ -1,70 +1,72 @@
-"""AgentCard / AgentSkill specifications for A2A discovery.
+"""AgentCard / AgentSkill specifications backed by the official ``a2a-sdk`` models.
 
-The wire format follows the Google A2A protocol ``AgentCard`` schema so that a
-sub-agent can be discovered through ``/.well-known/agent.json``. The legacy
-fields (``endpoint`` and string-based ``skills``) are still accepted so that
-existing callers and tests keep working.
+All cards inherit from ``a2a.types.AgentCard`` and ``a2a.types.AgentSkill`` so
+they plug directly into ``A2AStarletteApplication`` and ``DefaultRequestHandler``
+while preserving backwards-compatible convenience fields (``endpoint`` and
+string-based ``skills``) for existing callers and tests.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import Annotated, Any
 
-if TYPE_CHECKING:
-    from fastapi import FastAPI
-
+from a2a.types import (
+    AgentCapabilities as SDKAgentCapabilities,
+)
+from a2a.types import (
+    AgentCard as SDKAgentCard,
+)
+from a2a.types import (
+    AgentProvider as SDKAgentProvider,
+)
+from a2a.types import (
+    AgentSkill as SDKAgentSkill,
+)
+from a2a.types import (
+    APIKeySecurityScheme,
+    SecurityScheme,
+)
+from a2a.types import (
+    In as SecuritySchemeIn,
+)
+from a2a.utils.constants import (
+    AGENT_CARD_WELL_KNOWN_PATH,
+    PREV_AGENT_CARD_WELL_KNOWN_PATH,
+)
 from pydantic import (
     AfterValidator,
     BaseModel,
     BeforeValidator,
-    ConfigDict,
     Field,
     field_validator,
     model_validator,
 )
 
-# Well-known discovery path mandated by the A2A specification.
-AGENT_CARD_DISCOVERY_PATH = "/.well-known/agent.json"
+# Standard A2A v0.3+ well-known path plus legacy /.well-known/agent.json alias.
+AGENT_CARD_DISCOVERY_PATH = PREV_AGENT_CARD_WELL_KNOWN_PATH
+AGENT_CARD_STANDARD_PATH = AGENT_CARD_WELL_KNOWN_PATH
 
 
-class AgentCapabilities(BaseModel):
+class AgentCapabilities(SDKAgentCapabilities):
     """Optional capabilities advertised by an A2A agent."""
 
-    streaming: bool = False
-    pushNotifications: bool = False
-    stateTransitionHistory: bool = False
+    streaming: bool | None = False
+    push_notifications: bool | None = False
+    state_transition_history: bool | None = False
 
 
-class AgentProvider(BaseModel):
-    """Organization operating the agent (optional A2A metadata)."""
+class AgentProvider(SDKAgentProvider):
+    """Organization operating the agent (A2A metadata)."""
 
     organization: str = "Agentic Platform"
     url: str = "https://agentic-platform.local"
 
 
-class AgentSecurityScheme(BaseModel):
-    """OpenAPI-compatible security scheme used by the agent."""
-
-    model_config = ConfigDict(populate_by_name=True)
-
-    type: str = Field(..., description="OpenAPI scheme type: http, apiKey, oauth2, ...")
-    description: str | None = None
-    scheme: str | None = None
-    bearerFormat: str | None = None
-    in_: str | None = Field(default=None, alias="in")
-    name: str | None = None
-
-
-class AgentSkill(BaseModel):
+class AgentSkill(SDKAgentSkill):
     """A2A ``AgentSkill``: a single addressable capability of an agent."""
 
-    id: str = Field(..., description="Unique skill identifier within the agent card")
-    name: str = Field(..., description="Human readable skill name")
-    description: str = Field(..., description="What this skill does")
     tags: list[str] = Field(default_factory=list)
-    examples: list[str] = Field(default_factory=list)
-    inputModes: list[str] | None = None
-    outputModes: list[str] | None = None
+    examples: list[str] | None = Field(default_factory=list)
 
 
 class SkillCard(BaseModel):
@@ -88,9 +90,11 @@ class SkillList(list[AgentSkill]):
 
 
 def _coerce_skill(value: Any) -> Any:
-    """Normalise one legacy string / SkillCard into an A2A AgentSkill."""
+    """Normalise one legacy string / SkillCard / SDKAgentSkill into an AgentSkill."""
     if isinstance(value, AgentSkill):
         return value
+    if isinstance(value, SDKAgentSkill):
+        return AgentSkill.model_validate(value.model_dump())
     if isinstance(value, SkillCard):
         return AgentSkill(
             id=value.name,
@@ -119,7 +123,7 @@ def _coerce_skills(value: Any) -> Any:
     """Field-level validator: accept a single skill or any iterable of skills."""
     if value is None:
         return []
-    if isinstance(value, (str, AgentSkill, SkillCard, dict)):
+    if isinstance(value, (str, AgentSkill, SDKAgentSkill, SkillCard, dict)):
         return [_coerce_skill(value)]
     if isinstance(value, (list, tuple, set)):
         return [_coerce_skill(item) for item in value]
@@ -129,16 +133,16 @@ def _coerce_skills(value: Any) -> Any:
 Skills = Annotated[list[AgentSkill], BeforeValidator(_coerce_skills), AfterValidator(SkillList)]
 
 
-_INTERNAL_SECURITY_SCHEME: dict[str, AgentSecurityScheme] = {
-    "internalServiceToken": AgentSecurityScheme.model_validate(
-        {
-            "type": "apiKey",
-            "name": "X-Internal-Service-Token",
-            "in": "header",
-            "description": "Service-to-service token issued to the Supervisor.",
-        }
-    )
-}
+def _default_security_schemes() -> dict[str, SecurityScheme]:
+    return {
+        "internalServiceToken": SecurityScheme(
+            root=APIKeySecurityScheme(
+                in_=SecuritySchemeIn.header,
+                name="X-Internal-Service-Token",
+                description="Service-to-service token issued to the Supervisor.",
+            )
+        )
+    }
 
 
 def _default_security() -> list[dict[str, list[str]]]:
@@ -150,29 +154,30 @@ def _legacy_skills(*names: str) -> list[AgentSkill]:
     return [_coerce_skill(name) for name in names]
 
 
-class AgentCard(BaseModel):
-    """A2A-compliant discovery card for one sub-agent."""
+class AgentCard(SDKAgentCard):
+    """Official ``a2a.types.AgentCard`` subclass with convenience defaults & aliases."""
 
-    name: str = Field(..., description="Agent identifier")
-    description: str = Field(..., description="Detailed role and specialty of the agent")
-    endpoint: str = Field(default="", description="Legacy alias for the A2A base URL")
-    url: str = Field(default="", description="Base URL where the agent serves A2A requests")
+    url: str = Field(default="", description="Base URL where the agent serves A2A JSON-RPC requests")
+    endpoint: str = Field(
+        default="",
+        exclude=True,
+        description="Legacy alias for the A2A base URL",
+    )
     version: str = Field(default="1.0.0")
-    documentationUrl: str | None = None
-    provider: AgentProvider = Field(default_factory=AgentProvider)
+    provider: AgentProvider | None = Field(default_factory=AgentProvider)
     capabilities: AgentCapabilities = Field(default_factory=AgentCapabilities)
-    defaultInputModes: list[str] = Field(
+    default_input_modes: list[str] = Field(
         default_factory=lambda: ["text/plain", "application/json"]
     )
-    defaultOutputModes: list[str] = Field(
+    default_output_modes: list[str] = Field(
         default_factory=lambda: ["text/plain", "application/json"]
     )
-    skills: Skills = Field(default_factory=SkillList)
-    securitySchemes: dict[str, AgentSecurityScheme] = Field(
-        default_factory=lambda: dict(_INTERNAL_SECURITY_SCHEME)
+    skills: Skills = Field(default_factory=SkillList)  # type: ignore[assignment]
+    security_schemes: dict[str, SecurityScheme] | None = Field(
+        default_factory=_default_security_schemes
     )
-    security: list[dict[str, list[str]]] = Field(default_factory=_default_security)
-    supportsAuthenticatedExtendedCard: bool = False
+    security: list[dict[str, list[str]]] | None = Field(default_factory=_default_security)
+    supports_authenticated_extended_card: bool | None = False
 
     @field_validator("capabilities", mode="before")
     @classmethod
@@ -182,8 +187,8 @@ class AgentCard(BaseModel):
             flags = {str(item).lower() for item in value}
             return AgentCapabilities(
                 streaming=bool(flags & {"streaming", "stream"}),
-                pushNotifications=bool(flags & {"push", "pushnotifications"}),
-                stateTransitionHistory=bool(flags & {"history", "statetransitionhistory"}),
+                push_notifications=bool(flags & {"push", "pushnotifications"}),
+                state_transition_history=bool(flags & {"history", "statetransitionhistory"}),
             )
         return value
 
@@ -197,12 +202,12 @@ class AgentCard(BaseModel):
         return self
 
 
-_STREAMING_CAPABILITIES = AgentCapabilities(streaming=True)
+_STREAMING_CAPABILITIES = AgentCapabilities(streaming=True, state_transition_history=True)
 
 CHAT_AGENT_CARD = AgentCard(
     name="chat_agent",
     description="Handles natural language dialogue, summarization, query clarification, and general explanations.",
-    endpoint="http://localhost:9100/a2a",
+    url="http://localhost:9100/a2a",
     capabilities=_STREAMING_CAPABILITIES,
     skills=_legacy_skills("general_chit_chat", "text_summarization", "query_disambiguation"),
 )
@@ -210,7 +215,7 @@ CHAT_AGENT_CARD = AgentCard(
 RAG_AGENT_CARD = AgentCard(
     name="rag_agent",
     description="Queries enterprise knowledge bases, technical policies, and documentation to deliver grounded QA.",
-    endpoint="http://localhost:9101/a2a",
+    url="http://localhost:9101/a2a",
     capabilities=_STREAMING_CAPABILITIES,
     skills=_legacy_skills("enterprise_knowledge_search", "policy_lookup", "grounded_qa"),
 )
@@ -218,7 +223,7 @@ RAG_AGENT_CARD = AgentCard(
 CODING_AGENT_CARD = AgentCard(
     name="coding_agent",
     description="Inspects source code repositories, writes programs, executes test scripts in sandbox, and debugs.",
-    endpoint="http://localhost:9102/a2a",
+    url="http://localhost:9102/a2a",
     capabilities=_STREAMING_CAPABILITIES,
     skills=_legacy_skills(
         "code_generation", "code_review", "sandbox_execution", "git_repo_inspection"
@@ -241,21 +246,21 @@ def get_agent_card(agent_name: str) -> AgentCard | None:
 
 
 def agent_card_discovery_document(card: AgentCard) -> dict[str, Any]:
-    """Build the JSON document served at ``/.well-known/agent.json``."""
+    """Build the JSON document served at ``/.well-known/agent-card.json``."""
     document: dict[str, Any] = card.model_dump(mode="json", by_alias=True, exclude_none=True)
-    document.setdefault("url", card.endpoint or card.url)
+    document.setdefault("url", card.url or card.endpoint)
     return document
 
 
-def add_agent_card_discovery_route(app: FastAPI, card: AgentCard) -> None:
-    """Register ``GET /.well-known/agent.json`` on an existing A2A FastAPI app.
+def add_agent_card_discovery_route(app: Any, card: AgentCard) -> None:
+    """Register ``GET /.well-known/agent.json`` and ``/.well-known/agent-card.json`` on an app."""
+    from starlette.responses import JSONResponse
+    from starlette.routing import Route
 
-    The live route currently lives in ``a2a/executor.py`` which is owned by
-    another stream. Once that file is free, call this helper from
-    ``create_a2a_server`` (right after the ``/a2a/card`` route) to expose the
-    standard A2A discovery endpoint.
-    """
+    async def _well_known_agent_json(_request: Any = None) -> JSONResponse:
+        return JSONResponse(agent_card_discovery_document(card))
 
-    @app.get(AGENT_CARD_DISCOVERY_PATH, include_in_schema=True)
-    async def _well_known_agent_json() -> dict[str, Any]:
-        return agent_card_discovery_document(card)
+    existing_paths = {getattr(route, "path", None) for route in getattr(app, "routes", [])}
+    for discovery_path in (AGENT_CARD_STANDARD_PATH, AGENT_CARD_DISCOVERY_PATH):
+        if discovery_path not in existing_paths:
+            app.routes.append(Route(discovery_path, _well_known_agent_json, methods=["GET"]))

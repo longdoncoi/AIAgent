@@ -188,19 +188,42 @@ class ThreadRegistry:
         *,
         owner_id: str | None = None,
         thread_ids: set[str] | None = None,
+        tenant_id: str | None = None,
     ) -> None:
         """Evict purged thread/owner ownership mappings from process-local caches."""
         async with self._lock:
             if thread_ids:
-                for tid in thread_ids:
-                    self._owners.pop(tid, None)
+                for raw_tid in thread_ids:
+                    candidate_keys: set[str] = {raw_tid}
+                    candidate_bare: set[str] = {raw_tid}
+                    if "\x00" in raw_tid:
+                        _, bare = raw_tid.split("\x00", 1)
+                        candidate_bare.add(bare)
+                    else:
+                        if tenant_id is not None:
+                            candidate_keys.add(self._registry_id(raw_tid, tenant_id))
+                        suffix = f"\x00{raw_tid}"
+                        for existing_key in self._owners:
+                            if existing_key == raw_tid or existing_key.endswith(suffix):
+                                candidate_keys.add(existing_key)
+                    for key in candidate_keys:
+                        self._owners.pop(key, None)
                     for owned in self._owner_threads.values():
-                        owned.discard(tid)
+                        owned.difference_update(candidate_keys)
+                        owned.difference_update(candidate_bare)
             if owner_id is not None:
                 removed_threads = self._owner_threads.pop(owner_id, set())
-                for tid in removed_threads:
-                    if self._owners.get(tid) == owner_id:
-                        self._owners.pop(tid, None)
+                for raw_tid in removed_threads:
+                    if "\x00" in raw_tid and self._owners.get(raw_tid) == owner_id:
+                        self._owners.pop(raw_tid, None)
+                    else:
+                        suffix = f"\x00{raw_tid}"
+                        for existing_key in [
+                            k
+                            for k, oid in self._owners.items()
+                            if oid == owner_id and (k == raw_tid or k.endswith(suffix))
+                        ]:
+                            self._owners.pop(existing_key, None)
                 stale = [tid for tid, oid in self._owners.items() if oid == owner_id]
                 for tid in stale:
                     self._owners.pop(tid, None)

@@ -21,6 +21,7 @@ import logging
 import math
 import re
 import sys
+import uuid
 from pathlib import Path
 from typing import Any, cast
 
@@ -48,7 +49,15 @@ from src.agentic.observability.langsmith_tracer import (
     log_feedback,
     sync_evaluation_dataset,
 )
-from src.agentic.rag.tools import search_policy
+from src.agentic.rag.tools import asearch_policy
+
+
+def _is_valid_uuid(value: str) -> bool:
+    try:
+        uuid.UUID(str(value))
+        return True
+    except (ValueError, TypeError, AttributeError):
+        return False
 
 logger = logging.getLogger(__name__)
 
@@ -506,7 +515,7 @@ async def run_ragas_benchmark(mode: str | None = None) -> bool:
         q = item["question"]
         gt = item["ground_truth"]
 
-        retrieved_raw = search_policy(q)
+        retrieved_raw = await asearch_policy(q)
         contexts = _parse_retrieved_contexts(retrieved_raw)
         if not contexts:
             contexts = [retrieved_raw]
@@ -533,11 +542,12 @@ async def run_ragas_benchmark(mode: str | None = None) -> bool:
         rec_list.append(rec)
 
         client = get_langsmith_client()
-        if client and is_langsmith_enabled():
-            log_feedback(run_id=tc_id, key="ragas_faithfulness", score=faith)
-            log_feedback(run_id=tc_id, key="ragas_answer_relevance", score=relev)
-            log_feedback(run_id=tc_id, key="ragas_context_precision", score=prec)
-            log_feedback(run_id=tc_id, key="ragas_context_recall", score=rec)
+        run_id = str(item.get("run_id") or tc_id)
+        if client and is_langsmith_enabled() and _is_valid_uuid(run_id):
+            log_feedback(run_id=run_id, key="ragas_faithfulness", score=faith)
+            log_feedback(run_id=run_id, key="ragas_answer_relevance", score=relev)
+            log_feedback(run_id=run_id, key="ragas_context_precision", score=prec)
+            log_feedback(run_id=run_id, key="ragas_context_recall", score=rec)
 
         status_tag = "[PASS]" if all(
             [

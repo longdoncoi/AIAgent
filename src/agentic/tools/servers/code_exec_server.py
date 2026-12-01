@@ -2,14 +2,17 @@
 
 import argparse
 import asyncio
+import json
 import logging
 import os
 import shutil
 import sys
 import tempfile
 import uuid
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
 import httpx
 
@@ -19,6 +22,44 @@ except ImportError:
     from mcp.server.fastmcp import FastMCP  # type: ignore
 
 from src.agentic.core.config import get_settings, is_strict_env
+
+_ORIG_HTTPX_ASYNC_CLIENT = httpx.AsyncClient
+_k8s_clients: dict[tuple[int, str, str], tuple[Any, httpx.AsyncClient]] = {}
+
+
+@asynccontextmanager
+async def _acquire_k8s_client(base_url: str, verify: str, timeout: int) -> AsyncIterator[Any]:
+    if httpx.AsyncClient is not _ORIG_HTTPX_ASYNC_CLIENT:
+        async with httpx.AsyncClient(
+            base_url=base_url,
+            verify=verify,
+            timeout=httpx.Timeout(min(timeout, 10)),
+        ) as client:
+            yield client
+        return
+    loop = asyncio.get_running_loop()
+    stale = [k for k, (stored_loop, _cli) in _k8s_clients.items() if stored_loop.is_closed()]
+    for k in stale:
+        _k8s_clients.pop(k, None)
+    key = (id(loop), base_url, verify)
+    entry = _k8s_clients.get(key)
+    if entry is None or entry[0] is not loop or entry[1].is_closed:
+        cli = httpx.AsyncClient(
+            base_url=base_url,
+            verify=verify,
+            limits=httpx.Limits(max_keepalive_connections=10, max_connections=50, keepalive_expiry=30.0),
+        )
+        _k8s_clients[key] = (loop, cli)
+    yield _k8s_clients[key][1]
+
+
+async def aclose_code_exec_clients() -> None:
+    """Close pooled Kubernetes pod client pools cleanly."""
+    entries = list(_k8s_clients.values())
+    _k8s_clients.clear()
+    for loop_ref, cli in entries:
+        if not cli.is_closed and not loop_ref.is_closed():
+            await cli.aclose()
 
 logger = logging.getLogger(__name__)
 mcp = FastMCP(
@@ -116,14 +157,10 @@ async def _run_k8s_pod(
     instance_path = f"{pod_path}/{pod_name}"
     created = False
 
-    async with httpx.AsyncClient(
-        base_url=api_url,
-        headers=headers,
-        verify=ca_path,
-        timeout=httpx.Timeout(min(timeout, 10)),
-    ) as client:
+    async with _acquire_k8s_client(api_url, ca_path, timeout) as client:
+        req_timeout = httpx.Timeout(min(timeout, 10))
         try:
-            response = await client.post(pod_path, json=pod)
+            response = await client.post(pod_path, json=pod, headers=headers, timeout=req_timeout)
             response.raise_for_status()
             created = True
 
@@ -132,7 +169,7 @@ async def _run_k8s_pod(
             while True:
                 if loop.time() >= deadline:
                     raise TimeoutError
-                response = await client.get(instance_path)
+                response = await client.get(instance_path, headers=headers, timeout=req_timeout)
                 response.raise_for_status()
                 status = response.json().get("status", {})
                 phase = status.get("phase")
@@ -147,7 +184,7 @@ async def _run_k8s_pod(
                     break
                 await asyncio.sleep(0.25)
 
-            response = await client.get(f"{instance_path}/log")
+            response = await client.get(f"{instance_path}/log", headers=headers, timeout=req_timeout)
             response.raise_for_status()
             return _truncate_output(response.text), exit_code
         finally:
@@ -155,6 +192,8 @@ async def _run_k8s_pod(
                 try:
                     await client.delete(
                         instance_path,
+                        headers=headers,
+                        timeout=req_timeout,
                         params={"gracePeriodSeconds": "0", "propagationPolicy": "Background"},
                     )
                 except Exception:
@@ -471,6 +510,111 @@ async def code_exec_bash(command: str, timeout: int = 30) -> str:
         timeout: Maximum execution time in seconds.
     """
     return await execute_bash_command(command, timeout=timeout)
+
+
+def get_sandbox_capabilities_core() -> str:
+    """Return non-sensitive sandbox isolation capabilities and execution limits as JSON."""
+    settings = get_settings()
+    payload = {
+        "server": "code_exec_server",
+        "k8s_gvisor_available": _is_k8s_available(),
+        "docker_available": _is_docker_available(),
+        "host_execution_allowed": (
+            not is_strict_env(settings) and bool(settings.allow_host_code_execution)
+        ),
+        "max_timeout_seconds": min(int(settings.max_execution_timeout_seconds), 60),
+        "max_output_chars": _MAX_SANDBOX_OUTPUT_CHARS,
+        "network_isolated": True,
+        "read_only_root_fs": True,
+    }
+    return json.dumps(payload, indent=2, sort_keys=True)
+
+
+def get_prohibited_patterns_core() -> str:
+    """Return guardrail command patterns blocked prior to sandbox dispatch."""
+    return json.dumps({"prohibited_patterns": list(PROHIBITED_COMMAND_PATTERNS)}, indent=2)
+
+
+def build_debug_execution_prompt_core(
+    code: str, stderr: str, exit_code: int = 1
+) -> list[dict[str, str]]:
+    """Build a structured debugging prompt for a failed sandbox execution."""
+    bounded_code = _truncate_output(code, limit=4096)
+    bounded_stderr = _truncate_output(stderr, limit=4096)
+    return [
+        {
+            "role": "user",
+            "content": (
+                f"Analyze why this sandboxed execution failed with exit code {exit_code}.\n"
+                "Identify the root cause and provide a minimal, safe fix.\n\n"
+                f"Code/Command:\n```\n{bounded_code}\n```\n\n"
+                f"Captured STDERR:\n```\n{bounded_stderr}\n```"
+            ),
+        }
+    ]
+
+
+def build_write_unit_test_prompt_core(
+    target_module: str, behavior: str
+) -> list[dict[str, str]]:
+    """Build a structured prompt for authoring isolated pytest unit tests."""
+    return [
+        {
+            "role": "user",
+            "content": (
+                f"Write isolated pytest unit tests for module '{target_module}'.\n"
+                f"Target behavior to verify: {behavior}\n"
+                "Mock external network/filesystem side effects, verify both happy path "
+                "and failure/edge cases, and ensure deterministic execution."
+            ),
+        }
+    ]
+
+
+@mcp.resource(
+    "sandbox://environment/capabilities",
+    name="sandbox_capabilities",
+    title="Sandbox Capabilities",
+    description="Active sandbox isolation backend, timeout bounds, and resource limits.",
+    mime_type="application/json",
+)
+async def sandbox_capabilities_resource() -> str:
+    """Expose active sandbox runtime isolation metadata as an MCP resource."""
+    return await asyncio.to_thread(get_sandbox_capabilities_core)
+
+
+@mcp.resource(
+    "sandbox://policies/prohibited-patterns",
+    name="sandbox_prohibited_patterns",
+    title="Prohibited Command Patterns",
+    description="Command patterns blocked before sandbox container creation.",
+    mime_type="application/json",
+)
+async def sandbox_prohibited_patterns_resource() -> str:
+    """Expose the list of prohibited execution patterns as an MCP resource."""
+    return get_prohibited_patterns_core()
+
+
+@mcp.prompt(
+    name="debug_execution_failure",
+    title="Debug Execution Failure",
+    description="Analyze a failed sandboxed run from source snippet, stderr, and exit code.",
+)
+async def debug_execution_failure_prompt(
+    code: str, stderr: str, exit_code: int = 1
+) -> list[dict[str, Any]]:
+    """Prompt template for debugging a failed code execution."""
+    return build_debug_execution_prompt_core(code, stderr, exit_code)
+
+
+@mcp.prompt(
+    name="write_unit_test",
+    title="Write Unit Test",
+    description="Generate an isolated pytest unit test suite for a target module.",
+)
+async def write_unit_test_prompt(target_module: str, behavior: str) -> list[dict[str, Any]]:
+    """Prompt template for writing unit tests."""
+    return build_write_unit_test_prompt_core(target_module, behavior)
 
 
 def main() -> None:

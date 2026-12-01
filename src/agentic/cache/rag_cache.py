@@ -688,6 +688,7 @@ class RAGCache:
         domain: str = "general",
         query_vector: list[float] | None = None,
         scope: str = "",
+        cache_scope_fn: Callable[[], str] | None = None,
     ) -> str:
         """Stampede-guarded async retrieval with adaptive semantic caching."""
         target_vec = query_vector
@@ -719,6 +720,7 @@ class RAGCache:
                 else:
                     computed = await asyncio.to_thread(compute_fn)
                 effective_computed = self._maybe_redact(str(computed))
+                write_scope = cache_scope_fn() if cache_scope_fn is not None else scope
                 await asyncio.to_thread(
                     self.set_semantic,
                     query,
@@ -728,7 +730,7 @@ class RAGCache:
                     target_vec,
                     ttl,
                     None,
-                    scope,
+                    write_scope,
                     target_kind,
                 )
                 return effective_computed
@@ -767,6 +769,7 @@ class RAGCache:
         domain: str = "general",
         query_vector: list[float] | None = None,
         scope: str = "",
+        cache_scope_fn: Callable[[], str] | None = None,
     ) -> str:
         """Synchronous stampede-guarded retrieval with adaptive semantic caching."""
         target_vec = query_vector
@@ -791,6 +794,7 @@ class RAGCache:
         if has_lock:
             try:
                 computed = self._maybe_redact(str(compute_fn()))
+                write_scope = cache_scope_fn() if cache_scope_fn is not None else scope
                 self.set_semantic(
                     query,
                     computed,
@@ -798,7 +802,7 @@ class RAGCache:
                     top_k=top_k,
                     query_vector=target_vec,
                     ttl=ttl,
-                    scope=scope,
+                    scope=write_scope,
                     embed_kind=target_kind,
                 )
                 return computed

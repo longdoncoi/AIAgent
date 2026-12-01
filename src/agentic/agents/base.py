@@ -1,21 +1,18 @@
 """Reusable ReAct graph builder for all L3 Sub-Agents."""
 
 import logging
-import warnings
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any
 
+from langchain.agents import create_agent
+from langchain.agents.middleware import AgentMiddleware
 from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import ToolMessage
 from langchain_core.tools import BaseTool
 from langgraph.errors import GraphInterrupt
 
 from src.agentic.core.errors import GuardrailViolation, ToolCallApprovalRequired
-
-with warnings.catch_warnings():
-    warnings.filterwarnings("ignore", category=UserWarning, module="langgraph.prebuilt")
-    warnings.filterwarnings("ignore", category=DeprecationWarning, module="langgraph.prebuilt")
-    from langgraph.prebuilt import ToolNode, create_react_agent
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +30,42 @@ def _handle_react_tool_error(exc: Exception) -> str:
     ):
         raise exc
     return f"Tool execution failed: {exc}"
+
+
+class _ReactToolErrorMiddleware(AgentMiddleware[Any, Any]):
+    """Intercepts tool execution errors while re-raising HITL/security exceptions."""
+
+    def wrap_tool_call(
+        self,
+        request: Any,
+        handler: Callable[[Any], Any],
+    ) -> Any:
+        try:
+            return handler(request)
+        except Exception as exc:
+            msg = _handle_react_tool_error(exc)
+            return ToolMessage(
+                content=msg,
+                tool_call_id=str(request.tool_call.get("id") or ""),
+                name=str(request.tool_call.get("name") or ""),
+                status="error",
+            )
+
+    async def awrap_tool_call(
+        self,
+        request: Any,
+        handler: Callable[[Any], Awaitable[Any]],
+    ) -> Any:
+        try:
+            return await handler(request)
+        except Exception as exc:
+            msg = _handle_react_tool_error(exc)
+            return ToolMessage(
+                content=msg,
+                tool_call_id=str(request.tool_call.get("id") or ""),
+                name=str(request.tool_call.get("name") or ""),
+                status="error",
+            )
 
 
 def load_prompt_file(prompt_path: Path) -> str:
@@ -59,16 +92,10 @@ def build_react_graph(
         system_prompt = prompt
 
     tool_list = list(tools)
-    tool_node: Any = (
-        ToolNode(tool_list, handle_tool_errors=_handle_react_tool_error)
-        if tool_list
-        else []
+    middleware = (_ReactToolErrorMiddleware(),) if tool_list else ()
+    return create_agent(
+        model=model,
+        tools=tool_list,
+        system_prompt=system_prompt or None,
+        middleware=middleware,
     )
-    with warnings.catch_warnings():
-        warnings.filterwarnings("ignore", category=DeprecationWarning)
-        agent_graph = create_react_agent(
-            model=model,
-            tools=tool_node,
-            prompt=system_prompt,
-        )
-    return agent_graph

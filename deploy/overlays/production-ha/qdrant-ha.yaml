@@ -1,0 +1,239 @@
+# ==============================================================================
+# Qdrant distributed mode: 3 nodes, replication factor 3, write quorum 2.
+# ------------------------------------------------------------------------------
+# The application creates collections with QDRANT_REPLICATION_FACTOR from the
+# ConfigMap. The reconcile CronJob below also upgrades an existing collection
+# created before the HA overlay was enabled, then verifies the live value.
+# ==============================================================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: qdrant-headless
+  namespace: agentic-platform
+  labels:
+    app: qdrant
+    tier: datastore
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app: qdrant
+  ports:
+    - port: 6333
+      targetPort: 6333
+      name: http
+    - port: 6334
+      targetPort: 6334
+      name: grpc
+    - port: 6335
+      targetPort: 6335
+      name: p2p
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: qdrant-pdb
+  namespace: agentic-platform
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: qdrant
+---
+# The default datastore policy does not permit the Qdrant P2P port. Raft
+# consensus and shard replication need both directions between Qdrant pods.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-qdrant-cluster
+  namespace: agentic-platform
+spec:
+  podSelector:
+    matchLabels:
+      app: qdrant
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: qdrant
+      ports:
+        - {protocol: TCP, port: 6335}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: qdrant
+      ports:
+        - {protocol: TCP, port: 6335}
+---
+# The HA reconcile CronJob must reach the Qdrant HTTP API.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-qdrant-ha-reconcile
+  namespace: agentic-platform
+spec:
+  podSelector:
+    matchLabels:
+      app: agentic-qdrant-ha-reconcile
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: qdrant
+      ports:
+        - {protocol: TCP, port: 6333}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: qdrant-ha-reconcile
+  namespace: agentic-platform
+  annotations:
+    argocd.argoproj.io/sync-wave: "4"
+spec:
+  schedule: "*/10 * * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 300
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 300
+      template:
+        metadata:
+          annotations:
+            sidecar.istio.io/inject: "true"
+            proxy.istio.io/config: '{"holdApplicationUntilProxyStarts":true,"terminationDrainDuration":"5s"}'
+          labels:
+            app: agentic-qdrant-ha-reconcile
+            tier: maintenance
+        spec:
+          automountServiceAccountToken: false
+          restartPolicy: OnFailure
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            fsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: reconcile
+              image: ghcr.io/agentic-platform/api:IMMUTABLE_SHA_REQUIRED
+              imagePullPolicy: IfNotPresent
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                runAsNonRoot: true
+                capabilities:
+                  drop: ["ALL"]
+                seccompProfile:
+                  type: RuntimeDefault
+              envFrom:
+                - configMapRef:
+                    name: agentic-config
+                - secretRef:
+                    name: agentic-maintenance-secrets
+              command: ["python", "-c"]
+              args:
+                - |
+                  import json
+                  import os
+                  import sys
+                  import urllib.error
+                  import urllib.request
+
+                  host = os.environ.get("QDRANT_HOST", "qdrant-svc")
+                  port = os.environ.get("QDRANT_PORT", "6333")
+                  base = f"http://{host}:{port}"
+                  collection = os.environ.get("QDRANT_COLLECTION_NAME", "agentic_knowledge")
+                  headers = {"Content-Type": "application/json"}
+                  if os.environ.get("QDRANT_API_KEY"):
+                      headers["api-key"] = os.environ["QDRANT_API_KEY"]
+
+                  def request(path, method="GET", payload=None):
+                      data = json.dumps(payload).encode("utf-8") if payload is not None else None
+                      req = urllib.request.Request(
+                          f"{base}{path}", data=data, method=method, headers=headers
+                      )
+                      with urllib.request.urlopen(req, timeout=30) as response:
+                          return json.loads(response.read().decode("utf-8"))
+
+                  try:
+                      cluster = request("/cluster")["result"]
+                  except (urllib.error.URLError, KeyError, ValueError) as exc:
+                      print(f"ERROR: cannot read Qdrant cluster state: {exc}", file=sys.stderr)
+                      sys.exit(1)
+
+                  peers = cluster.get("peers") or {}
+                  if len(peers) < 3:
+                      print(f"ERROR: Qdrant has {len(peers)} peers, expected >= 3", file=sys.stderr)
+                      sys.exit(1)
+                  if not (cluster.get("raft_info") or {}).get("leader"):
+                      print("ERROR: Qdrant Raft has no elected leader", file=sys.stderr)
+                      sys.exit(1)
+
+                  try:
+                      config = request(f"/collections/{collection}")["result"]["config"]
+                  except urllib.error.HTTPError as exc:
+                      print(
+                          f"ERROR: collection {collection!r} is not available ({exc.code}); "
+                          "the RAG bootstrap job must create it first",
+                          file=sys.stderr,
+                      )
+                      sys.exit(1)
+                  except (urllib.error.URLError, KeyError, ValueError) as exc:
+                      print(f"ERROR: cannot read collection config: {exc}", file=sys.stderr)
+                      sys.exit(1)
+
+                  params = config.get("params") or {}
+                  current_rf = int(params.get("replication_factor") or 1)
+                  current_wcf = int(params.get("write_consistency_factor") or 1)
+                  if current_rf < 3 or current_wcf < 2:
+                      print(
+                          f"Reconciling collection {collection!r}: "
+                          f"replication_factor {current_rf}->3, "
+                          f"write_consistency_factor {current_wcf}->2"
+                      )
+                      request(
+                          f"/collections/{collection}",
+                          method="PATCH",
+                          payload={
+                              "params": {
+                                  "replication_factor": 3,
+                                  "write_consistency_factor": 2,
+                              }
+                          },
+                      )
+                      config = request(f"/collections/{collection}")["result"]["config"]
+                      params = config.get("params") or {}
+
+                  final_rf = int(params.get("replication_factor") or 1)
+                  final_wcf = int(params.get("write_consistency_factor") or 1)
+                  if final_rf < 3 or final_wcf < 2:
+                      print(
+                          f"ERROR: Qdrant HA not enforced: rf={final_rf}, wcf={final_wcf}",
+                          file=sys.stderr,
+                      )
+                      sys.exit(1)
+                  print(
+                      f"Qdrant HA verified: peers={len(peers)} "
+                      f"rf={final_rf} wcf={final_wcf} collection={collection}"
+                  )
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 128Mi
+                limits:
+                  cpu: 200m
+                  memory: 256Mi
+              volumeMounts:
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: tmp
+              emptyDir: {}

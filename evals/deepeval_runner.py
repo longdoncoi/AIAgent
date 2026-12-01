@@ -394,7 +394,7 @@ async def run_deepeval_benchmark(mode: str | None = None) -> bool:
 
     from src.agentic.orchestrator.nodes.planner import planner_node
     from src.agentic.orchestrator.state import AgentState
-    from src.agentic.rag.tools import search_policy
+    from src.agentic.rag.tools import asearch_policy
     from src.agentic.safety.policy import get_policy_manager
 
     judge = LocalJudge(model_alias=settings.eval_judge_model)
@@ -447,7 +447,7 @@ async def run_deepeval_benchmark(mode: str | None = None) -> bool:
         tc_id = item["id"]
         q = item["question"]
 
-        retrieved = search_policy(q)
+        retrieved = await asearch_policy(q)
         contexts = _parse_retrieved_contexts(retrieved) or [retrieved]
         generated = await generate_answer(q, retrieved)
         if generated.is_proxy:

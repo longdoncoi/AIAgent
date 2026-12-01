@@ -21,8 +21,8 @@ Hệ thống được thiết kế theo mô hình **Hierarchical Multi-Agent (Đ
 1. **Dependency Rule**: Tầng trên gọi tầng dưới theo đúng thứ tự phân lớp. Tầng dưới tuyệt đối không import hay phụ thuộc ngược tầng trên (`core/` là kernel độc lập).
 2. **Stateless Services**: Mọi Agent và Sub-agent đều stateless. State duy nhất của phiên làm việc do LangGraph Supervisor quản lý và lưu trữ ngoại vi (Postgres Checkpointer, Qdrant/FAISS).
 3. **Chuẩn hóa Giao thức**:
-   - Agent ↔ Agent: **A2A-inspired REST/SSE profile nội bộ** (`/a2a/tasks`, chưa phải JSON-RPC A2A SDK) với `AgentCard` định nghĩa capabilities và envelope Ed25519.
-   - Agent ↔ Tool: **MCP (Model Context Protocol)**.
+   - Agent ↔ Agent: **Official A2A SDK (`a2a-sdk`) JSON-RPC 2.0** (`DefaultRequestHandler` + `A2AStarletteApplication` + `AgentExecutor` + `InMemoryTaskStore`, kèm legacy `/a2a/tasks` compatibility) với `a2a.types.AgentCard` (`/.well-known/agent-card.json` & `/.well-known/agent.json`) và envelope Ed25519.
+   - Agent ↔ Tool: **MCP (Model Context Protocol)** đầy đủ `@mcp.tool()`, `@mcp.resource()`, và `@mcp.prompt()`.
    - Agent ↔ Model: **OpenAI-compatible API** qua LiteLLM Gateway.
 4. **Resumable & Replayable**: Tất cả các bước đều được checkpoint. HITL, retry và replay lỗi đều dùng chung cơ chế snapshot của LangGraph.
 5. **Cross-cutting Safety & Observability**: Guardrails, PII check, Tracing (OpenTelemetry/LangSmith) và Metrics được tích hợp đồng bộ ở mọi tầng ranh giới.
@@ -34,9 +34,9 @@ Hệ thống được thiết kế theo mô hình **Hierarchical Multi-Agent (Đ
 | Tác Tử (Agent Name) | Phân Tầng | Giao Thức / Port | LLM Alias | Vai Trò & Trách Nhiệm Chính | Bộ Công Cụ (MCP / RAG Tools) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Supervisor** | L2 Orchestration | Internal LangGraph | `reasoning-llm` (Qwen2.5-72B-Instruct) | Phân tích bài toán, lập DAG kế hoạch, dispatch song song, tổng hợp kết quả, HITL | A2A Client to Sub-Agents |
-| **ChatAgent** | L3 Sub-Agent | A2A-inspired REST/SSE / `http://localhost:9100` | `fast-llm` (Qwen2.5-14B-Instruct) | Đàm thoại ngữ cảnh thông thường, tóm tắt, giải thích, làm rõ yêu cầu người dùng | Web Search Tool (tùy chọn) |
-| **RAGAgent** | L3 Sub-Agent | A2A / `http://localhost:9101` | `reasoning-llm` | Truy xuất tri thức nội bộ, chính sách, tài liệu kỹ thuật, bảo đảm căn cứ (groundedness) | `search_policy`, LlamaIndex Hybrid Retriever |
-| **CodingAgent** | L3 Sub-Agent | A2A-inspired REST/SSE / `http://localhost:9102` | `coding-llm` (Qwen2.5-Coder-32B-Instruct) | Đọc hiểu mã nguồn, sinh code, chạy thử nghiệm trong sandbox, sửa lỗi và refactor | `code_exec_server`, `repo_server` |
+| **ChatAgent** | L3 Sub-Agent | A2A JSON-RPC 2.0 (`A2AStarletteApplication`) / `http://localhost:9100` | `fast-llm` (Qwen2.5-14B-Instruct) | Đàm thoại ngữ cảnh thông thường, tóm tắt, giải thích, làm rõ yêu cầu người dùng | Web Search Tool (tùy chọn) |
+| **RAGAgent** | L3 Sub-Agent | A2A JSON-RPC 2.0 (`A2AStarletteApplication`) / `http://localhost:9101` | `reasoning-llm` | Truy xuất tri thức nội bộ, chính sách, tài liệu kỹ thuật, bảo đảm căn cứ (groundedness) | `search_policy`, LlamaIndex Hybrid Retriever |
+| **CodingAgent** | L3 Sub-Agent | A2A JSON-RPC 2.0 (`A2AStarletteApplication`) / `http://localhost:9102` | `coding-llm` (Qwen2.5-Coder-32B-Instruct) | Đọc hiểu mã nguồn, sinh code, chạy thử nghiệm trong sandbox, sửa lỗi và refactor | `code_exec_server`, `repo_server` |
 | **Planner (Node)** | L2 Internal Node | LangGraph Node | `reasoning-llm` | Phân rã câu hỏi phức tạp thành danh sách các bước (`Plan` gồm các `Step`) | None (Pure Reasoning) |
 | **Reflector (Node)** | L2 Internal Node | LangGraph Node | `reasoning-llm` | Đánh giá tính chính xác, phát hiện hallucination, quyết định hoàn thành hay retry/re-plan | None (Self-Correction Critique) |
 

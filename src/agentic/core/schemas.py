@@ -43,10 +43,12 @@ class SSEEvent(BaseModel):
     """Server-Sent Event payload."""
 
     event: Literal[
+        "start",
         "plan",
         "step_start",
         "step_progress",
         "step_complete",
+        "safety_flag",
         "hitl_required",
         "reflection",
         "token",

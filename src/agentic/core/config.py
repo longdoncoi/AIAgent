@@ -3,9 +3,12 @@
 import base64
 import hashlib
 import os
+from contextlib import suppress
 from functools import lru_cache
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -102,6 +105,7 @@ class Settings(BaseSettings):
     temporal_host: str = "localhost:7233"
     temporal_namespace: str = "default"
     temporal_task_queue: str = "agentic-tasks"
+    temporal_tls_enabled: bool = False
     use_temporal_dispatch: bool = False
 
     # Authentication & Security
@@ -399,27 +403,76 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "Production Inviolable Violated: MCP tools must use remote protocol servers."
                 )
-            if self.service_role in api_roles and "*" in self.allowed_origins:
-                raise ValueError(
-                    "Production Inviolable Violated: allowed_origins cannot contain wildcard '*' when allow_credentials is True in production."
-                )
             if self.service_role in api_roles:
-                symmetric_algs = {alg.upper() for alg in self.jwt_allowed_algorithms} & {
-                    "HS256", "HS384", "HS512"
-                }
-                if symmetric_algs:
+                if not self.allowed_origins:
                     raise ValueError(
-                        "Production Inviolable Violated: symmetric JWT algorithms are forbidden; use RS256 or ES256 with JWKS."
+                        "Production Inviolable Violated: allowed_origins must contain at least one HTTPS origin."
                     )
-                if any(
-                    origin.lower().startswith(
-                        ("http://localhost", "https://localhost", "http://127.", "https://127.")
+                for origin in self.allowed_origins:
+                    if origin == "*":
+                        raise ValueError(
+                            "Production Inviolable Violated: allowed_origins cannot contain wildcard '*' when allow_credentials is True in production."
+                        )
+                    parsed_origin = urlparse(origin)
+                    hostname = parsed_origin.hostname
+                    is_loopback = hostname == "localhost"
+                    if hostname and not is_loopback:
+                        with suppress(ValueError):
+                            is_loopback = ip_address(hostname).is_loopback
+                    if is_loopback:
+                        raise ValueError(
+                            "Production Inviolable Violated: loopback CORS origins are forbidden."
+                        )
+                    if (
+                        parsed_origin.scheme.lower() != "https"
+                        or not hostname
+                        or parsed_origin.username is not None
+                        or parsed_origin.password is not None
+                        or parsed_origin.path not in ("", "/")
+                        or bool(parsed_origin.params)
+                        or bool(parsed_origin.query)
+                        or bool(parsed_origin.fragment)
+                    ):
+                        raise ValueError(
+                            "Production Inviolable Violated: allowed_origins must contain only HTTPS origins without credentials, paths, queries, or fragments."
+                        )
+                allowed_jwt_algorithms = {
+                    str(algorithm).strip().upper()
+                    for algorithm in self.jwt_allowed_algorithms
+                    if str(algorithm).strip()
+                }
+                supported_asymmetric_algorithms = {"RS256", "ES256"}
+                if (
+                    not allowed_jwt_algorithms
+                    or not allowed_jwt_algorithms.issubset(
+                        supported_asymmetric_algorithms
                     )
-                    for origin in self.allowed_origins
                 ):
                     raise ValueError(
-                        "Production Inviolable Violated: loopback CORS origins are forbidden."
+                        "Production Inviolable Violated: symmetric JWT algorithms are forbidden; jwt_allowed_algorithms must contain only RS256 or ES256."
                     )
+                jwt_algorithm = self.jwt_algorithm.strip().upper()
+                if jwt_algorithm not in allowed_jwt_algorithms:
+                    raise ValueError(
+                        "Production Inviolable Violated: jwt_algorithm must be an asymmetric algorithm present in jwt_allowed_algorithms."
+                    )
+                if not self.jwt_jwks_url:
+                    raise ValueError(
+                        "Production Inviolable Violated: jwt_jwks_url is required for API authentication."
+                    )
+                parsed_jwks_url = urlparse(self.jwt_jwks_url)
+                if (
+                    parsed_jwks_url.scheme.lower() != "https"
+                    or not parsed_jwks_url.hostname
+                    or parsed_jwks_url.username is not None
+                    or parsed_jwks_url.password is not None
+                    or bool(parsed_jwks_url.fragment)
+                ):
+                    raise ValueError(
+                        "Production Inviolable Violated: jwt_jwks_url must be an HTTPS URL without credentials or fragments."
+                    )
+                self.jwt_algorithm = jwt_algorithm
+                self.jwt_allowed_algorithms = sorted(allowed_jwt_algorithms)
             if self.service_role in {"all", "api", "maintenance"}:
                 if (
                     not self.checkpoint_hmac_secret

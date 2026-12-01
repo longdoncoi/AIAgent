@@ -13,7 +13,11 @@ not installed) are reported as SKIPPED and are never used as release evidence.
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import importlib.util
+import json
+import os
+import subprocess
 import sys
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -22,9 +26,52 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from evals.prerequisites import PROXY_BANNER, release_blockers
+from evals.release_config import release_config_errors
 from src.agentic.core.config import get_settings
 
 DEEPEVAL_INSTALLED = importlib.util.find_spec("deepeval") is not None
+RELEASE_EVIDENCE_PATH = Path("evidence/prr/release-gate.json")
+
+
+def _git_sha() -> str:
+    """Return the checked-out commit SHA, or an explicit diagnostic value."""
+    try:
+        return subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], text=True, stderr=subprocess.DEVNULL
+        ).strip()
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+
+
+def _write_release_evidence(
+    passed: bool,
+    results: dict[str, bool],
+    blockers: list[str],
+) -> None:
+    """Persist machine-readable gate evidence without claiming board approval."""
+    payload = {
+        "schema_version": "1.0",
+        "artifact_type": "strict_release_gate",
+        "commit_sha": _git_sha(),
+        "timestamp_utc": dt.datetime.now(dt.UTC).isoformat(),
+        "environment": os.environ.get("ENVIRONMENT", "unknown"),
+        "checks": [
+            {"name": name, "passed": result} for name, result in results.items()
+        ],
+        "blockers": blockers,
+        "all_passed": passed,
+        # A passing automated gate is production-ready evidence, but the board
+        # attestation remains the sole authority for a go-live verdict.
+        "production_ready": passed,
+        "verdict": (
+            "AUTO-EVIDENCE PENDING REVIEW BOARD" if passed else "NO-GO"
+        ),
+    }
+    RELEASE_EVIDENCE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    RELEASE_EVIDENCE_PATH.write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    print(f">> Release evidence written to {RELEASE_EVIDENCE_PATH}")
 
 
 async def _run_stage(
@@ -49,19 +96,30 @@ async def run_release_gate() -> bool:
     print("       RELEASE QUALITY GATE (production-readiness)         ")
     print("==========================================================")
 
+    config_errors = release_config_errors()
+    if config_errors:
+        print(">> RELEASE GATE FAILED — release configuration invalid:")
+        for error in config_errors:
+            print(f"   - {error}")
+        _write_release_evidence(False, {}, config_errors)
+        return False
+
     blockers = release_blockers()
     if blockers:
         print(">> RELEASE GATE FAILED — prerequisites missing:")
         for blocker in blockers:
             print(f"   - {blocker}")
+        _write_release_evidence(False, {}, blockers)
         return False
 
     if not importlib.util.find_spec("ragas"):
         print(">> RELEASE GATE FAILED: ragas library not installed.")
+        _write_release_evidence(False, {}, ["ragas library not installed"])
         return False
 
     if not DEEPEVAL_INSTALLED:
         print(">> RELEASE GATE FAILED: deepeval library not installed.")
+        _write_release_evidence(False, {}, ["deepeval library not installed"])
         return False
 
     # Production retrieval must use the neural reranker and real BM25, not the
@@ -73,6 +131,9 @@ async def run_release_gate() -> bool:
     ]
     if missing_neural:
         print(f">> RELEASE GATE FAILED: missing neural retrieval stack: {missing_neural}")
+        _write_release_evidence(
+            False, {}, [f"missing neural retrieval stack: {missing_neural}"]
+        )
         return False
 
     # Heavy evaluator imports (Torch/Transformers/DeepEval/RAGAS) happen only
@@ -112,6 +173,8 @@ async def run_release_gate() -> bool:
     print("-----------------------------------------------------")
 
     passed = all(results.values())
+    failed = [name for name, result in results.items() if not result]
+    _write_release_evidence(passed, results, failed)
     if passed:
         print(">> ALL RELEASE QUALITY GATES PASSED (Ready for Production).")
     else:

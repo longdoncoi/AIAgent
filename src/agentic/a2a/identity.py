@@ -29,31 +29,41 @@ def _key_id(public_key: bytes) -> str:
     return hashlib.sha256(public_key).hexdigest()[:16]
 
 
-def _canonical(request: Any, issued_at: int) -> bytes:
+def _canonical(request: Any, issued_at: int, ttl_seconds: int | None = None) -> bytes:
     body = request.model_dump(mode="json")
     metadata = dict(body.get("metadata") or {})
     metadata.pop(_FIELD, None)
     body["metadata"] = metadata
     body["identity_issued_at"] = issued_at
+    if ttl_seconds is not None:
+        body["identity_ttl"] = ttl_seconds
     return _DOMAIN + json.dumps(
         body, sort_keys=True, separators=(",", ":"), ensure_ascii=False
     ).encode("utf-8")
 
 
-def sign_request(request: Any, settings: Settings) -> None:
+def sign_request(
+    request: Any, settings: Settings, *, ttl_seconds: int | None = None
+) -> None:
     """Attach a short-lived signature covering identity, payload, and routing fields."""
     if not settings.approval_private_key:
         if is_strict_env(settings):
             raise ValueError("A2A envelope signing key is unavailable")
         return
     issued_at = int(time.time())
+    bounded_ttl = (
+        min(900, max(120, int(ttl_seconds))) if ttl_seconds is not None else None
+    )
     private_key = Ed25519PrivateKey.from_private_bytes(_decode(settings.approval_private_key))
-    signature = private_key.sign(_canonical(request, issued_at))
-    request.metadata[_FIELD] = {
+    signature = private_key.sign(_canonical(request, issued_at, bounded_ttl))
+    envelope: dict[str, Any] = {
         "issued_at": issued_at,
         "kid": settings.approval_key_id or _key_id(private_key.public_key().public_bytes_raw()),
         "signature": base64.urlsafe_b64encode(signature).decode("ascii").rstrip("="),
     }
+    if bounded_ttl is not None:
+        envelope["ttl"] = bounded_ttl
+    request.metadata[_FIELD] = envelope
 
 
 def verify_request(request: Any, settings: Settings) -> None:
@@ -64,7 +74,15 @@ def verify_request(request: Any, settings: Settings) -> None:
             raise ValueError("missing signed A2A identity envelope")
         return
     issued_at = int(identity.get("issued_at") or 0)
-    if abs(int(time.time()) - issued_at) > 120:
+    raw_ttl = identity.get("ttl")
+    canonical_ttl: int | None = None
+    max_age_seconds = 120
+    if raw_ttl is not None:
+        canonical_ttl = int(raw_ttl)
+        if canonical_ttl < 120 or canonical_ttl > 900:
+            raise ValueError("invalid A2A identity envelope ttl")
+        max_age_seconds = canonical_ttl
+    if abs(int(time.time()) - issued_at) > max_age_seconds:
         raise ValueError("stale A2A identity envelope")
     raw_kid = identity.get("kid")
     if not isinstance(raw_kid, str) or not raw_kid:
@@ -82,5 +100,5 @@ def verify_request(request: Any, settings: Settings) -> None:
 
     signature = _decode(str(identity.get("signature") or ""))
     Ed25519PublicKey.from_public_bytes(_decode(public_key)).verify(
-        signature, _canonical(request, issued_at)
+        signature, _canonical(request, issued_at, canonical_ttl)
     )

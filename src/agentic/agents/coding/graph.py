@@ -29,3 +29,10 @@ def get_coding_graph() -> Any:
                 prompt=prompt_path,
             )
     return _coding_graph_instance
+
+
+def reset_coding_graph() -> None:
+    """Reset the cached CodingAgent graph so config/tool reloads take effect."""
+    global _coding_graph_instance
+    with _graph_lock:
+        _coding_graph_instance = None

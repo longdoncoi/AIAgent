@@ -71,12 +71,47 @@ def test_explicit_heuristic_reranker_cannot_bypass_strict_release(
 async def test_async_search_forwards_internal_reranker_mode(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    seen_use_neural: list[bool] = []
+
+    class _FakeReranker:
+        mode = "heuristic"
+
+        def __init__(self, *, top_n: int = 3, use_neural: bool = True) -> None:
+            seen_use_neural.append(use_neural)
+
+        def rerank(self, _query: str, nodes: list[object]) -> list[object]:
+            return nodes
+
+    class _FakeRetriever:
+        async def aretrieve(self, _query: str, **_kwargs: object) -> list[object]:
+            return []
+
+    class _FakeCache:
+        async def get_or_compute_async(
+            self, _q: str, compute_fn: object, **_kwargs: object
+        ) -> str:
+            return await compute_fn()  # type: ignore[operator]
+
+    monkeypatch.setattr(tools, "get_hybrid_retriever", lambda: _FakeRetriever())
+    monkeypatch.setattr(tools, "get_rag_cache", lambda: _FakeCache())
+    monkeypatch.setattr(tools, "CrossEncoderReranker", _FakeReranker)
+    monkeypatch.setattr(
+        reranker,
+        "_get_cross_encoder",
+        lambda _name: pytest.fail("smoke mode attempted to load CrossEncoder weights"),
+    )
+    out = await tools.asearch_policy("query", force_heuristic_reranker=True)
+    assert tools.NO_CONTEXT_MARKER in out
+    assert seen_use_neural == [False]
+
+    # Also verify thread-offload fallback forwards the internal reranker flag.
     captured: dict[str, object] = {}
 
     async def fake_to_thread(function: object, *args: object, **kwargs: object) -> str:
         captured.update({"function": function, "args": args, "kwargs": kwargs})
         return "context"
 
+    monkeypatch.setattr(tools, "get_hybrid_retriever", lambda: object())
     monkeypatch.setattr(tools.asyncio, "to_thread", fake_to_thread)
     result = await tools.asearch_policy("query", force_heuristic_reranker=True)
     assert result == "context"
@@ -88,13 +123,18 @@ def test_release_workflow_and_prr_are_fail_closed_and_lockfile_reproducible() ->
     ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     evidence = (ROOT / "scripts" / "generate_prr_evidence.py").read_text(encoding="utf-8")
     gate = (ROOT / "evals" / "release_gate.py").read_text(encoding="utf-8")
+    validator = (ROOT / "scripts" / "validate_release_signoff.py").read_text(
+        encoding="utf-8"
+    )
 
     release_job = ci.split("  release-gate:", 1)[1].split("  # ----", 1)[0]
     assert "uv sync --frozen --extra dev --extra eval --extra neural --extra deepeval" in release_job
     assert "uv run --no-sync python evals/release_gate.py" in release_job
     assert "timeout-minutes: 120" in release_job
-    assert "PRR all_checks_passed is not true" in ci
-    assert "PRR contains failed checks" in ci
+    assert "python scripts/validate_release_signoff.py" in ci
+    assert "PRR all_checks_passed is not true" in validator
+    assert "PRR contains failed checks" in validator
     assert "return 0 if all_passed else 1" in evidence
+    assert "deploy/overlays/production-ha" in evidence
     assert "if not DEEPEVAL_INSTALLED" in gate
     assert "asyncio.wait_for(operation(), timeout=timeout)" in gate

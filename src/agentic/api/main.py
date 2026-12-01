@@ -71,9 +71,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         for label, closer in (
             ("background tasks", _close_background_tasks),
             ("A2A HTTP client", _close_a2a_client),
+            ("LLM HTTP clients", _close_llm_clients),
+            ("MCP sessions & tool clients", _close_mcp_and_tool_clients),
+            ("Temporal clients", _close_temporal_clients),
+            ("Qdrant clients", _close_qdrant_clients),
             ("checkpointer", _close_checkpointer),
             ("thread registry", _close_thread_registry),
             ("Redis pools", aclose_redis_pools),
+            ("OTel tracer", _shutdown_tracing),
         ):
             try:
                 await closer()
@@ -105,6 +110,40 @@ async def _close_a2a_client() -> None:
     from src.agentic.a2a.client import get_a2a_client
 
     await get_a2a_client().aclose()
+
+
+async def _close_llm_clients() -> None:
+    from src.agentic.llm.gateway import aclose_llm_clients
+
+    await aclose_llm_clients()
+
+
+async def _close_mcp_and_tool_clients() -> None:
+    from src.agentic.tools.mcp_client import get_mcp_client_manager
+    from src.agentic.tools.servers.code_exec_server import aclose_code_exec_clients
+    from src.agentic.tools.servers.web_search_server import aclose_web_search_clients
+
+    await get_mcp_client_manager().aclose()
+    await aclose_web_search_clients()
+    await aclose_code_exec_clients()
+
+
+async def _close_temporal_clients() -> None:
+    from src.agentic.workflows.client import close_temporal_clients
+
+    await close_temporal_clients()
+
+
+async def _close_qdrant_clients() -> None:
+    from src.agentic.core.qdrant import aclose_qdrant_clients
+
+    await aclose_qdrant_clients()
+
+
+async def _shutdown_tracing() -> None:
+    from src.agentic.observability.tracing import shutdown_tracing
+
+    await asyncio.to_thread(shutdown_tracing)
 
 
 async def _close_checkpointer() -> None:
@@ -151,6 +190,15 @@ def create_app() -> FastAPI:
     app.include_router(chat_router)
     app.include_router(approvals_router)
     app.include_router(admin_router)
+
+    try:
+        from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
+
+        FastAPIInstrumentor().instrument_app(
+            app, excluded_urls="/healthz,/readyz,/metrics"
+        )
+    except Exception as exc:
+        logger.debug("FastAPIInstrumentor skipped: %s", exc)
 
     return app
 

@@ -15,6 +15,7 @@ import threading
 import time
 from typing import Any
 
+import httpx
 import yaml
 from langchain_core.callbacks import AsyncCallbackHandler
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -124,6 +125,93 @@ class _AwaitableNone:
         return _noop().__await__()
 
 
+_http_client_lock = threading.Lock()
+_sync_http_client: httpx.Client | None = None
+_async_http_clients_by_loop: dict[int, tuple[Any, httpx.AsyncClient]] = {}
+
+
+def _get_sync_http_client() -> httpx.Client:
+    """Return a shared synchronous httpx Client for LLM Gateway calls."""
+    global _sync_http_client
+    with _http_client_lock:
+        if _sync_http_client is None or _sync_http_client.is_closed:
+            _sync_http_client = httpx.Client(
+                limits=httpx.Limits(
+                    max_keepalive_connections=50,
+                    max_connections=200,
+                    keepalive_expiry=30.0,
+                ),
+            )
+        return _sync_http_client
+
+
+def _get_async_http_client() -> httpx.AsyncClient | None:
+    """Return a loop-scoped pooled httpx AsyncClient when running inside an event loop."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    loop_id = id(loop)
+    with _http_client_lock:
+        stale = [
+            lid
+            for lid, (stored_loop, _cli) in _async_http_clients_by_loop.items()
+            if stored_loop.is_closed()
+        ]
+        for lid in stale:
+            _async_http_clients_by_loop.pop(lid, None)
+
+        entry = _async_http_clients_by_loop.get(loop_id)
+        if entry is None or entry[0] is not loop or entry[1].is_closed:
+            client = httpx.AsyncClient(
+                limits=httpx.Limits(
+                    max_keepalive_connections=50,
+                    max_connections=200,
+                    keepalive_expiry=30.0,
+                ),
+            )
+            _async_http_clients_by_loop[loop_id] = (loop, client)
+            return client
+        return entry[1]
+
+
+async def aclose_llm_clients() -> None:
+    """Gracefully close pooled HTTP clients used by LLM Gateway instances."""
+    global _sync_http_client
+    with _http_client_lock:
+        sync_cli = _sync_http_client
+        _sync_http_client = None
+        async_to_close = list(_async_http_clients_by_loop.values())
+        _async_http_clients_by_loop.clear()
+
+    if sync_cli is not None and not sync_cli.is_closed:
+        sync_cli.close()
+    for loop_ref, async_cli in async_to_close:
+        if not async_cli.is_closed and not loop_ref.is_closed():
+            await async_cli.aclose()
+
+
+def _merge_runtime_spend_metadata(extra_body: Any) -> dict[str, Any]:
+    """Attach live per-request ``spend_logs_metadata`` from the active execution context."""
+    body = dict(extra_body) if isinstance(extra_body, dict) else {}
+    meta = dict(body.get("metadata") or {}) if isinstance(body.get("metadata"), dict) else {}
+    existing_spend = (
+        dict(meta.get("spend_logs_metadata") or {})
+        if isinstance(meta.get("spend_logs_metadata"), dict)
+        else {}
+    )
+    allocation = cost_allocation_tags(str(get_settings().environment))
+    protected = {
+        "client_id": allocation["client_id"],
+        "department": allocation["department"],
+        "environment": allocation["env"],
+        "agent": allocation["agent"],
+    }
+    meta["spend_logs_metadata"] = {**existing_spend, **protected}
+    body["metadata"] = meta
+    return body
+
+
 class _PromptCachedChatOpenAI(ChatOpenAI):
     """ChatOpenAI with exact-match prompt caching on invoke/ainvoke.
 
@@ -163,6 +251,17 @@ class _PromptCachedChatOpenAI(ChatOpenAI):
         if context is not None and context.owner_id:
             messages.append({"role": "system", "content": f"tenant_scope:{context.owner_id}"})
         return messages
+
+    def _get_request_payload(
+        self,
+        input_: Any,
+        *,
+        stop: list[str] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        payload = super()._get_request_payload(input_, stop=stop, **kwargs)
+        payload["extra_body"] = _merge_runtime_spend_metadata(payload.get("extra_body"))
+        return payload
 
     def _should_use_cache(self, kwargs: dict[str, Any]) -> bool:
         if not self._cache_enabled or self.streaming or kwargs:
@@ -580,6 +679,14 @@ def get_llm(
         "default_headers": default_headers,
         "extra_body": extra_body,
     }
+    if streaming and "stream_usage" not in kwargs:
+        chat_model_kwargs["stream_usage"] = True
+    if "http_client" not in kwargs:
+        chat_model_kwargs["http_client"] = _get_sync_http_client()
+    if "http_async_client" not in kwargs:
+        async_http = _get_async_http_client()
+        if async_http is not None:
+            chat_model_kwargs["http_async_client"] = async_http
     llm = _PromptCachedChatOpenAI(**chat_model_kwargs, **kwargs)
     llm._cache_alias = _bounded_alias(alias)
     llm._cache_enabled = settings.enable_prompt_cache
