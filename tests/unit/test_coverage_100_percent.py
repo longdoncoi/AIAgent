@@ -39,7 +39,6 @@ from src.agentic.cache.prompt_cache import PromptCache
 from src.agentic.cache.rag_cache import RAGCache
 from src.agentic.core.config import Settings
 from src.agentic.core.errors import GuardrailViolation
-from src.agentic.core.redis import close_redis_pools
 from src.agentic.core.schemas import ChatRequest
 from src.agentic.llm.gateway import ModelCircuitBreaker, get_llm
 from src.agentic.memory.long_term import LongTermStore
@@ -395,16 +394,15 @@ def test_config_production_insecure_s2s():
 
 @pytest.mark.asyncio
 async def test_core_redis_async_pool_cleanup_exception():
-    """Test close_redis_pools handling exception during async pool disconnect (lines 128-129)."""
+    """Async pool disconnect failures are logged, never raised."""
     from src.agentic.core import redis as redis_module
 
     mock_pool = MagicMock()
-    mock_pool.disconnect = MagicMock(side_effect=RuntimeError("Disconnect fail"))
-    redis_module._async_pool = mock_pool
+    mock_pool.disconnect = AsyncMock(side_effect=RuntimeError("Disconnect fail"))
+    redis_module._async_pools = {("redis://state-host:6379/0", 100, True): mock_pool}
 
-    with patch("asyncio.get_running_loop") as mock_loop:
-        mock_loop.return_value.create_task.side_effect = RuntimeError("Task creation failed")
-        close_redis_pools()
+    await redis_module.aclose_redis_pools()
+    mock_pool.disconnect.assert_awaited_once()
 
 
 def test_llm_gateway_circuit_breaker_and_socket_probe():

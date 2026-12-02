@@ -191,7 +191,17 @@ async def test_a2a_executor_preserves_tool_citations_in_execute_and_stream() -> 
 
     async def fake_astream_events(initial_state: dict, version: str = "v2"):
         yield {"event": "on_tool_end", "data": {"output": tool_msg}}
-        yield {"event": "on_chat_model_stream", "data": {"chunk": AIMessage(content="MFA is required.")}}
+        yield {"event": "on_chat_model_start", "run_id": "rag-final", "data": {"input": {}}}
+        yield {
+            "event": "on_chat_model_stream",
+            "run_id": "rag-final",
+            "data": {"chunk": AIMessage(content="MFA is required.")},
+        }
+        yield {
+            "event": "on_chat_model_end",
+            "run_id": "rag-final",
+            "data": {"output": AIMessage(content="MFA is required.")},
+        }
 
     mock_graph.astream_events = fake_astream_events
 

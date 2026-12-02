@@ -138,7 +138,13 @@ async def test_live_stream_emits_events(live_client: httpx.AsyncClient) -> None:
 async def test_live_metrics_expose_request_histogram(
     live_client: httpx.AsyncClient,
 ) -> None:
-    response = await live_client.get("/metrics")
+    metrics_token = os.environ.get("E2E_METRICS_TOKEN", "")
+    headers = {"Authorization": f"Bearer {metrics_token}"} if metrics_token else {}
+    response = await live_client.get("/metrics", headers=headers)
+    if response.status_code in {401, 403}:
+        pytest.skip(
+            "Live stack enforces METRICS_AUTH_TOKEN; set E2E_METRICS_TOKEN to verify scraping."
+        )
     assert response.status_code == 200, response.text
     assert "agent_request_duration_seconds" in response.text
 

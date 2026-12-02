@@ -343,12 +343,12 @@ def test_opentelemetry_tracing_exporters_and_context():
 async def test_redis_pools_exception_handling():
     # 1. Sync pool init exception
     with patch("redis.ConnectionPool.from_url", side_effect=Exception("Pool error")):
-        with patch("src.agentic.core.redis._sync_pool", None):
+        with patch("src.agentic.core.redis._sync_pools", {}):
             assert get_redis_connection_pool("redis://invalid:6379") is None
 
     # 2. Async pool init exception
     with patch("redis.asyncio.ConnectionPool.from_url", side_effect=Exception("Async pool error")):
-        with patch("src.agentic.core.redis._async_pool", None):
+        with patch("src.agentic.core.redis._async_pools", {}):
             assert get_async_redis_connection_pool("redis://invalid:6379") is None
 
     # 3. get_redis_client exception from pool
@@ -369,12 +369,10 @@ async def test_redis_pools_exception_handling():
     # 5. close_redis_pools exception disconnect
     mock_sync_p = MagicMock()
     mock_sync_p.disconnect.side_effect = Exception("Disconnect fail")
-    mock_async_p = MagicMock()
-    mock_async_p.disconnect = AsyncMock(side_effect=Exception("Async disconnect fail"))
 
-    with (
-        patch("src.agentic.core.redis._sync_pool", mock_sync_p),
-        patch("src.agentic.core.redis._async_pool", mock_async_p),
+    with patch(
+        "src.agentic.core.redis._sync_pools",
+        {("redis://state-host:6379/0", 100, True): mock_sync_p},
     ):
         close_redis_pools()  # must not raise
 

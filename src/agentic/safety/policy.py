@@ -3,12 +3,46 @@
 from functools import lru_cache
 from pathlib import Path
 from threading import RLock
-from typing import Any
+from typing import Any, Literal
 
 import yaml
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 
 from src.agentic.core.config import get_settings, is_strict_env
 from src.agentic.core.errors import ConfigurationError
+
+
+class ToolPolicy(BaseModel):
+    """Validated per-tool risk, approval and timeout settings."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    risk_level: Literal["low", "medium", "high"] = "high"
+    description: str = ""
+    require_approval: StrictBool = True
+    timeout_seconds: StrictInt = Field(default=30, ge=1, le=86400)
+
+
+class GuardrailsPolicy(BaseModel):
+    """Validated guardrail limits declared in ``policies.yaml``."""
+
+    model_config = ConfigDict(extra="allow", strict=True)
+
+    max_output_tokens: StrictInt = Field(default=4096, ge=1, le=1_000_000)
+    block_prompt_injection: StrictBool = True
+    mask_pii: StrictBool = True
+    sensitive_keywords: list[str] = Field(default_factory=list)
+
+
+class PoliciesConfig(BaseModel):
+    """Top-level policy document schema (unknown sections are rejected)."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    version: str = "1.0"
+    tools: dict[str, ToolPolicy] = Field(default_factory=dict)
+    agent_allowlist: dict[str, list[str]] = Field(default_factory=dict)
+    guardrails: GuardrailsPolicy = Field(default_factory=GuardrailsPolicy)
 
 
 class PolicyManager:
@@ -50,10 +84,11 @@ class PolicyManager:
             with open(self.policy_path, encoding="utf-8") as f:
                 data = yaml.safe_load(f)
                 self._mtime_ns = self.policy_path.stat().st_mtime_ns
-                return data or {}
+            validated = PoliciesConfig.model_validate(data or {})
+            return validated.model_dump(mode="python")
         except Exception as e:
             raise ConfigurationError(
-                f"Failed to parse policy file at {self.policy_path}: {e}"
+                f"Failed to parse or validate policy file at {self.policy_path}: {e}"
             ) from e
 
     def get_tool_risk(self, tool_name: str) -> str:

@@ -71,6 +71,12 @@ spec:
           env:
             - name: SERVICE_ROLE
               value: "api"
+            - name: METRICS_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: agentic-metrics-token
+                  key: token
+                  optional: true
           envFrom:
             - configMapRef:
                 name: agentic-config
@@ -205,6 +211,12 @@ spec:
               value: "src.agentic.agents.chat.server"
             - name: AGENT_PORT
               value: "9100"
+            - name: METRICS_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: agentic-metrics-token
+                  key: token
+                  optional: true
           envFrom:
             - configMapRef:
                 name: agentic-config
@@ -348,6 +360,12 @@ spec:
               value: "/opt/hf-cache"
             - name: HF_HUB_OFFLINE
               value: "1"
+            - name: METRICS_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: agentic-metrics-token
+                  key: token
+                  optional: true
           envFrom:
             - configMapRef:
                 name: agentic-config
@@ -484,6 +502,12 @@ spec:
               value: "src.agentic.agents.coding.server"
             - name: AGENT_PORT
               value: "9102"
+            - name: METRICS_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: agentic-metrics-token
+                  key: token
+                  optional: true
           envFrom:
             - configMapRef:
                 name: agentic-config

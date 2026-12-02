@@ -4,11 +4,12 @@ import asyncio
 import socket
 from urllib.parse import urlparse
 
-from fastapi import APIRouter, Response, status
+from fastapi import APIRouter, Header, Response, status
 from fastapi.responses import JSONResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from src.agentic.core.config import get_settings, is_strict_env
+from src.agentic.observability.metrics_auth import authorize_metrics_request
 
 router = APIRouter(tags=["Health & Monitoring"])
 
@@ -165,9 +166,17 @@ async def readyz() -> Response:
 
 
 @router.get("/metrics")
-async def metrics() -> Response:
-    """Prometheus metrics endpoint (honours ENABLE_PROMETHEUS)."""
-    if not get_settings().enable_prometheus:
+async def metrics(authorization: str | None = Header(default=None)) -> Response:
+    """Prometheus metrics endpoint (honours ENABLE_PROMETHEUS and scrape auth)."""
+    settings = get_settings()
+    if not settings.enable_prometheus:
         return JSONResponse(status_code=status.HTTP_404_NOT_FOUND, content={"detail": "Not Found"})
+    decision = authorize_metrics_request(authorization, settings)
+    if not decision.allowed:
+        return JSONResponse(
+            status_code=decision.status_code,
+            content={"detail": decision.detail},
+            headers=decision.headers,
+        )
     data = generate_latest()
     return Response(content=data, media_type=CONTENT_TYPE_LATEST)

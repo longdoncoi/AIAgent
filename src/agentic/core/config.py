@@ -229,6 +229,10 @@ class Settings(BaseSettings):
     otel_exporter_insecure: bool = True
     enable_prometheus: bool = True
     prometheus_port: int = 9090
+    # Optional bearer token for the /metrics scrape endpoints. Strict
+    # environments fail closed when neither this token nor a mesh-level
+    # NetworkPolicy/AuthorizationPolicy protects the scrape surface.
+    metrics_auth_token: str | None = None
 
     @field_validator("environment", mode="before")
     @classmethod
@@ -267,6 +271,19 @@ class Settings(BaseSettings):
                 raise ValueError(f"approval_previous_public_keys[{clean_kid!r}] cannot be empty")
             normalized[clean_kid] = cleaned
         return normalized
+
+    @field_validator("metrics_auth_token")
+    @classmethod
+    def validate_metrics_auth_token(cls, value: str | None) -> str | None:
+        """Reject blank or trivially guessable metrics scrape tokens."""
+        if value is None:
+            return None
+        token = value.strip()
+        if not token:
+            raise ValueError("metrics_auth_token cannot be blank when set")
+        if len(token) < 16:
+            raise ValueError("metrics_auth_token must be at least 16 characters")
+        return token
 
     @property
     def is_production(self) -> bool:

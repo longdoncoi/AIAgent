@@ -450,49 +450,72 @@ class LongTermStore:
             )
         return entries
 
-    def list_by_user(self, user_id: str) -> list[MemoryEntry]:
+    def list_by_user(self, user_id: str, tenant_id: str | None = None) -> list[MemoryEntry]:
         """Enumerate every memory record belonging to ``user_id``.
 
         Used by the Right-to-be-Forgotten purge to know exactly what will be
         erased. The filter is applied in SQL via a JSON containment predicate;
-        no user-controlled string is interpolated into the statement.
+        no user-controlled string is interpolated into the statement. When
+        ``tenant_id`` is supplied the list is additionally constrained to that
+        tenant so an admin purge cannot enumerate another tenant's memories.
         """
         _validate_user_id(user_id)
         if self.is_postgres:
             try:
+                payload = {"user_id": user_id}
+                if tenant_id is not None:
+                    payload["tenant_id"] = tenant_id
                 with self._get_pg_conn() as conn, conn.cursor() as cur:
                     cur.execute(
                         """SELECT id, category, content, metadata, created_at
                                FROM long_term_memories
                                WHERE metadata @> %s::jsonb
                                ORDER BY created_at DESC;""",
-                        (json.dumps({"user_id": user_id}),),
+                        (json.dumps(payload),),
                     )
                     return self._entries_from_rows(cur.fetchall(), postgres=True)
             except Exception as e:
                 self._handle_pg_failure("list_by_user", e)
 
         with self._lock, self._get_sqlite_connection() as conn:
-            cursor = conn.execute(
-                """SELECT id, category, content, metadata, created_at
-                       FROM long_term_memories
-                       WHERE json_extract(metadata, '$.user_id') = ?
-                       ORDER BY created_at DESC;""",
-                (user_id,),
-            )
+            if tenant_id is None:
+                cursor = conn.execute(
+                    """SELECT id, category, content, metadata, created_at
+                           FROM long_term_memories
+                           WHERE json_extract(metadata, '$.user_id') = ?
+                           ORDER BY created_at DESC;""",
+                    (user_id,),
+                )
+            else:
+                cursor = conn.execute(
+                    """SELECT id, category, content, metadata, created_at
+                           FROM long_term_memories
+                           WHERE json_extract(metadata, '$.user_id') = ?
+                             AND json_extract(metadata, '$.tenant_id') = ?
+                           ORDER BY created_at DESC;""",
+                    (user_id, tenant_id),
+                )
             return self._entries_from_rows(cursor.fetchall(), postgres=False)
 
-    def delete_by_user(self, user_id: str) -> int:
-        """Delete all memory records for ``user_id`` and return the row count."""
+    def delete_by_user(self, user_id: str, tenant_id: str | None = None) -> int:
+        """Delete all memory records for ``user_id`` and return the row count.
+
+        When ``tenant_id`` is supplied only records explicitly tagged with that
+        tenant are removed; legacy tenant-less rows are left untouched so a
+        tenant-scoped admin cannot erase another tenant's data by accident.
+        """
         _validate_user_id(user_id)
         if self.is_postgres:
             try:
+                payload = {"user_id": user_id}
+                if tenant_id is not None:
+                    payload["tenant_id"] = tenant_id
                 with self._get_pg_conn() as conn:
                     with conn.cursor() as cur:
                         cur.execute(
                             """DELETE FROM long_term_memories
                                WHERE metadata @> %s::jsonb;""",
-                            (json.dumps({"user_id": user_id}),),
+                            (json.dumps(payload),),
                         )
                         deleted = int(cur.rowcount or 0)
                     conn.commit()
@@ -501,11 +524,19 @@ class LongTermStore:
                 self._handle_pg_failure("delete_by_user", e)
 
         with self._lock, self._get_sqlite_connection() as conn:
-            cursor = conn.execute(
-                """DELETE FROM long_term_memories
-                       WHERE json_extract(metadata, '$.user_id') = ?;""",
-                (user_id,),
-            )
+            if tenant_id is None:
+                cursor = conn.execute(
+                    """DELETE FROM long_term_memories
+                           WHERE json_extract(metadata, '$.user_id') = ?;""",
+                    (user_id,),
+                )
+            else:
+                cursor = conn.execute(
+                    """DELETE FROM long_term_memories
+                           WHERE json_extract(metadata, '$.user_id') = ?
+                             AND json_extract(metadata, '$.tenant_id') = ?;""",
+                    (user_id, tenant_id),
+                )
             deleted = int(cursor.rowcount or 0)
             conn.commit()
             return deleted

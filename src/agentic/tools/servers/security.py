@@ -172,10 +172,13 @@ def run_mcp_server(mcp: Any, *, transport: str, port: int) -> None:
             try:
                 app = factory(stateless_http=True, json_response=True)
             except TypeError:
+                # Compatibility fallback for older MCPServer/FastMCP app signatures.
                 app = factory()
         else:
+            # Compatibility fallback if a test double exposes only sse_app.
             app = getattr(mcp, "sse_app", lambda: mcp)()
     elif transport == "sse":
+        # Compatibility transport retained for explicit MCP_TRANSPORT=sse setups.
         factory = getattr(mcp, "sse_app", None) or getattr(mcp, "streamable_http_app", None)
         app = factory() if callable(factory) else cast(Any, mcp)
     else:

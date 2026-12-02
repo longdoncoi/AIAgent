@@ -135,9 +135,29 @@ def create_supervisor_graph(checkpointer: Any | None = None) -> Any:
 _supervisor_graph_instance: Any = None
 
 
-def get_supervisor_graph(checkpointer: Any | None = None) -> Any:
-    """Returns singleton instance of the compiled Supervisor Graph."""
+def reset_supervisor_graph() -> None:
+    """Drop the compiled singleton so the next caller recompiles the graph."""
     global _supervisor_graph_instance
-    if _supervisor_graph_instance is None:
-        _supervisor_graph_instance = create_supervisor_graph(checkpointer=checkpointer)
+    _supervisor_graph_instance = None
+
+
+def get_supervisor_graph(checkpointer: Any | None = None) -> Any:
+    """Return the compiled Supervisor Graph singleton.
+
+    An explicit checkpointer always wins over a previously cached graph. The API
+    lifespan compiles with the durable checkpointer, but tests, scripts or worker
+    processes may call this first with the process default; returning that stale
+    instance would silently persist checkpoints to the wrong backend.
+    """
+    global _supervisor_graph_instance
+    if _supervisor_graph_instance is not None:
+        if checkpointer is None:
+            return _supervisor_graph_instance
+        cached_saver = getattr(_supervisor_graph_instance, "checkpointer", None)
+        if cached_saver is checkpointer:
+            return _supervisor_graph_instance
+        logger.warning(
+            "Rebuilding Supervisor LangGraph: requested checkpointer differs from cache."
+        )
+    _supervisor_graph_instance = create_supervisor_graph(checkpointer=checkpointer)
     return _supervisor_graph_instance

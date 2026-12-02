@@ -155,19 +155,45 @@ class ThreadRegistry:
                 self._owner_threads.setdefault(owner_id, set()).add(thread_id)
         return self.scoped_thread_id(thread_id, owner_id, tenant_id)
 
-    async def threads_for_owner(self, owner_id: str) -> list[str]:
-        """Enumerate public thread ids owned by ``owner_id`` (for data purge)."""
+    async def threads_for_owner(
+        self, owner_id: str, tenant_id: str | None = None
+    ) -> list[str]:
+        """Enumerate public thread ids owned by ``owner_id`` (for data purge).
+
+        The Redis owner index is keyed by owner only for backward compatibility.
+        When ``tenant_id`` is supplied, each candidate is verified against that
+        tenant's ownership key so an admin purge never enumerates or erases a
+        same-named principal from another tenant.
+        """
         client = await self._client()
+        members: list[str] = []
+        use_local = client is None
         if client is not None:
             try:
-                members = await client.smembers(self._owner_index_key(owner_id))
-                return [
-                    m.decode("utf-8") if isinstance(m, bytes) else str(m) for m in members
+                raw_members = await client.smembers(self._owner_index_key(owner_id))
+                members = [
+                    m.decode("utf-8") if isinstance(m, bytes) else str(m)
+                    for m in raw_members
                 ]
             except Exception as exc:
                 await self._handle_redis_failure("owner index", client, exc)
-        async with self._lock:
-            return sorted(self._owner_threads.get(owner_id, set()))
+                # Outside strict environments the distributed registry degraded;
+                # fall back to the process-local index instead of reporting an
+                # empty ownership set (which would silently skip a purge).
+                use_local = True
+        if use_local:
+            async with self._lock:
+                members = sorted(self._owner_threads.get(owner_id, set()))
+
+        if tenant_id is None:
+            return members
+
+        verified: list[str] = []
+        for thread_id in members:
+            owner = await self.owner(thread_id, tenant_id)
+            if owner == owner_id:
+                verified.append(thread_id)
+        return verified
 
     async def owner(self, thread_id: str, tenant_id: str = "default") -> str | None:
         """Resolve the owner for an administrative HITL resume operation."""
@@ -194,14 +220,21 @@ class ThreadRegistry:
         async with self._lock:
             if thread_ids:
                 for raw_tid in thread_ids:
+                    if tenant_id is not None:
+                        # Never evict the same public id from another tenant's
+                        # local ownership entry; local keys are tenant-prefixed.
+                        scoped_keys = {self._registry_id(raw_tid, tenant_id)}
+                        if raw_tid.startswith("thread:"):
+                            scoped_keys.add(raw_tid)
+                        for key in scoped_keys:
+                            self._owners.pop(key, None)
+                        continue
                     candidate_keys: set[str] = {raw_tid}
                     candidate_bare: set[str] = {raw_tid}
                     if "\x00" in raw_tid:
                         _, bare = raw_tid.split("\x00", 1)
                         candidate_bare.add(bare)
                     else:
-                        if tenant_id is not None:
-                            candidate_keys.add(self._registry_id(raw_tid, tenant_id))
                         suffix = f"\x00{raw_tid}"
                         for existing_key in self._owners:
                             if existing_key == raw_tid or existing_key.endswith(suffix):

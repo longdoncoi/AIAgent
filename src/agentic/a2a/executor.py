@@ -36,13 +36,15 @@ from starlette.routing import Route
 
 from src.agentic.a2a.cards import AgentCard
 from src.agentic.a2a.identity import verify_request
-from src.agentic.core.config import get_settings
+from src.agentic.a2a.tenant import normalize_tenant_id
+from src.agentic.core.config import get_settings, is_strict_env
 from src.agentic.core.errors import ToolCallApprovalRequired
 from src.agentic.core.execution_context import (
     ToolExecutionContext,
     reset_tool_execution_context,
     set_tool_execution_context,
 )
+from src.agentic.observability.metrics_auth import authorize_metrics_request
 from src.agentic.rag.tools import preserve_rag_citations
 from src.agentic.safety.guardrails import get_guardrails
 from src.agentic.tools.mcp_client import get_mcp_client_manager
@@ -52,8 +54,42 @@ logger = logging.getLogger(__name__)
 _A2A_PROTECTED_POST_PATHS = frozenset({"/", "/a2a", "/a2a/tasks", "/a2a/tasks/stream"})
 
 
+def _message_has_tool_calls(message: Any) -> bool:
+    """Detect tool-call intent in a chat-model end event.
+
+    Model calls that end in tool calls are intermediate ReAct steps; their
+    streamed text is preamble/reasoning and must never become an A2A artifact.
+    """
+    if message is None:
+        return False
+    if getattr(message, "tool_calls", None) or getattr(message, "tool_call_chunks", None):
+        return True
+    generations = getattr(message, "generations", None)
+    if not generations:
+        return False
+    for generation_group in generations:
+        group = (
+            generation_group
+            if isinstance(generation_group, (list, tuple))
+            else [generation_group]
+        )
+        for generation in group:
+            inner = getattr(generation, "message", None)
+            if inner is not None and _message_has_tool_calls(inner):
+                return True
+    return False
+
+
 class RedisTaskStore(TaskStore):
-    """Multi-pod A2A ``TaskStore`` backed by Redis with local in-memory fallback."""
+    """Multi-pod A2A ``TaskStore`` backed by Redis with local in-memory fallback.
+
+    Keys and fallback records are namespaced by the caller's tenant. The tenant
+    is carried on the authenticated request as ``X-Tenant-ID`` and exposed via
+    ``ServerCallContext.state["headers"]``. Missing tenant context fails closed
+    in staging/production instead of falling back to a global namespace.
+    """
+
+    _UNSCOPED = "__unscoped__"
 
     def __init__(
         self,
@@ -65,8 +101,40 @@ class RedisTaskStore(TaskStore):
         self._ttl_seconds = ttl_seconds
         self._fallback = InMemoryTaskStore()
 
-    def _redis_key(self, task_id: str) -> str:
-        return f"{self._key_prefix}:{task_id}"
+    @staticmethod
+    def _tenant_from_context(context: ServerCallContext | None) -> str:
+        if context is None:
+            return ""
+        state = getattr(context, "state", None)
+        if not isinstance(state, dict):
+            return ""
+        direct = normalize_tenant_id(state.get("tenant_id"))
+        if direct:
+            return direct
+        headers = state.get("headers")
+        if isinstance(headers, dict):
+            for key, value in headers.items():
+                if str(key).lower() == "x-tenant-id":
+                    return normalize_tenant_id(value)
+        return ""
+
+    def _tenant(self, context: ServerCallContext | None) -> str | None:
+        tenant = self._tenant_from_context(context)
+        if tenant:
+            return tenant
+        if is_strict_env(get_settings()):
+            logger.error(
+                "A2A task store called without tenant context; refusing unscoped access."
+            )
+            return None
+        return self._UNSCOPED
+
+    def _redis_key(self, task_id: str, tenant_id: str) -> str:
+        return f"{self._key_prefix}:tenant:{tenant_id}:{task_id}"
+
+    @staticmethod
+    def _fallback_id(task_id: str, tenant_id: str) -> str:
+        return f"{tenant_id}:{task_id}"
 
     @staticmethod
     def _client() -> Any | None:
@@ -82,37 +150,76 @@ class RedisTaskStore(TaskStore):
             return None
 
     async def save(self, task: Task, context: ServerCallContext | None = None) -> None:
-        await self._fallback.save(task, context)
+        tenant_id = self._tenant(context)
+        if tenant_id is None:
+            return
+        metadata = dict(task.metadata or {})
+        existing_tenant = str(metadata.get("tenant_id") or "")
+        if existing_tenant and existing_tenant != tenant_id:
+            logger.error(
+                "Refusing to persist A2A task '%s' across tenants (%s -> %s).",
+                task.id,
+                existing_tenant,
+                tenant_id,
+            )
+            return
+        metadata["tenant_id"] = tenant_id
+        stored_task = task.model_copy(update={"metadata": metadata})
+        await self._fallback.save(
+            stored_task.model_copy(update={"id": self._fallback_id(task.id, tenant_id)}),
+            context,
+        )
         client = self._client()
         if client is not None:
             try:
                 await client.set(
-                    self._redis_key(task.id),
-                    task.model_dump_json(),
+                    self._redis_key(task.id, tenant_id),
+                    stored_task.model_dump_json(),
                     ex=self._ttl_seconds,
                 )
             except Exception as exc:
                 logger.warning("RedisTaskStore save failed for '%s': %s", task.id, exc)
 
     async def get(self, task_id: str, context: ServerCallContext | None = None) -> Task | None:
+        tenant_id = self._tenant(context)
+        if tenant_id is None:
+            return None
         client = self._client()
         if client is not None:
             try:
-                raw = await client.get(self._redis_key(task_id))
+                raw = await client.get(self._redis_key(task_id, tenant_id))
                 if raw:
                     if isinstance(raw, bytes):
                         raw = raw.decode("utf-8")
-                    return Task.model_validate_json(raw)
+                    task = Task.model_validate_json(raw)
+                    stored_tenant = str((task.metadata or {}).get("tenant_id") or "")
+                    if stored_tenant and stored_tenant != tenant_id:
+                        logger.error(
+                            "Refusing cross-tenant A2A task read for '%s'.", task_id
+                        )
+                        return None
+                    return task
             except Exception as exc:
                 logger.warning("RedisTaskStore get failed for '%s': %s", task_id, exc)
-        return await self._fallback.get(task_id, context)
+        fallback = await self._fallback.get(
+            self._fallback_id(task_id, tenant_id), context
+        )
+        if fallback is not None and fallback.id != task_id:
+            return fallback.model_copy(update={"id": task_id})
+        return fallback
 
     async def delete(self, task_id: str, context: ServerCallContext | None = None) -> None:
-        await self._fallback.delete(task_id, context)
+        tenant_id = self._tenant(context)
+        if tenant_id is None:
+            return
+        await self._fallback.delete(self._fallback_id(task_id, tenant_id), context)
         client = self._client()
         if client is not None:
             try:
-                await client.delete(self._redis_key(task_id))
+                await client.delete(self._redis_key(task_id, tenant_id))
+                if tenant_id == self._UNSCOPED:
+                    # Remove pre-migration flat keys in non-strict environments.
+                    await client.delete(f"{self._key_prefix}:{task_id}")
             except Exception as exc:
                 logger.warning("RedisTaskStore delete failed for '%s': %s", task_id, exc)
 
@@ -664,19 +771,34 @@ class A2AAgentExecutor(AgentExecutor):
                 "agent": self.card.name,
             }
             if hasattr(self.graph, "astream_events"):
+                # Buffer tokens per model run. A ReAct model call that ends in
+                # tool calls may contain preamble/reasoning text; publishing it
+                # would leak chain-of-thought and pollute the final artifact.
+                # Only the terminal model run (no tool calls) is user-visible.
+                model_buffers: dict[str, list[str]] = {}
                 async for event in self.graph.astream_events(initial_state, version="v2"):
                     kind = event.get("event")
-                    if kind == "on_chat_model_stream":
+                    run_id = str(event.get("run_id") or "")
+                    if kind == "on_chat_model_start":
+                        model_buffers[run_id] = []
+                    elif kind == "on_chat_model_stream":
                         chunk = event.get("data", {}).get("chunk")
                         if chunk and hasattr(chunk, "content") and chunk.content:
                             token = str(chunk.content)
-                            accumulated_output.append(token)
-                            yield {
-                                "event": "token",
-                                "task_id": request.task_id,
-                                "agent": self.card.name,
-                                "token": token,
-                            }
+                            if token:
+                                model_buffers.setdefault(run_id, []).append(token)
+                    elif kind == "on_chat_model_end":
+                        pending = model_buffers.pop(run_id, [])
+                        output = event.get("data", {}).get("output")
+                        if not _message_has_tool_calls(output):
+                            for token in pending:
+                                accumulated_output.append(token)
+                                yield {
+                                    "event": "token",
+                                    "task_id": request.task_id,
+                                    "agent": self.card.name,
+                                    "token": token,
+                                }
                     elif kind == "on_tool_end":
                         tool_result = event.get("data", {}).get("output")
                         if tool_result is not None:
@@ -855,8 +977,17 @@ def create_a2a_server(
             },
         )
 
-    async def metrics(_request: Request) -> Response:
+    async def metrics(request: Request) -> Response:
         """Expose the process registry scraped by the agent ServiceMonitor."""
+        decision = authorize_metrics_request(
+            request.headers.get("authorization"), get_settings()
+        )
+        if not decision.allowed:
+            return JSONResponse(
+                status_code=decision.status_code,
+                content={"detail": decision.detail},
+                headers=decision.headers,
+            )
         return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
     def _validate_target(target_agent: str) -> JSONResponse | None:

@@ -1123,6 +1123,7 @@ async def test_redis_saver_advanced_and_a2a_server_coverage() -> None:
     fake_graph.ainvoke = AsyncMock(return_value={"messages": [AIMessage(content="ok")]})
     prod_cfg = Settings.model_construct(
         environment="production",
+        metrics_auth_token="metrics-scrape-token-0123456789abcdef",
         redis_state_url="redis://r:6379/0",
         redis_url="redis://r:6379/0",
         require_model_gateway_ready=True,
@@ -1144,7 +1145,14 @@ async def test_redis_saver_advanced_and_a2a_server_coverage() -> None:
             tc = StarletteTestClient(a2a_app)
             assert tc.get("/health").status_code == 200
             assert tc.get("/ready").status_code == 503
-            assert tc.get("/metrics").status_code == 200
+            assert tc.get("/metrics").status_code == 401
+            assert (
+                tc.get(
+                    "/metrics",
+                    headers={"Authorization": "Bearer metrics-scrape-token-0123456789abcdef"},
+                ).status_code
+                == 200
+            )
             assert tc.post("/a2a/tasks", content=b"{bad", headers={"Content-Type": "application/json"}).status_code == 400
             assert tc.post("/a2a/tasks", json={"bad": 1}).status_code == 422
             assert (

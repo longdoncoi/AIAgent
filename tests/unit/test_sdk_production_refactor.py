@@ -21,7 +21,7 @@ from a2a.types import AgentCard as SDKAgentCard
 from a2a.types import DataPart, Part, TextPart
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi.testclient import TestClient
-from langchain_core.messages import AIMessageChunk
+from langchain_core.messages import AIMessage, AIMessageChunk
 from mcp.server.mcpserver.exceptions import ResourceError
 from starlette.applications import Starlette
 from temporalio import workflow as temporal_workflow
@@ -250,8 +250,26 @@ async def test_a2a_sdk_starlette_app_default_handler_and_jsonrpc_lifecycle() -> 
 
         async def astream_events(self, state: dict, version: str = "v2"):
             self.calls += 1
-            yield {"event": "on_chat_model_stream", "data": {"chunk": AIMessageChunk(content="SDK ")}}
-            yield {"event": "on_chat_model_stream", "data": {"chunk": AIMessageChunk(content="OK")}}
+            yield {
+                "event": "on_chat_model_start",
+                "run_id": "sdk-stream",
+                "data": {"input": {}},
+            }
+            yield {
+                "event": "on_chat_model_stream",
+                "run_id": "sdk-stream",
+                "data": {"chunk": AIMessageChunk(content="SDK ")},
+            }
+            yield {
+                "event": "on_chat_model_stream",
+                "run_id": "sdk-stream",
+                "data": {"chunk": AIMessageChunk(content="OK")},
+            }
+            yield {
+                "event": "on_chat_model_end",
+                "run_id": "sdk-stream",
+                "data": {"output": AIMessage(content="SDK OK")},
+            }
 
     graph = _StreamingGraph()
     starlette_app = create_a2a_server(CHAT_AGENT_CARD, graph)
@@ -406,9 +424,12 @@ async def test_temporal_agent_workflow_signals_queries_and_hitl_gate() -> None:
     # 1. Pause / resume / submit_approval flow in simulated Temporal workflow runtime.
     async def fake_wait_condition(predicate) -> None:
         if wf.get_pending_approval() is not None and not predicate():
+            pending = wf.get_pending_approval()
+            assert pending is not None
             await wf.submit_approval(
                 {
                     "approved": True,
+                    "step_id": pending["step_id"],
                     "modified_input": "approved-cmd",
                     "approval_token": "tok-approved",
                 }
@@ -482,6 +503,7 @@ async def test_temporal_agent_workflow_signals_queries_and_hitl_gate() -> None:
         await wf2.submit_approval(
             {
                 "approved": True,
+                "step_id": pending["step_id"],
                 "approved_tool_call": {"tool_name": "code_exec_bash", "arguments": {"command": "pytest"}},
             }
         )
@@ -506,8 +528,24 @@ async def test_temporal_agent_workflow_signals_queries_and_hitl_gate() -> None:
 
     # 3. Rejection and cancellation signals raise non-retryable ApplicationError.
     wf_reject = AgentExecutionWorkflow()
-    await wf_reject.submit_approval({"approved": False, "reason": "Denied by security"})
-    with pytest.raises(ApplicationError, match="Denied by security"):
+
+    async def fake_wait_reject(predicate) -> None:
+        pending = wf_reject.get_pending_approval()
+        assert pending is not None
+        await wf_reject.submit_approval(
+            {
+                "approved": False,
+                "step_id": pending["step_id"],
+                "reason": "Denied by security",
+            }
+        )
+        assert predicate()
+
+    with (
+        patch("temporalio.workflow.in_workflow", return_value=True),
+        patch("temporalio.workflow.wait_condition", side_effect=fake_wait_reject),
+        pytest.raises(ApplicationError, match="Denied by security"),
+    ):
         await wf_reject.run(
             [{"id": "s3", "agent": "coding", "instruction": "rm", "require_approval_signal": True}]
         )
@@ -518,6 +556,44 @@ async def test_temporal_agent_workflow_signals_queries_and_hitl_gate() -> None:
     with pytest.raises(ApplicationError, match="Operator aborted"):
         await wf_cancel.run([{"id": "s4", "agent": "chat", "instruction": "hi"}])
     assert wf_cancel.get_status()["status"] == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_temporal_approval_signal_is_bound_to_pending_step() -> None:
+    wf = AgentExecutionWorkflow()
+
+    # A signal arriving before any step is pending must not be buffered.
+    await wf.submit_approval({"approved": True, "step_id": "s1"})
+    assert wf._approval_decision is None
+
+    # A signal for another step must not authorize the currently pending step.
+    wf._pending_approval = {"step_id": "s1"}
+    await wf.submit_approval({"approved": True, "step_id": "s2"})
+    assert wf._approval_decision is None
+
+    # A signal without a step binding is rejected too.
+    await wf.submit_approval({"approved": True})
+    assert wf._approval_decision is None
+
+    await wf.submit_approval({"approved": True, "step_id": "s1"})
+    assert wf._approval_decision == {"approved": True, "step_id": "s1"}
+
+    # The update path applies the same binding rule.
+    with pytest.raises(ValueError, match="does not match pending step"):
+        wf.validate_approve_and_continue({"approved": True, "step_id": "s2"})
+
+
+@pytest.mark.asyncio
+async def test_temporal_await_approval_fails_closed_without_bound_decision() -> None:
+    wf = AgentExecutionWorkflow()
+    wf._approval_decision = {"approved": True}  # Legacy/unbound payload.
+
+    with pytest.raises(ApplicationError, match="No step-bound approval"):
+        await wf._await_approval(
+            "s1", "coding", "rm -rf", {}, {"type": "step_approval_required"}
+        )
+    assert wf.get_status()["status"] == "failed"
+    assert wf.get_pending_approval() is None
 
 
 @pytest.mark.asyncio
@@ -577,6 +653,9 @@ async def test_temporal_rag_workflows_signals_and_queries() -> None:
 async def test_temporal_workflow_update_handlers_and_validators() -> None:
     # 1. AgentExecutionWorkflow @workflow.update: approve_and_continue + append_step + validators
     wf = AgentExecutionWorkflow()
+    await wf.submit_approval({})  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="not awaiting approval"):
+        await wf.approve_and_continue({"approved": True})
     with pytest.raises(ValueError, match="not awaiting approval"):
         wf.validate_approve_and_continue({"approved": True})
     with pytest.raises(ValueError, match="containing 'approved'"):
@@ -611,6 +690,8 @@ async def test_temporal_workflow_update_handlers_and_validators() -> None:
     wf_wait = AgentExecutionWorkflow()
     wf_wait._status = "waiting_approval"
     wf_wait._pending_approval = {"step_id": "step-x"}
+    with pytest.raises(ValueError, match="must include the pending 'step_id'"):
+        wf_wait.validate_approve_and_continue({"approved": True})
     with pytest.raises(ValueError, match="does not match pending step"):
         wf_wait.validate_approve_and_continue({"approved": True, "step_id": "other"})
     wf_wait.validate_approve_and_continue({"approved": True, "step_id": "step-x"})
@@ -662,24 +743,47 @@ def test_admin_temporal_signal_and_query_endpoints() -> None:
 
         s_resp = client.post(
             "/api/v1/admin/workflows/wf-123/signal",
-            json={"signal_name": "submit_approval", "payload": {"approved": True}},
+            json={
+                "signal_name": "submit_approval",
+                "payload": {"approved": True, "step_id": "s1"},
+            },
             headers=headers,
         )
         assert s_resp.status_code == 200
         assert s_resp.json()["signal"] == "submit_approval"
-        mock_handle.signal.assert_awaited_once_with("submit_approval", {"approved": True})
+        mock_handle.signal.assert_awaited_once_with(
+            "submit_approval", {"approved": True, "step_id": "s1"}
+        )
+
+        # Approval without a step binding must fail fast instead of being ignored downstream.
+        missing_step = client.post(
+            "/api/v1/admin/workflows/wf-123/signal",
+            json={"signal_name": "submit_approval", "payload": {"approved": True}},
+            headers=headers,
+        )
+        assert missing_step.status_code == 422
 
         u_resp = client.post(
             "/api/v1/admin/workflows/wf-123/update",
-            json={"update_name": "approve_and_continue", "payload": {"approved": True}},
+            json={
+                "update_name": "approve_and_continue",
+                "payload": {"approved": True, "step_id": "s1"},
+            },
             headers=headers,
         )
         assert u_resp.status_code == 200
         assert u_resp.json()["update"] == "approve_and_continue"
         assert u_resp.json()["result"]["accepted"] is True
         mock_handle.execute_update.assert_awaited_once_with(
-            "approve_and_continue", {"approved": True}
+            "approve_and_continue", {"approved": True, "step_id": "s1"}
         )
+
+        missing_update_step = client.post(
+            "/api/v1/admin/workflows/wf-123/update",
+            json={"update_name": "approve_and_continue", "payload": {"approved": True}},
+            headers=headers,
+        )
+        assert missing_update_step.status_code == 422
 
         p_resp = client.post(
             "/api/v1/admin/workflows/wf-123/signal",
@@ -849,7 +953,21 @@ async def test_a2a_executor_idempotency_error_cancel_and_signature_paths() -> No
 
         async def astream_events(self, state: dict, version: str = "v2"):
             self.calls += 1
-            yield {"event": "on_chat_model_stream", "data": {"chunk": AIMessageChunk(content="once")}}
+            yield {
+                "event": "on_chat_model_start",
+                "run_id": "counting-run",
+                "data": {"input": {}},
+            }
+            yield {
+                "event": "on_chat_model_stream",
+                "run_id": "counting-run",
+                "data": {"chunk": AIMessageChunk(content="once")},
+            }
+            yield {
+                "event": "on_chat_model_end",
+                "run_id": "counting-run",
+                "data": {"output": AIMessage(content="once")},
+            }
 
     graph = _CountingGraph()
     app = create_a2a_server(CHAT_AGENT_CARD, graph)
@@ -945,3 +1063,77 @@ async def test_a2a_executor_idempotency_error_cancel_and_signature_paths() -> No
             assert "error_id=" in (boom_res.error or "")
 
     await client.aclose()
+
+
+# ---------------------------------------------------------------------------
+# 4. Official MCP v2 Symbols, SSE Compatibility & OpenAI-Compatible LiteLLM Proxy
+# ---------------------------------------------------------------------------
+def test_mcp_v2_official_symbols_stateless_wiring_and_sse_compatibility() -> None:
+    from types import SimpleNamespace
+
+    from mcp.server.mcpserver import MCPServer
+
+    from src.agentic.tools.servers import code_exec_server, web_search_server
+    from src.agentic.tools.servers.security import run_mcp_server
+
+    # 1. All MCP tool servers instantiate official mcp>=2.0.0 MCPServer (not v1 fastmcp).
+    for srv in (code_exec_server, repo_server, web_search_server):
+        assert isinstance(srv.mcp, MCPServer)
+        assert callable(getattr(srv.mcp, "streamable_http_app", None))
+        assert callable(getattr(srv.mcp, "sse_app", None))
+
+    # 2. run_mcp_server enforces stateless_http=True & json_response=True + auth middleware.
+    built_app = object()
+    streamable_factory = MagicMock(return_value=built_app)
+    mcp_double = SimpleNamespace(streamable_http_app=streamable_factory)
+    with patch("uvicorn.run") as mock_uvicorn:
+        run_mcp_server(mcp_double, transport="streamable-http", port=9002)
+    streamable_factory.assert_called_once_with(stateless_http=True, json_response=True)
+    wrapped_app = mock_uvicorn.call_args.args[0]
+    assert isinstance(wrapped_app, MCPServiceAuthMiddleware)
+    assert wrapped_app.app is built_app
+
+    # 3. MCPClientManager defaults to streamable-http under real Settings and keeps SSE compat.
+    mgr = MCPClientManager()
+    mgr.settings = Settings(environment="test")
+    assert mgr.settings.mcp_transport == "streamable-http"
+    assert mgr._resolve_streamable_transport(mgr.settings.mcp_repo_url) is True
+    assert mgr._resolve_streamable_transport("http://localhost:9002/sse") is False
+    mgr.settings = Settings(environment="test", mcp_transport="sse")
+    assert mgr._resolve_streamable_transport("http://localhost:9002/custom") is False
+
+
+def test_litellm_openai_compatible_proxy_pattern_without_litellm_sdk() -> None:
+    import sys
+    from pathlib import Path
+
+    import yaml
+    from langchain_core.language_models.chat_models import BaseChatModel
+    from langchain_openai import ChatOpenAI
+
+    from src.agentic.llm.gateway import _FALLBACK_ALIAS, get_llm
+
+    root = Path(__file__).resolve().parents[2]
+    pyproject = (root / "pyproject.toml").read_text(encoding="utf-8")
+    assert '"litellm' not in pyproject and "'litellm" not in pyproject
+
+    settings = get_settings()
+    llm = get_llm(alias="reasoning-llm")
+    assert isinstance(llm, ChatOpenAI)
+    assert isinstance(llm, BaseChatModel)
+    assert llm.openai_api_base == settings.litellm_base_url
+    assert llm.openai_api_key is not None
+    assert llm.openai_api_key.get_secret_value() == settings.litellm_api_key
+    assert "litellm" not in sys.modules
+
+    cfg = yaml.safe_load((root / "configs" / "litellm_config.yaml").read_text(encoding="utf-8"))
+    by_name = {entry["model_name"]: entry["litellm_params"] for entry in cfg["model_list"]}
+    for alias in (
+        "reasoning-llm",
+        "fast-llm",
+        "coding-llm",
+        _FALLBACK_ALIAS,
+        "text-embedding-bge",
+    ):
+        assert alias in by_name
+        assert str(by_name[alias]["model"]).startswith("openai/")

@@ -53,7 +53,9 @@ on any of these conditions:
 - `/healthz` or `/readyz` is not healthy;
 - `/api/v1/chat` does not return a non-empty AI-generated answer and step trace;
 - the SSE stream never emits a terminal `final`/`hitl_required` event;
-- `agent_request_duration_seconds` is absent from `/metrics`;
+- `agent_request_duration_seconds` is absent from `/metrics` (staging and
+  production scrapes require `METRICS_AUTH_TOKEN`; the suite skips this check
+  unless `E2E_METRICS_TOKEN` is supplied);
 - an `http://` base URL is used without `E2E_ALLOW_INSECURE_HTTP=true`.
 
 Evidence is uploaded as `live-e2e-evidence-<sha>` and written locally to
@@ -65,6 +67,7 @@ To run the same suite from an approved operator workstation:
 ```bash
 export E2E_BASE_URL=https://api.staging.example.com
 export E2E_BEARER_TOKEN=...
+export E2E_METRICS_TOKEN=...   # required when METRICS_AUTH_TOKEN is enforced
 python -m pytest tests/e2e/test_live_stack.py -v
 ```
 

@@ -43,6 +43,7 @@ from src.agentic.a2a.executor import (
     A2ATaskResponse,
 )
 from src.agentic.a2a.identity import sign_request
+from src.agentic.a2a.tenant import normalize_tenant_id
 from src.agentic.core.config import get_settings
 from src.agentic.core.context import get_request_id
 from src.agentic.core.errors import A2ACommunicationError
@@ -107,8 +108,26 @@ def _extract_parts_data(parts: list[Any]) -> dict[str, Any] | None:
     return None
 
 
+def _find_tenant_id(value: Any) -> str:
+    """Find ``tenant_id`` inside A2A JSON-RPC message metadata."""
+    if isinstance(value, dict):
+        metadata = value.get("metadata")
+        if isinstance(metadata, dict) and metadata.get("tenant_id"):
+            return str(metadata["tenant_id"])
+        for nested in value.values():
+            found = _find_tenant_id(nested)
+            if found:
+                return found
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            found = _find_tenant_id(item)
+            if found:
+                return found
+    return ""
+
+
 class A2AAuthAndTraceInterceptor(ClientCallInterceptor):
-    """Injects internal S2S token, W3C trace context, and request/idempotency headers."""
+    """Injects internal S2S token, tenant, W3C trace context, and idempotency headers."""
 
     def __init__(self, client_owner: A2AClient) -> None:
         self._owner = client_owner
@@ -123,7 +142,7 @@ class A2AAuthAndTraceInterceptor(ClientCallInterceptor):
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         merged_kwargs = dict(http_kwargs)
         headers = dict(merged_kwargs.get("headers") or {})
-        headers.update(self._owner._build_headers())
+        headers.update(self._owner._build_headers(_find_tenant_id(request_payload)))
         if context and isinstance(context.state, dict) and context.state.get("idempotency_key"):
             headers["X-Idempotency-Key"] = str(context.state["idempotency_key"])
         merged_kwargs["headers"] = headers
@@ -191,11 +210,15 @@ class A2AClient:
         self._http_client_loop = None
         self._owns_http_client = False
 
-    def _build_headers(self) -> dict[str, str]:
-        """Build outbound headers: service token, trace context and request id."""
+    def _build_headers(self, tenant_id: str | None = None) -> dict[str, str]:
+        """Build outbound headers: service token, tenant, trace context and request id."""
         headers: dict[str, str] = {
             "X-Internal-Service-Token": self.settings.s2s_internal_token,
         }
+        if tenant_id:
+            clean_tenant = normalize_tenant_id(tenant_id)
+            if clean_tenant:
+                headers["X-Tenant-ID"] = clean_tenant
         current_span = trace.get_current_span()
         if current_span.is_recording():
             TraceContextTextMapPropagator().inject(headers)
@@ -593,7 +616,12 @@ class A2AClient:
         return client
 
     async def get_task(
-        self, target_agent: str, task_id: str, timeout: float = 15.0
+        self,
+        target_agent: str,
+        task_id: str,
+        timeout: float = 15.0,
+        *,
+        tenant_id: str | None = None,
     ) -> dict[str, Any]:
         """Fetch an A2A task state via JSON-RPC ``tasks/get``."""
         endpoint = self._endpoints.get(target_agent)
@@ -606,14 +634,19 @@ class A2AClient:
         resp = await self._get_http_client(timeout=timeout).post(
             endpoint,
             json=rpc_req.model_dump(mode="json", exclude_none=True),
-            headers=self._build_headers(),
+            headers=self._build_headers(tenant_id),
             timeout=timeout,
         )
         resp.raise_for_status()
         return dict(resp.json())
 
     async def cancel_task(
-        self, target_agent: str, task_id: str, timeout: float = 15.0
+        self,
+        target_agent: str,
+        task_id: str,
+        timeout: float = 15.0,
+        *,
+        tenant_id: str | None = None,
     ) -> dict[str, Any]:
         """Cancel a running A2A task via JSON-RPC ``tasks/cancel``."""
         endpoint = self._endpoints.get(target_agent)
@@ -626,7 +659,7 @@ class A2AClient:
         resp = await self._get_http_client(timeout=timeout).post(
             endpoint,
             json=rpc_req.model_dump(mode="json", exclude_none=True),
-            headers=self._build_headers(),
+            headers=self._build_headers(tenant_id),
             timeout=timeout,
         )
         resp.raise_for_status()
@@ -658,7 +691,7 @@ class A2AClient:
             )
             payload_json = rpc_req.model_dump(mode="json", exclude_none=True)
 
-            headers = self._build_headers()
+            headers = self._build_headers(str(req.metadata.get("tenant_id") or ""))
             headers["X-Idempotency-Key"] = idem_key
 
             if endpoint:
@@ -780,7 +813,7 @@ class A2AClient:
             )
             payload_json = rpc_req.model_dump(mode="json", exclude_none=True)
 
-            headers = self._build_headers()
+            headers = self._build_headers(str(req.metadata.get("tenant_id") or ""))
             headers["X-Idempotency-Key"] = idem_key
 
             if endpoint:

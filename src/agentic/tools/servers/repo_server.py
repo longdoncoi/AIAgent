@@ -9,6 +9,7 @@ from typing import Any
 
 import regex as safe_regex
 
+# mcp>=2.0.0 exposes MCPServer; fastmcp fallback is kept for legacy v1/mock compatibility.
 try:
     from mcp.server.mcpserver import MCPServer as FastMCP
     from mcp.server.mcpserver.exceptions import ResourceError

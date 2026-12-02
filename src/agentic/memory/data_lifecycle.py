@@ -276,13 +276,17 @@ def _purge_postgres_for_user(
     *,
     pg_conn: Any | None,
     dry_run: bool,
+    tenant_id: str | None = None,
 ) -> set[str]:
     """Run the complete synchronous PostgreSQL purge in a worker thread."""
     with _pg_connection(pg_conn) as conn:
         if conn is None:
             raise RuntimeError("PostgreSQL connection is unavailable.")
-        enum_targets = _postgres_thread_ids(conn, user_id)
-        target_threads.update(enum_targets)
+        # Checkpoint metadata is not guaranteed to carry tenant_id, so a
+        # tenant-scoped purge must rely on ownership threads resolved for that
+        # tenant instead of enumerating every same-named user globally.
+        if tenant_id is None:
+            target_threads.update(_postgres_thread_ids(conn, user_id))
         _purge_postgres(conn, target_threads, report, dry_run=dry_run)
     return target_threads
 
@@ -292,30 +296,44 @@ def _redis_patterns(
     public_thread_id: str | None,
     *,
     owner_id: str | None = None,
+    tenant_id: str | None = None,
 ) -> list[str]:
     patterns: list[str] = []
     public_ids: set[str] = set()
+    tenant_component = _escape_redis_glob(tenant_id) if tenant_id is not None else None
     for thread_id in sorted(target_threads):
         escaped = _escape_redis_glob(thread_id)
-        # Cover both the legacy flat layout and the tenant-namespaced layout
-        # emitted by RedisSaver. The thread id is itself owner-scoped (HMAC),
-        # so the wildcard tenant component cannot match another principal.
-        patterns.extend(
-            (
-                f"{_CHECKPOINT_KEY_PREFIX}:{escaped}:*",
-                f"{_CHECKPOINT_KEY_PREFIX}:writes:{escaped}:*",
-                f"{_CHECKPOINT_KEY_PREFIX}:index:{escaped}",
-                f"{_CHECKPOINT_KEY_PREFIX}:index:{escaped}:*",
-                f"{_CHECKPOINT_KEY_PREFIX}:tenant:*:{escaped}:*",
-                f"{_CHECKPOINT_KEY_PREFIX}:writes:tenant:*:{escaped}:*",
-                # Index keys have no trailing checkpoint id.
-                f"{_CHECKPOINT_KEY_PREFIX}:index:tenant:*:{escaped}",
-                f"{_CHECKPOINT_KEY_PREFIX}:index:tenant:*:{escaped}:*",
+        if tenant_component is not None:
+            # Tenant-scoped deployments only touch keys inside this tenant's
+            # explicit namespace; legacy flat keys are never purged here.
+            patterns.extend(
+                (
+                    f"{_CHECKPOINT_KEY_PREFIX}:tenant:{tenant_component}:{escaped}:*",
+                    f"{_CHECKPOINT_KEY_PREFIX}:writes:tenant:{tenant_component}:{escaped}:*",
+                    f"{_CHECKPOINT_KEY_PREFIX}:index:tenant:{tenant_component}:{escaped}",
+                    f"{_CHECKPOINT_KEY_PREFIX}:index:tenant:{tenant_component}:{escaped}:*",
+                )
             )
-        )
-        if not thread_id.startswith("thread:"):
+        else:
+            # Cover both the legacy flat layout and the tenant-namespaced layout
+            # emitted by RedisSaver. The thread id is itself owner-scoped (HMAC),
+            # so the wildcard tenant component cannot match another principal.
+            patterns.extend(
+                (
+                    f"{_CHECKPOINT_KEY_PREFIX}:{escaped}:*",
+                    f"{_CHECKPOINT_KEY_PREFIX}:writes:{escaped}:*",
+                    f"{_CHECKPOINT_KEY_PREFIX}:index:{escaped}",
+                    f"{_CHECKPOINT_KEY_PREFIX}:index:{escaped}:*",
+                    f"{_CHECKPOINT_KEY_PREFIX}:tenant:*:{escaped}:*",
+                    f"{_CHECKPOINT_KEY_PREFIX}:writes:tenant:*:{escaped}:*",
+                    # Index keys have no trailing checkpoint id.
+                    f"{_CHECKPOINT_KEY_PREFIX}:index:tenant:*:{escaped}",
+                    f"{_CHECKPOINT_KEY_PREFIX}:index:tenant:*:{escaped}:*",
+                )
+            )
+        if tenant_component is None and not thread_id.startswith("thread:"):
             public_ids.add(thread_id)
-    if public_thread_id:
+    if tenant_component is None and public_thread_id:
         public_ids.add(public_thread_id)
     for pub_id in sorted(public_ids):
         digest = hashlib.sha256(pub_id.encode("utf-8")).hexdigest()
@@ -398,14 +416,22 @@ def _purge_qdrant_partition(
     else:
         match_key = "owner_id"
         match_value = user_id
-    qdrant_filter = models.Filter(
-        must=[
+    conditions: list[Any] = [
+        models.FieldCondition(
+            key=match_key,
+            match=models.MatchValue(value=match_value),
+        )
+    ]
+    if tenant_id is not None and not purge_tenant_corpus:
+        # A user purge performed by a tenant admin must never erase another
+        # tenant's points for the same owner id.
+        conditions.append(
             models.FieldCondition(
-                key=match_key,
-                match=models.MatchValue(value=match_value),
+                key="tenant_id",
+                match=models.MatchValue(value=tenant_id),
             )
-        ]
-    )
+        )
+    qdrant_filter = models.Filter(must=conditions)
     count_result = client.count(
         collection_name=settings.qdrant_collection_name,
         count_filter=qdrant_filter,
@@ -435,19 +461,29 @@ def _purge_tenant_raw_files(project_root: Any, tenant_id: str, *, dry_run: bool)
     return count
 
 
-def _add_scoped_candidates(targets: set[str], registry: Any, public_id: str, owner_id: str) -> None:
+def _add_scoped_candidates(
+    targets: set[str],
+    registry: Any,
+    public_id: str,
+    owner_id: str,
+    tenant_id: str | None = None,
+) -> None:
     candidate_fn = getattr(registry, "candidate_scoped_thread_ids", None)
+    args: tuple[str, ...] = (
+        (public_id, owner_id) if tenant_id is None else (public_id, owner_id, tenant_id)
+    )
     if callable(candidate_fn):
-        for cid in candidate_fn(public_id, owner_id):
+        for cid in candidate_fn(*args):
             targets.add(str(cid))
     else:
-        targets.add(str(registry.scoped_thread_id(public_id, owner_id)))
+        targets.add(str(registry.scoped_thread_id(*args)))
 
 
 async def _resolve_target_threads(
     user_id: str,
     thread_id: str | None,
     entries: Sequence[MemoryEntry],
+    tenant_id: str | None = None,
 ) -> tuple[set[str], str | None]:
     """Resolve checkpoint thread ids owned by ``user_id`` from every source."""
     registry = get_thread_registry()
@@ -457,7 +493,11 @@ async def _resolve_target_threads(
         validated_thread_id = _validate_identifier(thread_id, "thread_id")
         public_thread_id: str | None = validated_thread_id
         try:
-            owner = await registry.owner(validated_thread_id)
+            owner = (
+                await registry.owner(validated_thread_id)
+                if tenant_id is None
+                else await registry.owner(validated_thread_id, tenant_id)
+            )
         except Exception as exc:  # registry outage must not delete foreign data
             logger.warning("Could not verify thread owner during purge: %s", exc)
             raise PurgeBackendUnavailable(
@@ -467,15 +507,23 @@ async def _resolve_target_threads(
             raise PurgePermissionError("Thread ownership is unclaimed; purge refused.")
         if str(owner) != user_id:
             raise PurgePermissionError("Thread is owned by another principal.")
-        _add_scoped_candidates(targets, registry, validated_thread_id, user_id)
-        # Some legacy checkpoints were written with the unscoped public id.
-        targets.add(validated_thread_id)
+        _add_scoped_candidates(
+            targets, registry, validated_thread_id, user_id, tenant_id
+        )
+        # Legacy checkpoints were written with the unscoped public id. Never
+        # include that shared namespace in a tenant-scoped purge.
+        if tenant_id is None:
+            targets.add(validated_thread_id)
     else:
         public_thread_id = None
         # Enumerate every thread owned by this principal so a user-wide purge
         # does not depend on checkpoint metadata being present.
         try:
-            owned = await registry.threads_for_owner(user_id)
+            owned = (
+                await registry.threads_for_owner(user_id)
+                if tenant_id is None
+                else await registry.threads_for_owner(user_id, tenant_id)
+            )
         except Exception as exc:
             logger.warning("Could not enumerate owned threads for purge: %s", exc)
             raise PurgeBackendUnavailable(
@@ -483,16 +531,20 @@ async def _resolve_target_threads(
             ) from exc
         for public_id in owned:
             if public_id:
-                _add_scoped_candidates(targets, registry, public_id, user_id)
-                targets.add(public_id)
+                _add_scoped_candidates(targets, registry, public_id, user_id, tenant_id)
+                if tenant_id is None:
+                    targets.add(public_id)
 
     for entry in entries:
         metadata = entry.metadata if isinstance(entry.metadata, dict) else {}
+        if tenant_id is not None and metadata.get("tenant_id") not in (None, tenant_id):
+            continue
         for key in ("public_thread_id", "thread_id"):
             candidate = metadata.get(key)
             if isinstance(candidate, str) and candidate:
-                _add_scoped_candidates(targets, registry, candidate, user_id)
-                targets.add(candidate)
+                _add_scoped_candidates(targets, registry, candidate, user_id, tenant_id)
+                if tenant_id is None:
+                    targets.add(candidate)
     return {target for target in targets if target}, public_thread_id
 
 
@@ -543,13 +595,21 @@ async def purge_user_data(
     # thread ids and to report what was erased.
     entries: list[MemoryEntry] = []
     try:
-        entries = list(await asyncio.to_thread(store.list_by_user, user_id))
+        entries = list(
+            await asyncio.to_thread(
+                store.list_by_user,
+                user_id,
+                *(() if tenant_id is None else (tenant_id,)),
+            )
+        )
     except Exception as exc:
         report.errors.append(f"long_term_list: {exc}")
         logger.exception("Could not enumerate long-term memory for purge.")
 
     try:
-        target_threads, public_thread_id = await _resolve_target_threads(user_id, thread_id, entries)
+        target_threads, public_thread_id = await _resolve_target_threads(
+            user_id, thread_id, entries, tenant_id
+        )
     except (PurgePermissionError, PurgeBackendUnavailable):
         raise
     except Exception as exc:
@@ -568,6 +628,7 @@ async def purge_user_data(
                 report,
                 pg_conn=pg_conn,
                 dry_run=dry_run,
+                tenant_id=tenant_id,
             )
         except Exception as exc:
             report.errors.append(f"postgres: {exc}")
@@ -591,7 +652,8 @@ async def purge_user_data(
     patterns = _redis_patterns(
         target_threads,
         public_thread_id,
-        owner_id=user_id if thread_id is None else None,
+        owner_id=user_id if thread_id is None and tenant_id is None else None,
+        tenant_id=tenant_id,
     )
     for client in clients:
         try:
@@ -602,7 +664,11 @@ async def purge_user_data(
                 report,
                 dry_run=dry_run,
             )
-            if not dry_run and public_thread_id and hasattr(client, "srem"):
+            if not dry_run and public_thread_id and tenant_id is None and hasattr(client, "srem"):
+                # The owner index is keyed by owner, not tenant. Removing a member
+                # during a tenant-scoped purge would hide the same public thread
+                # from another tenant's later purge, so only unscoped purges
+                # update it.
                 owner_digest = hashlib.sha256(user_id.encode("utf-8")).hexdigest()
                 await asyncio.to_thread(
                     client.srem,
@@ -623,8 +689,9 @@ async def purge_user_data(
             if public_thread_id:
                 public_ids.add(public_thread_id)
             res = forget_fn(
-                owner_id=user_id if thread_id is None else None,
+                owner_id=user_id if thread_id is None and tenant_id is None else None,
                 thread_ids=public_ids or None,
+                tenant_id=tenant_id,
             )
             if inspect.isawaitable(res):
                 await res
@@ -636,7 +703,11 @@ async def purge_user_data(
             report.long_term_entries_deleted = len(entries)
         else:
             report.long_term_entries_deleted = int(
-                await asyncio.to_thread(store.delete_by_user, user_id)
+                await asyncio.to_thread(
+                    store.delete_by_user,
+                    user_id,
+                    *(() if tenant_id is None else (tenant_id,)),
+                )
             )
     except Exception as exc:
         report.errors.append(f"long_term: {exc}")
@@ -708,16 +779,21 @@ async def purge_user_data(
 
     audit_actor = str(actor_id or "system")
     _AUDIT_LOGGER.info(
-        "DATA_PURGE actor_id=%s target_user_id=%s thread_id=%s dry_run=%s status=%s report=%s",
+        "DATA_PURGE actor_id=%s target_user_id=%s tenant_id=%s thread_id=%s dry_run=%s status=%s report=%s",
         audit_actor,
         user_id,
+        tenant_id,
         thread_id,
         dry_run,
         report.status,
         report.to_dict(),
     )
     if not dry_run:
-        audit_details = {**report.to_dict(), "target_user_id": user_id}
+        audit_details = {
+            **report.to_dict(),
+            "target_user_id": user_id,
+            "tenant_id": tenant_id,
+        }
         await asyncio.to_thread(
             record_audit_event,
             event_type="data_purge",

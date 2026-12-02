@@ -712,7 +712,51 @@ async def test_llm_gateway_prompt_cache_callbacks_and_reload(
         msgs = llm._cache_messages(prompt_val)
     finally:
         reset_tool_execution_context(tok)
-    assert msgs[-1] == {"role": "system", "content": "tenant_scope:owner-7"}
+    assert msgs[-1] == {
+        "role": "system",
+        "content": "tenant_scope:tenant=-;owner=owner-7",
+    }
+
+    # Same owner id in another tenant must never share a cache namespace.
+    tok_b = set_tool_execution_context(
+        ToolExecutionContext(
+            agent_name="chat",
+            step_id="s1",
+            owner_id="owner-7",
+            tenant_id="org-b",
+        )
+    )
+    try:
+        msgs_b = llm._cache_messages(prompt_val)
+    finally:
+        reset_tool_execution_context(tok_b)
+    assert msgs_b[-1]["content"] == "tenant_scope:tenant=org-b;owner=owner-7"
+    assert msgs != msgs_b
+
+    # Strict environments bypass the shared cache when no tenant scope exists.
+    from unittest.mock import patch
+
+    with patch.object(gateway, "is_strict_env", return_value=True):
+        assert llm._cache_messages("hello") is None
+        tok_no_tenant = set_tool_execution_context(
+            ToolExecutionContext(agent_name="chat", step_id="s1", owner_id="owner-7")
+        )
+        try:
+            assert llm._cache_messages("hello") is None
+        finally:
+            reset_tool_execution_context(tok_no_tenant)
+        tok_tenant = set_tool_execution_context(
+            ToolExecutionContext(
+                agent_name="chat",
+                step_id="s1",
+                owner_id="owner-7",
+                tenant_id="org-a",
+            )
+        )
+        try:
+            assert llm._cache_messages("hello") is not None
+        finally:
+            reset_tool_execution_context(tok_tenant)
 
     fake_cache = MagicMock()
     fake_cache.get_response.return_value = "cached reply"

@@ -225,6 +225,7 @@ async def chat_stream_endpoint(
         first_token_emitted = False
         saw_rag_step = False
         buffered_rag_tokens: list[tuple[str, str]] = []
+        announced_model_runs: set[str] = set()
         from opentelemetry import trace as otel_trace
 
         current_span = otel_trace.get_current_span()
@@ -323,13 +324,21 @@ async def chat_stream_endpoint(
                             }
 
                 elif kind == "on_chat_model_stream":
-                    # Do not leak planner/sub-agent draft tokens; expose only lifecycle progress.
-                    yield {
-                        "event": "step_progress",
-                        "data": json.dumps(
-                            {"node": node_name or "agent", "trace_id": active_trace_id}
-                        ),
-                    }
+                    # Do not leak planner/sub-agent draft tokens; expose only one
+                    # lifecycle progress event per model run. Emitting one SSE
+                    # frame per token here would multiply bandwidth and client
+                    # work by the token count for every internal ReAct hop.
+                    progress_key = str(
+                        event.get("run_id") or f"{node_name or 'agent'}:anonymous"
+                    )
+                    if progress_key not in announced_model_runs:
+                        announced_model_runs.add(progress_key)
+                        yield {
+                            "event": "step_progress",
+                            "data": json.dumps(
+                                {"node": node_name or "agent", "trace_id": active_trace_id}
+                            ),
+                        }
 
                 elif kind == "on_chain_end" and node_name in {"finalize", "fast_finalize"}:
                     flushed = stream_guard.flush()

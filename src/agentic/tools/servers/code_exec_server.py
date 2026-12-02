@@ -16,6 +16,7 @@ from typing import Any
 
 import httpx
 
+# mcp>=2.0.0 exposes MCPServer; fastmcp fallback is kept for legacy v1/mock compatibility.
 try:
     from mcp.server.mcpserver import MCPServer as FastMCP
 except ImportError:

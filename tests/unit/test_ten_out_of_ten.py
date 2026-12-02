@@ -95,18 +95,30 @@ async def test_a2a_fine_grained_token_streaming() -> None:
     """Verifies that A2A executor yields token-by-token stream events."""
     from unittest.mock import MagicMock
 
-    from langchain_core.messages import AIMessageChunk
+    from langchain_core.messages import AIMessage, AIMessageChunk
 
     mock_graph = MagicMock()
 
     async def mock_astream_events(initial_state: dict, version: str = "v2"):
         yield {
+            "event": "on_chat_model_start",
+            "run_id": "run-1",
+            "data": {"input": {}},
+        }
+        yield {
             "event": "on_chat_model_stream",
+            "run_id": "run-1",
             "data": {"chunk": AIMessageChunk(content="Hello ")},
         }
         yield {
             "event": "on_chat_model_stream",
+            "run_id": "run-1",
             "data": {"chunk": AIMessageChunk(content="World!")},
+        }
+        yield {
+            "event": "on_chat_model_end",
+            "run_id": "run-1",
+            "data": {"output": AIMessage(content="Hello World!")},
         }
 
     mock_graph.astream_events = mock_astream_events
@@ -128,6 +140,84 @@ async def test_a2a_fine_grained_token_streaming() -> None:
     tokens = [str(e.get("token", "")) for e in events if e.get("event") == "token"]
     assert "".join(tokens) == "Hello World!"
     assert events[-1]["output"] == "Hello World!"
+
+
+@pytest.mark.asyncio
+async def test_a2a_stream_discards_tool_preamble_and_keeps_final_answer() -> None:
+    """Intermediate ReAct model calls must not leak reasoning into artifacts."""
+    from unittest.mock import MagicMock
+
+    from langchain_core.messages import AIMessage, AIMessageChunk
+
+    mock_graph = MagicMock()
+
+    async def mock_astream_events(initial_state: dict, version: str = "v2"):
+        # First model call: preamble followed by a tool call.
+        yield {"event": "on_chat_model_start", "run_id": "draft", "data": {"input": {}}}
+        yield {
+            "event": "on_chat_model_stream",
+            "run_id": "draft",
+            "data": {"chunk": AIMessageChunk(content="I will inspect the repo first. ")},
+        }
+        yield {
+            "event": "on_chat_model_end",
+            "run_id": "draft",
+            "data": {
+                "output": AIMessage(
+                    content="I will inspect the repo first. ",
+                    tool_calls=[
+                        {
+                            "name": "repo_list_files",
+                            "args": {"directory": "."},
+                            "id": "call-1",
+                        }
+                    ],
+                )
+            },
+        }
+        yield {
+            "event": "on_tool_end",
+            "run_id": "tool-1",
+            "data": {"output": "README.md"},
+        }
+        # Second model call: the real final answer.
+        yield {"event": "on_chat_model_start", "run_id": "final", "data": {"input": {}}}
+        yield {
+            "event": "on_chat_model_stream",
+            "run_id": "final",
+            "data": {"chunk": AIMessageChunk(content="Final ")},
+        }
+        yield {
+            "event": "on_chat_model_stream",
+            "run_id": "final",
+            "data": {"chunk": AIMessageChunk(content="answer.")},
+        }
+        yield {
+            "event": "on_chat_model_end",
+            "run_id": "final",
+            "data": {"output": AIMessage(content="Final answer.")},
+        }
+
+    mock_graph.astream_events = mock_astream_events
+    executor = A2AAgentExecutor(card=CHAT_AGENT_CARD, graph=mock_graph)
+    req = A2ATaskRequest(
+        task_id="step_stream_tool",
+        caller="supervisor",
+        target_agent="chat_agent",
+        payload=A2ATaskPayload(instruction="List the repository."),
+    )
+
+    events = []
+    async for ev in executor.execute_stream(req):
+        events.append(ev)
+
+    tokens = "".join(
+        str(e.get("token", "")) for e in events if e.get("event") == "token"
+    )
+    assert tokens == "Final answer."
+    assert "inspect the repo" not in tokens
+    assert events[-1]["event"] == "completed"
+    assert events[-1]["output"] == "Final answer."
 
 
 @pytest.mark.asyncio

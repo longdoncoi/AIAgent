@@ -17,9 +17,9 @@ Hệ thống được xây dựng trên 8 nguyên tắc kỹ thuật bất biế
 3. **Dịch vụ phi trạng thái (Stateless Services & Externalized State)**:
    Mọi API pod và Sub-Agent pod đều hoàn toàn stateless để phục vụ việc scale ngang tự động. Toàn bộ trạng thái phiên làm việc (Active State, Execution DAG) do Supervisor quản lý và lưu trữ ngoại vi (Postgres Checkpointer, Redis, Qdrant Vector Store).
 4. **Chuẩn hóa giao thức tại mọi ranh giới (Standard Protocols)**:
-   - **Agent ↔ Agent**: Giao thức **A2A (Agent-to-Agent)** qua HTTP/gRPC với `AgentCard` định nghĩa tường minh kỹ năng (capabilities/skills).
-   - **Agent ↔ Tool**: Giao thức **MCP (Model Context Protocol)** với các FastMCP servers chạy độc lập trong sandbox cô lập.
-   - **Agent ↔ Model**: Chuẩn **OpenAI-compatible API** qua LiteLLM Gateway và client `src/agentic/llm/gateway.py`.
+   - **Agent ↔ Agent**: Giao thức **Official A2A SDK (`a2a-sdk`) JSON-RPC 2.0** over HTTP/SSE (`DefaultRequestHandler`, `A2AStarletteApplication`, `AgentExecutor`, `RedisTaskStore`/`InMemoryTaskStore`, `A2ACardResolver`/`ClientFactory`) với `a2a.types.AgentCard` công bố tại `/.well-known/agent-card.json` & `/.well-known/agent.json` (kèm `/a2a/card`), chữ ký envelope Ed25519 và legacy `/a2a/tasks` compatibility.
+   - **Agent ↔ Tool**: Giao thức **MCP (Model Context Protocol, `mcp>=2.0.0`)** với các `MCPServer` (`FastMCP`) chạy độc lập chế độ stateless Streamable-HTTP (`/mcp`, `stateless_http=True, json_response=True`, giữ compatibility fallback SSE có kiểm soát) trong sandbox cô lập.
+   - **Agent ↔ Model**: Chuẩn **OpenAI-compatible HTTP API** qua **LiteLLM Proxy** (`configs/litellm_config.yaml`); mã nguồn Python dùng `langchain_openai.ChatOpenAI` (`src/agentic/llm/gateway.py`), `OpenAIEmbedding` và `AsyncOpenAI` trỏ tới `LITELLM_BASE_URL`, **không** dùng `litellm` Python SDK.
    - **Hệ thống ↔ Client**: Chuẩn **REST + Server-Sent Events (SSE)** hỗ trợ token streaming trực tiếp.
    - **Telemetry**: Chuẩn **OpenTelemetry (OTLP)** cho metrics/traces kết hợp LangSmith.
 5. **Phòng vệ theo chiều sâu (Defense in Depth)**:
@@ -39,35 +39,35 @@ Hệ thống được xây dựng trên 8 nguyên tắc kỹ thuật bất biế
  CLIENTS      Web UI · Mobile App · CLI · Slack · External Systems
     │
     ▼ HTTPS + Bearer JWT / OIDC
-┌─ L1 INTERFACE & EDGE ─────────────────────────────────────────────────────────┐
-│  FastAPI · SSE Streaming · AuthN (JWT) · AuthZ (RBAC) · Rate Limiting · CORS   │
-│  Request-ID tracking · Prometheus Endpoint · Health & Readiness Probes        │
-├─ L2 ORCHESTRATION (LangGraph Supervisor) ────────────────────────────────────┤
+┌─ L1 INTERFACE & EDGE ───────────────────────────────────────────────────────────┐
+│  FastAPI · SSE Streaming · AuthN (JWT) · AuthZ (RBAC) · Rate Limiting · CORS    │
+│  Request-ID tracking · Prometheus Endpoint · Health & Readiness Probes          │
+├─ L2 ORCHESTRATION (LangGraph Supervisor) ───────────────────────────────────────┤
 │  Supervisor · Planner (DAG) · Dispatch (Fan-out) · ReAct · Reflection (Critique)│
-│  State Checkpointing · HITL Interrupt & Resume · Retry Policy                 │
-├─ L3 SUB-AGENTS (A2A Protocol) ───────────────────────────────────────────────┤
-│  ChatAgent (Port 9100)  ·  RAGAgent (Port 9101)  ·  CodingAgent (Port 9102)   │
-├────────────────────┬─────────────────────────┬───────────────────────────────┤
-│ L4 TOOLS (MCP)     │ L5 KNOWLEDGE (RAG)      │ L6 MEMORY & PERSISTENCE       │
-│ FastMCP Servers:   │ LlamaIndex Engine:      │ Short-Term (STM):             │
-│ - code_exec (9001) │ - Hierarchical chunking │ - PostgresSaver (Connection   │
-│ - repo_server(9002)│ - Hybrid (Dense + BM25) │   Pool tương thích PgBouncer) │
-│ - web_search (9003)│ - Neo4j Knowledge Graph │ - Distributed RedisSaver      │
-│ Isolated Sandbox   │ - Cross-Encoder Rerank  │ Long-Term (LTM):              │
-│ Tool Allowlist     │ - Auto-merging Context  │ - Semantic / Episodic / Proc  │
-├────────────────────┴─────────────────────────┴───────────────────────────────┤
-│ L7 MODEL GATEWAY & SERVING ──────────────────────────────────────────────────┤
-│ LiteLLM Gateway (Port 4000: Router, Quota, Budget, Failover)                 │
-│ ├─ Primary GPU: vLLM Engine (8001 Qwen2.5-72B; 8002 Qwen2.5-Coder-32B)        │
-│ └─ Fallback / CPU: llama.cpp (Port 8080: Chat / Port 8081: BGE Embeddings)  │
-├──────────────────────────────────────────────────────────────────────────────┤
-│ L10 DURABLE PLATFORM & INFRASTRUCTURE ───────────────────────────────────────┤
-│ Kubernetes · ArgoCD · Temporal (Port 7233) · PostgreSQL · Qdrant · Redis     │
-╞══════════════════════════════════════════════════════════════════════════════╡
-│ CROSS-CUTTING:                                                               │
-│ L8 SAFETY: Guardrails · PII Redaction · Tool Policy · StreamGuard Buffer     │
-│ L9 OBSERVABILITY & QUALITY: OpenTelemetry · LangSmith · Prometheus · RAGAS   │
-└──────────────────────────────────────────────────────────────────────────────┘
+│  State Checkpointing · HITL Interrupt & Resume · Retry Policy                   │
+├─ L3 SUB-AGENTS (A2A Protocol) ──────────────────────────────────────────────────┤
+│  ChatAgent (Port 9100)  ·  RAGAgent (Port 9101)  ·  CodingAgent (Port 9102)     │
+├────────────────────┬─────────────────────────┬──────────────────────────────────┤
+│ L4 TOOLS (MCP)     │ L5 KNOWLEDGE (RAG)      │ L6 MEMORY & PERSISTENCE          │
+│ FastMCP Servers:   │ LlamaIndex Engine:      │ Short-Term (STM):                │
+│ - code_exec (9001) │ - Hierarchical chunking │ - PostgresSaver (Connection      │
+│ - repo_server(9002)│ - Hybrid (Dense + BM25) │   Pool tương thích PgBouncer)    │
+│ - web_search (9003)│ - Neo4j Knowledge Graph │ - Distributed RedisSaver         │
+│ Isolated Sandbox   │ - Cross-Encoder Rerank  │ Long-Term (LTM):                 │
+│ Tool Allowlist     │ - Auto-merging Context  │ - Semantic / Episodic / Proc     │
+├────────────────────┴─────────────────────────┴──────────────────────────────────┤
+│ L7 MODEL GATEWAY & SERVING ─────────────────────────────────────────────────────┤
+│ LiteLLM Gateway (Port 4000: Router, Quota, Budget, Failover)                    │
+│ ├─ Primary GPU: vLLM Engine (8001 Qwen2.5-72B; 8002 Qwen2.5-Coder-32B)          │
+│ └─ Fallback / CPU: llama.cpp (Port 8080: Chat / Port 8081: BGE Embeddings)      │
+├─────────────────────────────────────────────────────────────────────────────────┤
+│ L10 DURABLE PLATFORM & INFRASTRUCTURE ──────────────────────────────────────────┤
+│ Kubernetes · ArgoCD · Temporal (Port 7233) · PostgreSQL · Qdrant · Redis        │
+╞═════════════════════════════════════════════════════════════════════════════════╡
+│ CROSS-CUTTING:                                                                  │
+│ L8 SAFETY: Guardrails · PII Redaction · Tool Policy · StreamGuard Buffer        │
+│ L9 OBSERVABILITY & QUALITY: OpenTelemetry · LangSmith · Prometheus · RAGAS      │
+└─────────────────────────────────────────────────────────────────────────────────┘
 ```
 
 ### Bảng Phân Nhiệm Các Tầng & Công Nghệ Cốt Lõi
@@ -76,11 +76,11 @@ Hệ thống được xây dựng trên 8 nguyên tắc kỹ thuật bất biế
 | :--- | :--- | :--- | :--- |
 | **L1 Interface** | Cổng tiếp nhận duy nhất: AuthN/Z, Rate Limit, SSE Streaming, HITL Approvals | FastAPI, PyJWT, SlidingWindowRateLimiter, Pydantic v2 | `src/agentic/api/` |
 | **L2 Orchestration** | Tổng chỉ huy: Phân rã bài toán, lập kế hoạch, ReAct loop, tự phản tỉnh, dừng chờ duyệt | LangGraph, Pydantic State | `src/agentic/orchestrator/` |
-| **L3 Sub-Agents** | Các chuyên gia tác tử độc lập, giao tiếp qua A2A-inspired REST/SSE profile nội bộ (chưa phải JSON-RPC A2A SDK) | FastAPI REST/SSE, LangGraph ReAct | `src/agentic/agents/`, `src/agentic/a2a/` |
-| **L4 Tools (MCP)** | Thực thi công cụ chuyên biệt trong sandbox cách ly an toàn | FastMCP, Docker/gVisor | `src/agentic/tools/` |
+| **L3 Sub-Agents** | Các chuyên gia tác tử độc lập, giao tiếp qua **Official `a2a-sdk` JSON-RPC 2.0** (`A2AStarletteApplication`, `DefaultRequestHandler`, `A2AAgentExecutor`, `RedisTaskStore`/`InMemoryTaskStore`, `A2ACardResolver`/`ClientFactory`, kèm legacy `/a2a/tasks` compatibility) | Official `a2a-sdk` (Starlette JSON-RPC 2.0/SSE), LangGraph ReAct | `src/agentic/agents/`, `src/agentic/a2a/` |
+| **L4 Tools (MCP)** | Thực thi công cụ chuyên biệt trong sandbox cách ly an toàn qua `MCPServer` (`mcp>=2.0.0`, Streamable-HTTP `/mcp` stateless; giữ compatibility SSE) | Official `mcp` v2 (`MCPServer` / `FastMCP`, `streamable_http_client` + `httpx2`), Docker/gVisor | `src/agentic/tools/` |
 | **L5 Knowledge** | Truy xuất tri thức hybrid, Knowledge Graph triples và reranking; Neo4j là backend tùy chọn và mặc định tắt trong production hiện tại | LlamaIndex, Qdrant, NetworkX/BM25; Neo4j optional | `src/agentic/rag/` |
 | **L6 Memory** | Quản lý bộ nhớ ngắn hạn (phiên) và bộ nhớ dài hạn (tri thức tích lũy) | PostgresSaver, RedisSaver, Alembic | `src/agentic/memory/` |
-| **L7 Model Gateway** | Định tuyến mô hình nền tảng, quản lý quota và circuit breaker dự phòng | LiteLLM, vLLM (GPU), llama.cpp (CPU) | `src/agentic/llm/`, `deploy/serving/` |
+| **L7 Model Gateway** | Định tuyến mô hình nền tảng qua LiteLLM Proxy (OpenAI-compatible HTTP Gateway), quản lý quota và circuit breaker dự phòng (`ChatOpenAI`, không dùng LiteLLM SDK) | LiteLLM Proxy, `langchain-openai` (`ChatOpenAI`), vLLM (GPU), llama.cpp (CPU) | `src/agentic/llm/`, `deploy/serving/` |
 | **L8 Safety** | Kiểm soát an toàn đầu vào, phân quyền tool và chống rò rỉ dữ liệu đầu ra | Regex PII, Policy Engine, StreamGuard | `src/agentic/safety/` |
 | **L9 Observability** | Giám sát phân tán, theo dõi token, đo lường độ trễ và chấm điểm chất lượng | OpenTelemetry, LangSmith, Prometheus, RAGAS | `src/agentic/observability/`, `evals/` |
 | **L10 Platform** | Điều phối workflow bền bỉ (durable), hạ tầng chứa và triển khai tự động | Temporal Server, K8s, Kustomize, ArgoCD | `src/agentic/workflows/`, `deploy/` |
@@ -91,7 +91,7 @@ Hệ thống được xây dựng trên 8 nguyên tắc kỹ thuật bất biế
 
 | Yêu Cầu Kỹ Thuật | Giải Pháp Kiến Trúc | Tệp Mã Nguồn / Cấu Hình Chịu Trách Nhiệm |
 | :--- | :--- | :--- |
-| **Tự Chủ Mô Hình (Local-First)** | Cụm vLLM (GPU) kết hợp llama.cpp (CPU) chuẩn OpenAI-compatible, LiteLLM định tuyến | `configs/litellm_config.yaml`<br>`src/agentic/llm/gateway.py` |
+| **Tự Chủ Mô Hình (Local-First)** | Cụm vLLM (GPU) kết hợp llama.cpp (CPU) chuẩn OpenAI-compatible; `ChatOpenAI` trỏ tới LiteLLM Proxy (không dùng LiteLLM SDK) | `configs/litellm_config.yaml`<br>`src/agentic/llm/gateway.py` |
 | **Token Streaming Thời Gian Thực** | LLM Streaming $\rightarrow$ LangGraph state stream $\rightarrow$ FastAPI SSE (`/api/v1/chat/stream`) | `src/agentic/api/routes/chat.py`<br>`src/agentic/orchestrator/nodes/finalize.py` |
 | **RAG: Phân Cấp & Auto-Merging** | `HierarchicalNodeParser` (parent 1024, child 256) + `AutoMergingRetriever` | `src/agentic/rag/ingestion.py`<br>`src/agentic/rag/retriever.py` |
 | **RAG: Hybrid Search & KG Fusion** | Dense Vector (Qdrant) + BM25 Lexical + NetworkX Graph RRF + Cross-Encoder; Neo4j chỉ bật khi được cấu hình và kiểm định riêng | `src/agentic/rag/retriever.py`<br>`src/agentic/rag/kg.py`, `fusion.py`, `reranker.py` |
@@ -166,13 +166,14 @@ agentic-platform/
 │   │   ├── rag/                   # RAGAgent: Tra cứu chính sách nội bộ (Port 9101)
 │   │   └── coding/                # CodingAgent: Sinh code & sandbox test (Port 9102)
 │   │
-│   ├── a2a/                       # Giao thức Agent-to-Agent
-│   │   ├── client.py              # A2A Async Client có HTTP Connection Pooling
-│   │   ├── executor.py            # Bọc LangGraph StateGraph thành chuẩn A2A Executor
-│   │   └── cards.py               # AgentCard khai báo năng lực và kỹ năng
+│   ├── a2a/                       # Giao thức Official A2A SDK (`a2a-sdk` JSON-RPC 2.0)
+│   │   ├── client.py              # A2A JSON-RPC 2.0 Client (`A2ACardResolver`, `ClientFactory`, HTTP Connection Pooling)
+│   │   ├── executor.py            # `A2AAgentExecutor`, `DefaultRequestHandler`, `A2AStarletteApplication`, `RedisTaskStore` (+ `/a2a/tasks` compat)
+│   │   ├── cards.py               # `a2a.types.AgentCard` / `AgentSkill` & discovery routes (`/.well-known/agent-card.json`, `/.well-known/agent.json`)
+│   │   └── identity.py            # Ký & xác thực envelope Ed25519 (`_identity`) cho ngữ cảnh phân quyền A2A
 │   │
-│   ├── tools/                     # L4 FastMCP Tools
-│   │   ├── mcp_client.py          # Client kết nối MCP Servers, áp dụng Allowlist
+│   ├── tools/                     # L4 Official `mcp` v2 (`MCPServer` / `FastMCP`) Tools
+│   │   ├── mcp_client.py          # Client Streamable-HTTP (`httpx2`) + compatibility SSE fallback, Allowlist
 │   │   └── servers/
 │   │       ├── code_exec_server.py # MCP Port 9001: Chạy Python/Bash trong sandbox
 │   │       ├── repo_server.py      # MCP Port 9002: Thao tác tệp, symbol, git diff
@@ -198,8 +199,8 @@ agentic-platform/
 │   │   ├── prompt_cache.py        # Two-Tier L1 Memory + L2 Redis Exact Completion Cache
 │   │   └── kv_cache.py            # Tối ưu hóa GPU KV-Cache & Prefix Caching
 │   │
-│   ├── llm/                       # L7 Model Gateway Client
-│   │   └── gateway.py             # get_llm(): LiteLLM routing, Circuit Breaker, token metrics
+│   ├── llm/                       # L7 Model Gateway Client (OpenAI-compatible HTTP API, không dùng LiteLLM SDK)
+│   │   └── gateway.py             # get_llm(): ChatOpenAI trỏ LiteLLM Proxy, Circuit Breaker, token metrics
 │   │
 │   ├── safety/                    # L8 An Ninh & Phòng Vệ
 │   │   ├── guardrails.py          # Quét PII, Obfuscation, Prompt Injection, StreamGuard
@@ -308,7 +309,7 @@ Quy trình xử lý một yêu cầu hội thoại hoàn chỉnh qua 12 bước 
                                                                (12. Ghi Checkpoint & LTM)
 ```
 
-### Chi Tiết 12 Bước Vận Hành:
+### Chi Tiết 12 Bước Vận Hành
 
 1. **Tiếp nhận yêu cầu (Client Request)**:
    Client gửi request tới `POST /api/v1/chat/stream` kèm header `Authorization: Bearer <JWT>` (mang `sub`, `tenant_id`, `roles`), body `{thread_id, message}`.
@@ -321,9 +322,9 @@ Quy trình xử lý một yêu cầu hội thoại hoàn chỉnh qua 12 bước 
 5. **Lập kế hoạch phân rã (L2 Planner)**:
    Planner node phân tích yêu cầu thành danh sách bước (`Plan` gồm các `Step`). `_apply_risk_policy` chỉ leo thang `risk_level: high` theo từ khóa trên các agent có khả năng đột biến (`coding` hoặc tool gated) nhằm tránh approval fatigue ở các câu hỏi `chat`/`rag`. Các step độc lập được cấu hình để thực thi song song (`fan-out`).
 6. **Điều phối qua chuẩn A2A (L2 Dispatch)**:
-   Supervisor gửi payload bất đồng bộ qua A2A Client (`http://localhost:910x/a2a`) tới Sub-Agent tương ứng với `idempotency_key` băm theo `(step.id, step.agent, tenant_id, owner_id, thread_id, turn_id, step_fingerprint)` để không bao giờ chia sẻ kết quả cache A2A chéo tenant hoặc chéo user.
+   Supervisor gửi thông điệp qua **Official `a2a-sdk` JSON-RPC 2.0** (`A2AClient` / `ClientFactory` gọi `POST http://localhost:910x/a2a` với `SendStreamingMessageRequest` `message/stream` hoặc `SendMessageRequest` `message/send`, discovery `A2ACardResolver` tại `/.well-known/agent-card.json` & `/.well-known/agent.json`, kèm header `X-Internal-Service-Token`, `X-Idempotency-Key`, W3C `traceparent` và envelope Ed25519 `_identity`; server giữ thêm legacy `/a2a/tasks` compatibility). Khóa `idempotency_key` băm theo `(step.id, step.agent, tenant_id, owner_id, thread_id, turn_id, step_fingerprint)` và được scope phía server qua `RedisTaskStore`/Redis idempotency để không bao giờ chia sẻ kết quả A2A chéo tenant hoặc chéo user.
 7. **Vòng lặp ReAct tại Sub-Agent (L3 Sub-Agent)**:
-   Sub-Agent thực hiện vòng lặp Suy luận - Hành động (ReAct) qua `build_react_graph()` (`ToolNode` giữ nguyên `ToolCallApprovalRequired`, `PermissionError`, `GuardrailViolation`, `GraphInterrupt` không bị nuốt thành `ToolMessage`), gọi tool qua MCP Client (`mcp_client.py` hỗ trợ `httpx2` + Streamable-HTTP).
+   Sub-Agent thực hiện vòng lặp Suy luận - Hành động (ReAct) qua `build_react_graph()` (`ToolNode` giữ nguyên `ToolCallApprovalRequired`, `PermissionError`, `GuardrailViolation`, `GraphInterrupt` không bị nuốt thành `ToolMessage`), gọi tool qua MCP Client (`mcp_client.py` sử dụng `mcp>=2.0.0` `streamable_http_client` + `httpx2` trên `/mcp`, giữ compatibility `sse_client` khi cấu hình `/sse` hoặc `MCP_TRANSPORT=sse`).
 8. **Thẩm định an toàn công cụ & HITL (L8 Tool Guard & L2 HITL)**:
    - *Công cụ rủi ro thấp* (tra cứu tri thức, đọc file tạm): Thực thi tức thì trên MCP Server hoặc RAG pipeline (Hybrid Dense + BM25 + KG Auto-merge + Cross-encoder rerank).
    - *Công cụ rủi ro cao* (sửa file nguồn `repo_write_file`, thực thi Python `code_exec_python`, thực thi lệnh bash hệ thống `code_exec_bash`, xóa dữ liệu, hay tool chưa khai báo theo cơ chế default-deny): Gán `risk_level: high` theo từng tool cụ thể, kích hoạt node `hitl.py` hoặc phê duyệt 2 pha ở mức tool-call (`pending_tool_approval` với `tool_name` và `tool_arguments` cụ thể) rồi gọi `interrupt()` (chống rò gauge `HITL_PENDING_APPROVALS` khi node replay). Graph tạm dừng, lưu checkpoint vào Postgres (`AsyncConnectionPool` + `AsyncPostgresSaver`), phát sự kiện `interrupt` qua SSE và chờ phê duyệt qua endpoint `/api/v1/approvals` (kiểm tra khớp `tenant_id` và four-eyes ở `staging`/`production`, hỗ trợ xoay vòng khóa `kid`).
@@ -347,9 +348,11 @@ Quy trình xử lý một yêu cầu hội thoại hoàn chỉnh qua 12 bước 
 ## 5. Phục Vụ Mô Hình (Model Serving), Circuit Breaker & Runbook Sự Cố GPU
 
 ### 5.1. Kiến Trúc Model Gateway
+
 Hệ thống sử dụng kiến trúc định tuyến hai lớp:
-1. **Lớp Gateway Ngoài (LiteLLM Gateway - Port 4000)**:
-   Phân giải alias (`reasoning-llm`, `fast-llm`, `coding-llm`) sang endpoint cụ thể với thuật toán cân bằng tải `least-busy` và cấu hình retry tự động. Khi LiteLLM tự fallback phía server sang model dự phòng (`llama-chat-backup` / `llama-server`), `TokenMetricsCallbackHandler` tự phát hiện tên model trả về để tăng `agent_model_proxy_fallback_total`, kích hoạt alert `ModelCircuitBreakerTripped` và cập nhật bộ ngắt mạch cục bộ.
+
+1. **Lớp Gateway Ngoài (LiteLLM Proxy - Port 4000, OpenAI-compatible HTTP Gateway)**:
+   Client (`src/agentic/llm/gateway.py`) khởi tạo `langchain_openai.ChatOpenAI` (`_PromptCachedChatOpenAI`) trỏ `base_url` tới endpoint OpenAI-compatible của LiteLLM Proxy (`/v1`) — **không** import hay dùng `litellm` Python SDK. Proxy phân giải alias (`reasoning-llm`, `fast-llm`, `coding-llm`) sang endpoint cụ thể với thuật toán cân bằng tải `least-busy` và cấu hình retry tự động. Khi LiteLLM Proxy tự fallback phía server sang model dự phòng (`llama-chat-backup` / `llama-server`), `TokenMetricsCallbackHandler` tự phát hiện tên model trả về để tăng `agent_model_proxy_fallback_total`, kích hoạt alert `ModelCircuitBreakerTripped` và cập nhật bộ ngắt mạch cục bộ.
 2. **Lớp Bảo Vệ Cục Bộ (ModelCircuitBreaker tại `src/agentic/llm/gateway.py`)**:
    Theo dõi tỷ lệ lỗi kết nối. Nếu cụm GPU gặp sự cố liên tiếp 3 lần (`failure_threshold = 3`), Circuit Breaker tự động chuyển trạng thái `OPEN` và bẻ hướng toàn bộ traffic sang cụm CPU qua LiteLLM alias dự phòng (`llama-chat-backup` trỏ tới `llama.cpp` port 8080) trong thời gian chờ phục hồi (recovery window).
 
@@ -392,20 +395,25 @@ Hệ thống sử dụng kiến trúc định tuyến hai lớp:
            └────────────────────────────────────────────┘
 ```
 
-#### Quy Trình Thao Tác Chi Tiết Khi Có Báo Động (Alert P1):
+#### Quy Trình Thao Tác Chi Tiết Khi Có Báo Động (Alert P1)
 
 ##### Bước 1: Xác Nhận Cơ Chế Failover Hoạt Động Bình Thường
+
 Kiểm tra log của API Server để xác nhận `ModelCircuitBreaker` đã kích hoạt chế độ dự phòng:
+
 ```bash
 # Xem log phát hiện lỗi model
 docker logs agentic-api --tail 100 | grep -E "Circuit breaker active|Falling back"
 # Hoặc kiểm tra trạng thái HTTP trả về từ llama.cpp (Port 8080)
 curl -s http://localhost:8080/v1/models | grep "llama-server"
 ```
+
 *Kết quả kỳ vọng*: Request của người dùng vẫn được đáp ứng bình thường qua CPU model (tốc độ có thể chậm hơn nhưng không sinh mã lỗi 500).
 
 ##### Bước 2: Kiểm Tra Tình Trạng GPU & Nguyên Nhân Sập
+
 Truy cập GPU Worker Node để kiểm tra lỗi phần cứng hoặc Out-Of-Memory (OOM):
+
 ```bash
 # Kiểm tra tình trạng GPU và tiến trình chiếm dụng VRAM
 nvidia-smi
@@ -414,7 +422,9 @@ docker logs agentic-vllm --tail 200 | grep -E "CUDA out of memory|Error|Exceptio
 ```
 
 ##### Bước 3: Khởi Động Lại Dịch Vụ vLLM
+
 Thực hiện dọn dẹp bộ nhớ và restart container vLLM:
+
 ```bash
 # Trong môi trường Docker Compose
 docker compose -f deploy/infra/docker-compose.stack.yml restart vllm
@@ -424,7 +434,9 @@ kubectl rollout restart deployment/vllm -n agentic-platform
 ```
 
 ##### Bước 4: Kiểm Chứng & Phục Hồi Traffic
+
 Thực hiện kiểm tra cổng sẵn sàng (Readiness Probe) trước khi tiếp nhận lưu lượng chính thức:
+
 ```bash
 # Kiểm tra endpoint vLLM trả về mã HTTP 200
 curl -i http://localhost:8001/v1/models
@@ -432,6 +444,7 @@ curl -i http://localhost:8001/v1/models
 # Kiểm tra probe định tuyến qua LiteLLM
 curl -i http://localhost:4000/health
 ```
+
 Khi vLLM phản hồi thành công, `ModelCircuitBreaker` sẽ tự động chuyển từ trạng thái `HALF_OPEN` về `CLOSED`, đưa lưu lượng suy luận chính thức quay trở lại cụm GPU.
 
 ---
@@ -462,13 +475,13 @@ Hệ thống phân định ranh giới mạng nghiêm ngặt theo bảng cổng 
 | Tiến Trình / Dịch Vụ | Cổng (Port) | Giao Thức | Vai Trò & Chức Năng |
 | :--- | :---: | :---: | :--- |
 | **API Server (L1 Interface)** | `8000` | HTTP / SSE | Cổng giao tiếp chính cho Web Client, mobile app, SSE streaming |
-| **A2A ChatAgent** | `9100` | A2A / HTTP | Service tác tử đàm thoại ngữ cảnh thông thường |
-| **A2A RAGAgent** | `9101` | A2A / HTTP | Service tác tử tra cứu cơ sở tri thức nội bộ |
-| **A2A CodingAgent** | `9102` | A2A / HTTP | Service tác tử lập trình, sinh mã và kiểm thử |
+| **A2A ChatAgent** | `9100` | A2A JSON-RPC 2.0 (HTTP/SSE) | Service tác tử đàm thoại ngữ cảnh thông thường (`A2AStarletteApplication`) |
+| **A2A RAGAgent** | `9101` | A2A JSON-RPC 2.0 (HTTP/SSE) | Service tác tử tra cứu cơ sở tri thức nội bộ (`A2AStarletteApplication`) |
+| **A2A CodingAgent** | `9102` | A2A JSON-RPC 2.0 (HTTP/SSE) | Service tác tử lập trình, sinh mã và kiểm thử (`A2AStarletteApplication`) |
 | **MCP Code Exec Server** | `9001` | FastMCP / Streamable-HTTP (`/mcp`, stateless) | Sandbox cách ly thực thi mã nguồn Python/Bash (cắt stdout/stderr $\le 32\text{ KiB}$) |
 | **MCP Repo Server** | `9002` | FastMCP / Streamable-HTTP (`/mcp`, stateless) | Thao tác git, duyệt cây thư mục, đọc symbol (chặn `data/index`, `data/raw`) |
 | **MCP Web Search Server** | `9003` | FastMCP / Streamable-HTTP (`/mcp`, stateless) | Tìm kiếm thông tin mở rộng ngoài Internet (`WEB_SEARCH_API_URL`) |
-| **LiteLLM Gateway** | `4000` | OpenAI API | Bộ định tuyến model, quản lý hạn ngạch, circuit breaker |
+| **LiteLLM Gateway** | `4000` | OpenAI-compatible HTTP Proxy | Bộ định tuyến model, quản lý hạn ngạch, circuit breaker (client dùng `ChatOpenAI`, không dùng LiteLLM SDK) |
 | **vLLM Inference Engine** | `8001` / `8002` | OpenAI API | Cụm GPU phục vụ Qwen2.5-72B-Instruct và Qwen2.5-Coder-32B-Instruct |
 | **llama-server (Chat)** | `8080` | OpenAI API | Cụm CPU phục vụ chat dự phòng và tác vụ edge |
 | **llama-server (Embed)** | `8081` | OpenAI API | Cụm CPU sinh vector embedding (`BAAI/bge-m3`) |

@@ -65,29 +65,63 @@ def test_singleton_redis_connection_pools():
         get_redis_connection_pool,
     )
 
-    mock_pool = MagicMock()
-    mock_async_pool = MagicMock()
+    sync_calls: list[tuple[str, MagicMock]] = []
+    async_calls: list[tuple[str, MagicMock]] = []
 
-    with patch("redis.ConnectionPool.from_url", return_value=mock_pool):
-        with patch("redis.asyncio.ConnectionPool.from_url", return_value=mock_async_pool):
-            close_redis_pools()
-            p1 = get_redis_connection_pool()
-            p2 = get_redis_connection_pool()
-            assert p1 == p2
+    def _make_sync(url: str, **_kwargs: object) -> MagicMock:
+        pool = MagicMock(name=f"sync:{url}")
+        sync_calls.append((url, pool))
+        return pool
 
-            ap1 = get_async_redis_connection_pool()
-            ap2 = get_async_redis_connection_pool()
-            assert ap1 == ap2
+    def _make_async(url: str, **_kwargs: object) -> MagicMock:
+        pool = MagicMock(name=f"async:{url}")
+        async_calls.append((url, pool))
+        return pool
 
-            with patch("redis.Redis", return_value=MagicMock()) as mock_redis_cls:
-                c1 = get_redis_client()
-                assert c1 is not None
-                mock_redis_cls.assert_called_once_with(connection_pool=p1)
+    with (
+        patch("redis.ConnectionPool.from_url", side_effect=_make_sync),
+        patch("redis.asyncio.ConnectionPool.from_url", side_effect=_make_async),
+    ):
+        close_redis_pools()
 
-            with patch("redis.asyncio.Redis", return_value=MagicMock()) as mock_aredis_cls:
-                ac1 = get_async_redis_client()
-                assert ac1 is not None
-                mock_aredis_cls.assert_called_once_with(connection_pool=ap1)
+        cache = get_redis_connection_pool("redis://cache-host:6379/0")
+        state = get_redis_connection_pool("redis://state-host:6379/0")
+        cache_again = get_redis_connection_pool("redis://cache-host:6379/0")
 
-            close_redis_pools()
-            mock_pool.disconnect.assert_called_once()
+        # Distinct URLs must never alias: HITL nonces and JWT revocations live
+        # on the noeviction state instance, not the allkeys-lru cache.
+        assert cache is not state
+        assert cache is cache_again
+        assert [url for url, _ in sync_calls] == [
+            "redis://cache-host:6379/0",
+            "redis://state-host:6379/0",
+        ]
+
+        binary = get_redis_connection_pool(
+            "redis://state-host:6379/0", decode_responses=False
+        )
+        assert binary is not state
+        assert len(sync_calls) == 3
+
+        acache = get_async_redis_connection_pool("redis://cache-host:6379/0")
+        astate = get_async_redis_connection_pool("redis://state-host:6379/0")
+        assert acache is not astate
+        assert [url for url, _ in async_calls] == [
+            "redis://cache-host:6379/0",
+            "redis://state-host:6379/0",
+        ]
+
+        with patch("redis.Redis", return_value=MagicMock()) as mock_redis_cls:
+            c1 = get_redis_client("redis://state-host:6379/0")
+            assert c1 is not None
+            mock_redis_cls.assert_called_once_with(connection_pool=state)
+
+        with patch("redis.asyncio.Redis", return_value=MagicMock()) as mock_aredis_cls:
+            ac1 = get_async_redis_client("redis://state-host:6379/0")
+            assert ac1 is not None
+            mock_aredis_cls.assert_called_once_with(connection_pool=astate)
+
+        close_redis_pools()
+        cache.disconnect.assert_called_once()
+        state.disconnect.assert_called_once()
+        binary.disconnect.assert_called_once()

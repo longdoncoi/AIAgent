@@ -3,10 +3,10 @@
 import asyncio
 import logging
 import uuid
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from src.agentic.api.deps import require_role
 from src.agentic.cache.rag_cache import get_rag_cache
@@ -38,6 +38,10 @@ class PurgeRequest(BaseModel):
 
     confirm: bool = Field(default=False, description="Must be true to perform a real purge.")
     thread_id: str | None = Field(default=None, description="Optional public thread identifier.")
+    tenant_id: str | None = Field(
+        default=None,
+        description="Must match the admin's JWT tenant; cross-tenant purges are rejected.",
+    )
     dry_run: bool = Field(default=False, description="Preview deletions without mutating data.")
 
 
@@ -143,19 +147,39 @@ async def purge_user_data_endpoint(
         )
 
     admin_id = str(current_user.get("user_id", "admin"))
+    tenant_id = str(current_user.get("tenant_id") or "").strip()
+    if not tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="An authenticated tenant claim is required for data purges.",
+        )
+    if requested.tenant_id is not None and requested.tenant_id != tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cross-tenant data purges are forbidden.",
+        )
     _AUDIT_LOGGER.info(
-        "DATA_PURGE_REQUEST admin=%s target=%s thread_id=%s dry_run=%s",
+        "DATA_PURGE_REQUEST admin=%s tenant=%s target=%s thread_id=%s dry_run=%s",
         admin_id,
+        tenant_id,
         user_id,
         requested.thread_id,
         preview,
     )
     logger.info(
-        "Admin '%s' requested data purge for '%s' (dry_run=%s).", admin_id, user_id, preview
+        "Admin '%s' requested data purge for '%s' in tenant '%s' (dry_run=%s).",
+        admin_id,
+        user_id,
+        tenant_id,
+        preview,
     )
     try:
         report = await purge_user_data(
-            user_id, requested.thread_id, actor_id=admin_id, dry_run=preview
+            user_id,
+            requested.thread_id,
+            actor_id=admin_id,
+            tenant_id=tenant_id,
+            dry_run=preview,
         )
     except PurgePermissionError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
@@ -210,6 +234,22 @@ class WorkflowSignalRequest(BaseModel):
     ]
     payload: dict[str, Any] | str | None = None
 
+    @model_validator(mode="after")
+    def _require_step_bound_approval(self) -> Self:
+        """HITL signals must name the exact pending step they approve."""
+        if self.signal_name != "submit_approval":
+            return self
+        payload = self.payload
+        if not isinstance(payload, dict) or "approved" not in payload:
+            raise ValueError(
+                "submit_approval payload must be an object containing 'approved'."
+            )
+        if not str(payload.get("step_id") or "").strip():
+            raise ValueError(
+                "submit_approval payload must include the pending 'step_id'."
+            )
+        return self
+
 
 class WorkflowUpdateRequest(BaseModel):
     """Allowlisted Temporal synchronous update request payload."""
@@ -221,6 +261,21 @@ class WorkflowUpdateRequest(BaseModel):
         "update_ingestion_paths",
     ]
     payload: dict[str, Any]
+
+    @model_validator(mode="after")
+    def _require_step_bound_approval(self) -> Self:
+        """HITL updates must name the exact pending step they approve."""
+        if self.update_name != "approve_and_continue":
+            return self
+        if "approved" not in self.payload:
+            raise ValueError(
+                "approve_and_continue payload must contain 'approved'."
+            )
+        if not str(self.payload.get("step_id") or "").strip():
+            raise ValueError(
+                "approve_and_continue payload must include the pending 'step_id'."
+            )
+        return self
 
 
 @router.get("/workflows/{workflow_id}/status")

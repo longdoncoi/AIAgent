@@ -69,6 +69,21 @@ code change is needed. Keep the managed endpoint inside the cluster VPC CIDR
 site-specific egress rule. Do not promote this overlay with the base
 single-node Redis in a production namespace.
 
+## Metrics scraping
+
+Staging/production `/metrics` endpoints fail closed unless `METRICS_AUTH_TOKEN`
+is set. The token is shared by the API/agent pods (optional Secret reference in
+`deployment.yaml`) and the Prometheus `ServiceMonitor` bearer credentials:
+
+```bash
+kubectl -n agentic-platform create secret generic agentic-metrics-token \
+  --from-literal=token="$(openssl rand -hex 32)"
+```
+
+Restart the workloads after creating the Secret so the environment variable is
+projected. Without it, scrapes receive `403` and the Istio AuthorizationPolicy
+remains the only control on the metrics port.
+
 ## Render and validate
 
 ```bash

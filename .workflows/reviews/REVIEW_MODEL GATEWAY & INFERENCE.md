@@ -9,7 +9,7 @@
 ## 1. Mục Tiêu & Phạm Vi Kiểm Định
 
 Trụ cột này đánh giá năng lực phục vụ mô hình ngôn ngữ lớn (LLM Serving) và cổng định tuyến Gateway:
-1. **Định tuyến Mô hình (Model Routing & Fallback Chain)**: LiteLLM định tuyến chuẩn xác các alias `reasoning-llm`, `fast-llm`, `coding-llm`, `text-embedding-bge`. Tự động fallback từ GPU vLLM sang CPU llama.cpp.
+1. **Định tuyến Mô hình (Model Routing & Fallback Chain)**: `ChatOpenAI` (`src/agentic/llm/gateway.py`) gọi LiteLLM Proxy qua chuẩn OpenAI-compatible HTTP API (không dùng LiteLLM Python SDK) để định tuyến các alias `reasoning-llm`, `fast-llm`, `coding-llm`, `text-embedding-bge` và tự động fallback từ GPU vLLM sang CPU llama.cpp.
 2. **Cơ chế Tự Động Ngắt Mạch (Circuit Breaker)**: Ngắt kết nối và chuyển traffic tức thời khi GPU timeout liên tiếp mà không làm sập ứng dụng.
 3. **Quản lý Hạn Mức Token (Token Budget & Quota)**: Kiểm soát mức tiêu thụ token trên từng lượt tương tác, phân chia ngân sách theo model alias.
 4. **Đồng bộ Giới Hạn Context Window**: Đồng bộ tham số context window của vLLM (`32768`) và llama.cpp (`8192`) với cấu hình trim token của checkpointer.

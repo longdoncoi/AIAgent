@@ -107,9 +107,14 @@ def test_k8s_coding_agent_ha_rag_offline_cache_and_backup_sha256() -> None:
     rag_dep = next(
         d for d in deploy_docs if d and d.get("kind") == "Deployment" and d["metadata"]["name"] == "agentic-rag-agent"
     )
-    rag_env = {e["name"]: e["value"] for e in rag_dep["spec"]["template"]["spec"]["containers"][0]["env"]}
+    rag_env = {
+        e["name"]: e.get("value")
+        for e in rag_dep["spec"]["template"]["spec"]["containers"][0]["env"]
+    }
     assert rag_env["HF_HOME"] == "/opt/hf-cache"
     assert rag_env["HF_HUB_OFFLINE"] == "1"
+    # Metrics scraping is token-protected; the deployment references the Secret.
+    assert "METRICS_AUTH_TOKEN" in rag_env
 
     coding_dep = next(
         d for d in deploy_docs if d and d.get("kind") == "Deployment" and d["metadata"]["name"] == "agentic-coding-agent"

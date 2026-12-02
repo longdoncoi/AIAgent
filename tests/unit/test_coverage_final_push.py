@@ -149,11 +149,15 @@ async def test_rag_cache_final_branches():
 
 
 def test_core_redis_outer_exception():
-    """Test close_redis_pools handling TypeError in outer try block (lines 128-129)."""
+    """close_redis_pools never propagates a pool disconnect failure."""
     from src.agentic.core import redis as redis_mod
 
-    redis_mod._async_pool = MagicMock()
-    with patch("asyncio.get_running_loop", side_effect=TypeError("Outer loop error")):
+    failing = MagicMock()
+    failing.disconnect.side_effect = TypeError("Outer loop error")
+    with patch(
+        "src.agentic.core.redis._sync_pools",
+        {("redis://state-host:6379/0", 100, True): failing},
+    ):
         redis_mod.close_redis_pools()
 
 

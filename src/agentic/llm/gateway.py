@@ -1,4 +1,11 @@
-"""Model Gateway resolving model aliases to LiteLLM (all traffic stays on the router).
+"""Model Gateway resolving model aliases to the LiteLLM Proxy over OpenAI-compatible HTTP.
+
+This module uses ``langchain_openai.ChatOpenAI`` (subclassed as
+:class:`_PromptCachedChatOpenAI`) pointed at ``settings.litellm_base_url``
+(e.g. ``http://localhost:4000/v1``) rather than importing or calling the
+``litellm`` Python SDK directly. All traffic—including circuit-breaker
+fallback—flows through the standalone LiteLLM Proxy router configured in
+``configs/litellm_config.yaml``.
 
 The gateway deliberately does NOT inspect, reorder, or strip messages: system
 prompts (including the planner's) must survive regardless of whether
@@ -26,7 +33,7 @@ from pydantic import PrivateAttr, SecretStr
 
 from src.agentic.cache.kv_cache import get_kv_cache_headers
 from src.agentic.cache.prompt_cache import get_prompt_cache
-from src.agentic.core.config import Settings, get_settings
+from src.agentic.core.config import Settings, get_settings, is_strict_env
 from src.agentic.core.execution_context import cost_allocation_tags, get_tool_execution_context
 from src.agentic.observability.metrics import (
     COST_ALLOCATION_TOTAL,
@@ -247,9 +254,28 @@ class _PromptCachedChatOpenAI(ChatOpenAI):
             messages = list(input.to_messages())
         else:
             return None
+        settings = get_settings()
+        strict = is_strict_env(settings)
         context = get_tool_execution_context()
-        if context is not None and context.owner_id:
-            messages.append({"role": "system", "content": f"tenant_scope:{context.owner_id}"})
+        if context is None:
+            # An unscoped request has no safe cache namespace. Outside strict
+            # environments keep the historical unscoped behaviour for tests and
+            # local tooling; staging/production must never share cached prompts.
+            return None if strict else messages
+        tenant_id = str(context.tenant_id or "").strip()
+        owner_id = str(context.owner_id or "").strip()
+        if strict and not tenant_id:
+            return None
+        if not tenant_id and not owner_id:
+            return None if strict else messages
+        # Include both identifiers: tenant prevents cross-org collisions and
+        # owner keeps one user's prompts from being replayed to a colleague.
+        messages.append(
+            {
+                "role": "system",
+                "content": f"tenant_scope:tenant={tenant_id or '-'};owner={owner_id or '-'}",
+            }
+        )
         return messages
 
     def _get_request_payload(
@@ -575,17 +601,22 @@ def get_llm(
     timeout: float | None = None,
     **kwargs: Any,
 ) -> BaseChatModel:
-    """Instantiates a ChatOpenAI client pointing to the configured LiteLLM Gateway.
+    """Instantiate an OpenAI-compatible ``ChatOpenAI`` client pointing to the LiteLLM Proxy.
+
+    Note: This platform does NOT use the ``litellm`` Python SDK; it talks to
+    the LiteLLM Proxy HTTP gateway (``settings.litellm_base_url``) via
+    ``langchain_openai.ChatOpenAI``.
 
     Aliases:
     - 'reasoning-llm': High-capacity model for Supervisor, Planning, Reflection, RAG.
     - 'fast-llm': Fast, low-latency model for ChatAgent.
     - 'coding-llm': Code generation & debugging model for CodingAgent.
 
-    All traffic (including circuit-breaker fallback) goes through LiteLLM. The
-    gateway never removes or rewrites SystemMessages, so planner system prompts
-    survive with KV-cache prefix optimization enabled or disabled. For LangGraph
-    ``astream_events`` streaming, callers must pass ``streaming=True`` here.
+    All traffic (including circuit-breaker fallback) goes through the LiteLLM
+    Proxy. The gateway never removes or rewrites SystemMessages, so planner
+    system prompts survive with KV-cache prefix optimization enabled or
+    disabled. For LangGraph ``astream_events`` streaming, callers must pass
+    ``streaming=True`` here.
     """
     settings = get_settings()
 

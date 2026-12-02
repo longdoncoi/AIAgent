@@ -95,8 +95,24 @@ class AgentExecutionWorkflow:
 
     @workflow.signal
     async def submit_approval(self, decision: dict[str, Any]) -> None:
-        """Deliver an HITL approval/rejection decision to an awaiting workflow step."""
-        self._approval_decision = dict(decision or {})
+        """Deliver a step-bound HITL approval/rejection decision to the awaiting step.
+
+        Signals cannot raise back to the sender, so a decision for any other step
+        (or one arriving when no approval is pending) is dropped instead of being
+        buffered for a future step. This prevents a late approval from the previous
+        step authorizing the next one.
+        """
+        if not isinstance(decision, dict) or "approved" not in decision:
+            return
+        requested_step = str(decision.get("step_id") or "").strip()
+        pending_step = (
+            str(self._pending_approval.get("step_id") or "")
+            if self._pending_approval
+            else ""
+        )
+        if not requested_step or not pending_step or requested_step != pending_step:
+            return
+        self._approval_decision = dict(decision)
 
     @workflow.signal
     async def pause(self) -> None:
@@ -121,13 +137,12 @@ class AgentExecutionWorkflow:
 
     @workflow.update
     async def approve_and_continue(self, decision: dict[str, Any]) -> dict[str, Any]:
-        """Synchronously validate and record an HITL decision, returning acceptance metadata."""
+        """Synchronously validate and record a step-bound HITL decision."""
+        pending = self._pending_approval
+        if pending is None:
+            raise ValueError("Workflow is not awaiting approval.")
         self._approval_decision = dict(decision)
-        step_id = (
-            str(self._pending_approval.get("step_id") or "")
-            if self._pending_approval
-            else str(decision.get("step_id") or "")
-        )
+        step_id = str(pending.get("step_id") or "")
         return {
             "accepted": True,
             "step_id": step_id,
@@ -141,15 +156,20 @@ class AgentExecutionWorkflow:
             raise ValueError("Approval update payload must be a dict containing 'approved'.")
         if self._status != "waiting_approval" and self._pending_approval is None:
             raise ValueError(f"Workflow is not awaiting approval (status={self._status!r}).")
-        requested_step = decision.get("step_id")
-        if (
-            requested_step
-            and self._pending_approval
-            and str(requested_step) != str(self._pending_approval.get("step_id"))
-        ):
+        requested_step = str(decision.get("step_id") or "").strip()
+        pending_step = (
+            str(self._pending_approval.get("step_id") or "")
+            if self._pending_approval
+            else ""
+        )
+        if not requested_step:
+            raise ValueError(
+                "Approval update payload must include the pending 'step_id'."
+            )
+        if not pending_step or requested_step != pending_step:
             raise ValueError(
                 f"Approval step_id '{requested_step}' does not match pending step "
-                f"'{self._pending_approval.get('step_id')}'."
+                f"'{pending_step}'."
             )
 
     @workflow.update
@@ -244,6 +264,13 @@ class AgentExecutionWorkflow:
         decision = self._approval_decision or {}
         self._approval_decision = None
         self._pending_approval = None
+        if not decision or str(decision.get("step_id") or "").strip() != step_id:
+            self._status = "failed"
+            raise ApplicationError(
+                f"No step-bound approval decision received for step '{step_id}'.",
+                type="ApprovalStepMismatch",
+                non_retryable=True,
+            )
         if not bool(decision.get("approved", False)):
             reason = str(decision.get("reason") or f"Approval rejected for step '{step_id}'")
             self._status = "rejected"
@@ -270,6 +297,8 @@ class AgentExecutionWorkflow:
         self._results = []
         self._completed_steps = []
         self._last_error = None
+        self._pending_approval = None
+        self._approval_decision = None
 
         idx = 0
         while idx < len(self._steps):

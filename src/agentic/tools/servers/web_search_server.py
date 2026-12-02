@@ -52,6 +52,7 @@ async def aclose_web_search_clients() -> None:
         if not cli.is_closed and not loop_ref.is_closed():
             await cli.aclose()
 
+# mcp>=2.0.0 exposes MCPServer; fastmcp fallback is kept for legacy v1/mock compatibility.
 try:
     from mcp.server.mcpserver import MCPServer as FastMCP
 except ImportError:

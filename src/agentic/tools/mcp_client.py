@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 from langchain_core.tools import BaseTool, StructuredTool
 from pydantic import BaseModel, Field
 
-from src.agentic.core.config import get_settings
+from src.agentic.core.config import get_settings, is_strict_env
 from src.agentic.core.context import get_request_id
 from src.agentic.core.errors import ToolCallApprovalRequired
 from src.agentic.core.execution_context import get_tool_execution_context
@@ -193,12 +193,21 @@ class MCPClientManager:
         return headers
 
     def _resolve_streamable_transport(self, url: str) -> bool:
-        """Select Streamable-HTTP vs SSE honoring explicit URL paths before settings."""
+        """Select primary MCP v2 Streamable-HTTP (`/mcp`) vs compatibility SSE (`/sse`).
+
+        ``pyproject.toml`` mandates ``mcp>=2.0.0``, and ``Settings.mcp_transport``
+        defaults to ``"streamable-http"``. Legacy SSE via ``mcp.client.sse``
+        (which remains supported in ``mcp>=2.0.0``) is intentionally kept for
+        explicit ``/sse`` URLs, ``MCP_TRANSPORT=sse``, and legacy test stubs
+        that omit ``mcp_transport`` on custom settings objects.
+        """
         path = urlsplit(url).path.rstrip("/")
         if path.endswith("/sse"):
             return False
         if path.endswith("/mcp"):
             return True
+        # Compatibility default: Settings.mcp_transport is always "streamable-http",
+        # while minimal test stubs without that attribute route via legacy SSE.
         return getattr(self.settings, "mcp_transport", "sse") == "streamable-http"
 
     async def aclose(self) -> None:
@@ -299,6 +308,9 @@ class MCPClientManager:
             finally:
                 _MCP_REQUEST_HEADERS.reset(hdr_token)
 
+        # Compatibility fallback: legacy HTTP+SSE transport (retained in mcp>=2.0.0)
+        # used only when URL ends with '/sse', mcp_transport='sse', or a minimal
+        # stub settings object omits mcp_transport.
         from mcp.client.sse import sse_client
 
         async with (
@@ -475,9 +487,12 @@ class MCPClientManager:
                     tool_name=tool_name,
                 )
                 if step_grant is not None:
-                    if (
-                        self.settings.require_tool_call_approval
-                        and policy.is_approval_required(tool_name)
+                    # The second HITL layer binds the exact tool arguments. It is
+                    # mandatory in staging/production: a step-level grant must
+                    # never authorize a different command than the one a human
+                    # reviewed. The config flag can only tighten development.
+                    if self.settings.require_tool_call_approval or is_strict_env(
+                        self.settings
                     ):
                         digest = canonical_args_digest(tool_name, kwargs)
                         approved = step_grant.payload.approved_args_digests

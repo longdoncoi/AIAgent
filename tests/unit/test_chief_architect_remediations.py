@@ -758,7 +758,11 @@ def test_admin_routes_comprehensive_branches(monkeypatch: pytest.MonkeyPatch) ->
 
     app = FastAPI()
     app.include_router(admin_routes.router)
-    app.dependency_overrides[get_current_user] = lambda: {"user_id": "admin-1", "roles": ["admin"]}
+    app.dependency_overrides[get_current_user] = lambda: {
+        "user_id": "admin-1",
+        "roles": ["admin"],
+        "tenant_id": "default",
+    }
     client = TestClient(app)
 
     monkeypatch.setattr(admin_routes, "reload_policy_manager", lambda: None)

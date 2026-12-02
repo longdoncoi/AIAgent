@@ -337,6 +337,49 @@ def test_canonical_args_digest_is_stable() -> None:
 
 
 @pytest.mark.asyncio
+async def test_strict_env_requires_args_digest_even_when_flag_disabled() -> None:
+    """A staging/production deployment must never rely on the env flag for phase 2."""
+    from src.agentic.core.errors import ToolCallApprovalRequired
+    from src.agentic.core.execution_context import (
+        ToolExecutionContext,
+        reset_tool_execution_context,
+        set_tool_execution_context,
+    )
+    from src.agentic.tools.mcp_client import MCPClientManager
+
+    mgr = MCPClientManager()
+    mgr.settings = Settings(environment="test", require_tool_call_approval=False)
+    token = issue_approval_grant(
+        step_id="s1",
+        fingerprint="fp-strict",
+        owner_id="alice",
+        agent_name="coding_agent",
+        approved_args_digests=None,
+        tools=["repo_write_file"],
+    )
+    ctx_token = set_tool_execution_context(
+        ToolExecutionContext(
+            agent_name="coding_agent",
+            step_id="s1",
+            approval_token=token,
+            owner_id="alice",
+            step_fingerprint="fp-strict",
+        )
+    )
+    try:
+        with patch("src.agentic.tools.mcp_client.is_strict_env", return_value=True):
+            with pytest.raises(ToolCallApprovalRequired):
+                await mgr._invoke(
+                    "coding_agent",
+                    "repo_write_file",
+                    file_path="x.txt",
+                    content="unreviewed",
+                )
+    finally:
+        reset_tool_execution_context(ctx_token)
+
+
+@pytest.mark.asyncio
 async def test_bare_approval_boolean_does_not_skip_interrupt() -> None:
     from src.agentic.orchestrator.nodes.hitl import hitl_node
     from src.agentic.orchestrator.state import AgentState, Plan, Step

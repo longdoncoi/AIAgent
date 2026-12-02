@@ -30,6 +30,16 @@ spec:
       path: /metrics
       interval: 15s
       scrapeTimeout: 10s
+      # Application-layer defence in depth: the API/agents reject scrapes in
+      # staging/production unless this bearer token matches METRICS_AUTH_TOKEN.
+      # Create the secret with:
+      #   kubectl -n agentic-platform create secret generic agentic-metrics-token \
+      #     --from-literal=token="$(openssl rand -hex 32)"
+      authorization:
+        type: Bearer
+        credentials:
+          name: agentic-metrics-token
+          key: token
 ---
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
