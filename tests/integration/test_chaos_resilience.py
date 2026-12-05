@@ -1,6 +1,7 @@
 """Chaos engineering and resilience integration tests: Failover, Graceful Degradation, and Concurrency."""
 
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -122,8 +123,8 @@ def test_multithreaded_cache_concurrency_race():
 
 
 @pytest.mark.asyncio
-async def test_temporal_rag_ingest_activity():
+async def test_temporal_rag_ingest_activity(tmp_path: Path):
     """Verifies that durable RAG ingestion activity executes without unhandled errors."""
-    res = await ingest_documents_activity()
+    res = await ingest_documents_activity(index_dir=str(tmp_path))
     assert res["status"] == "completed"
     assert "persist_dir" in res
