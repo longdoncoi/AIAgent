@@ -1,11 +1,6 @@
 """Redis Checkpointer for LangGraph Multi-Replica State Persistence."""
 
-import base64
-import hashlib
-import hmac
-import json
 import logging
-import pickle
 import re
 from collections.abc import AsyncIterator, Iterator, Sequence
 from typing import Any
@@ -21,6 +16,20 @@ from langgraph.checkpoint.base import (
 from langgraph.checkpoint.memory import MemorySaver
 
 from src.agentic.core.config import get_settings, is_strict_env
+from src.agentic.memory.checkpoint_codec import (
+    coerce_payload_bytes,
+    decode_serde_value,
+    encode_serde_value,
+    sign_and_serialize,
+    sign_serde,
+    verify_and_deserialize,
+)
+from src.agentic.memory.checkpoint_maintenance import (
+    cleanup_async_indexes,
+    cleanup_sync_indexes,
+    purge_empty_local_threads,
+)
+from src.agentic.memory.redis_clients import init_redis_clients
 from src.agentic.observability.metrics import CHECKPOINT_PERSIST_ERRORS_TOTAL
 
 logger = logging.getLogger(__name__)
@@ -80,79 +89,10 @@ class RedisSaver(MemorySaver):
         self._init_redis()
 
     def _init_redis(self) -> None:
-        """Initializes sync and async Redis clients reusing singleton pools when available."""
-        if not self.redis_url:
-            return
-        try:
-            import redis
-
-            from src.agentic.core.redis import get_redis_client
-
-            sync_from_url_mocked = getattr(redis.Redis.from_url, "__module__", "").startswith(
-                "unittest.mock"
-            )
-            if not sync_from_url_mocked:
-                # Binary payloads require decode_responses=False so HMAC bytes stay intact.
-                pool_client = get_redis_client(self.redis_url, decode_responses=False)
-                if pool_client is not None:
-                    pool_client.ping()
-                    self._redis_client = pool_client
-                    logger.info(
-                        "Initialized sync RedisSaver backend from connection pool at %s",
-                        self.redis_url,
-                    )
-            if self._redis_client is None:
-                try:
-                    client = redis.Redis.from_url(self.redis_url, socket_timeout=1.0)
-                    client.ping()
-                    self._redis_client = client
-                    logger.info(
-                        f"Initialized sync RedisSaver backend at {self.redis_url} (TTL={self.ttl}s)"
-                    )
-                except Exception:
-                    if not sync_from_url_mocked:
-                        raise
-                    pool_client = get_redis_client(self.redis_url, decode_responses=False)
-                    if pool_client is not None:
-                        pool_client.ping()
-                        self._redis_client = pool_client
-        except Exception as e:
-            logger.debug(
-                f"Redis backend not reachable for RedisSaver ({e}). Operating in memory mode."
-            )
-            self._redis_client = None
-
-        if self._redis_client is not None:
-            try:
-                import redis.asyncio as aioredis
-
-                from src.agentic.core.redis import get_async_redis_client
-
-                async_from_url_mocked = getattr(aioredis.from_url, "__module__", "").startswith(
-                    "unittest.mock"
-                )
-                if not async_from_url_mocked:
-                    self._async_redis_client = get_async_redis_client(
-                        self.redis_url, decode_responses=False
-                    )
-                if self._async_redis_client is None:
-                    try:
-                        self._async_redis_client = aioredis.from_url(
-                            self.redis_url, socket_timeout=1.0
-                        )
-                    except Exception:
-                        if not async_from_url_mocked:
-                            raise
-                        self._async_redis_client = get_async_redis_client(
-                            self.redis_url, decode_responses=False
-                        )
-                if self._async_redis_client is not None:
-                    logger.info(f"Initialized async RedisSaver backend at {self.redis_url}")
-            except Exception as e:
-                logger.debug(f"Async Redis backend not reachable for RedisSaver ({e}).")
-                self._async_redis_client = None
-        else:
-            self._async_redis_client = None
+        """Delegate backend discovery to the Redis client helper."""
+        self._redis_client, self._async_redis_client = init_redis_clients(
+            self.redis_url, self.ttl
+        )
 
     @property
     def is_redis_active(self) -> bool:
@@ -193,147 +133,37 @@ class RedisSaver(MemorySaver):
 
     @staticmethod
     def _coerce_payload_bytes(payload: Any) -> bytes | None:
-        """Normalize str/bytearray payloads coming from decoding Redis clients."""
-        if isinstance(payload, bytes):
-            return payload
-        if isinstance(payload, (bytearray, memoryview)):
-            return bytes(payload)
-        if isinstance(payload, str):
-            return payload.encode("utf-8", errors="replace")
-        return None
+        """Delegate payload normalization to the codec module."""
+        return coerce_payload_bytes(payload)
 
     def _sign_serde(self, obj: Any) -> bytes:
-        """Serialize with LangGraph ``self.serde`` (msgpack/JSON, no pickle) + HMAC-SHA256."""
-        encoded = self._encode_serde_value(obj)
-        raw_json = json.dumps(encoded, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-        sig = hmac.new(self._secret_key, raw_json, hashlib.sha256).hexdigest().encode("ascii")
-        return b"HMAC-SERDE:" + sig + b":" + raw_json
+        """Delegate serde signing to the codec module."""
+        return sign_serde(self.serde, self._secret_key, obj)
 
     def _encode_serde_value(self, value: Any) -> Any:
-        """Recursively serialize checkpoint containers via ``self.serde`` without pickle."""
-        if isinstance(value, dict):
-            return {
-                "__dict__": [
-                    [self._encode_serde_value(k), self._encode_serde_value(v)]
-                    for k, v in value.items()
-                ]
-            }
-        if isinstance(value, tuple):
-            return {"__tuple__": [self._encode_serde_value(v) for v in value]}
-        if isinstance(value, list):
-            return {"__list__": [self._encode_serde_value(v) for v in value]}
-        serde_type, raw_bytes = self.serde.dumps_typed(value)
-        return {"__serde__": [serde_type, base64.b64encode(raw_bytes).decode("ascii")]}
+        """Delegate serde encoding to the codec module."""
+        return encode_serde_value(self.serde, value)
 
     def _decode_serde_value(self, encoded: Any) -> Any:
-        """Reconstruct checkpoint containers deserialized via ``self.serde``."""
-        if isinstance(encoded, dict):
-            if "__dict__" in encoded:
-                return {
-                    self._decode_serde_value(k): self._decode_serde_value(v)
-                    for k, v in encoded["__dict__"]
-                }
-            if "__tuple__" in encoded:
-                return tuple(self._decode_serde_value(v) for v in encoded["__tuple__"])
-            if "__list__" in encoded:
-                return [self._decode_serde_value(v) for v in encoded["__list__"]]
-            if "__serde__" in encoded:
-                serde_type, b64_payload = encoded["__serde__"]
-                return self.serde.loads_typed((str(serde_type), base64.b64decode(b64_payload)))
-        return encoded
+        """Delegate serde decoding to the codec module."""
+        return decode_serde_value(self.serde, encoded)
 
     def _sign_and_serialize(self, obj: Any, use_json: bool = False) -> bytes:
-        """Serializes checkpoint object and prefixes with HMAC signature to prevent tampering."""
-        if use_json and isinstance(obj, (dict, list, str, int, float, bool)):
-            try:
-                raw_json = json.dumps(obj).encode("utf-8")
-                sig = (
-                    hmac.new(self._secret_key, raw_json, hashlib.sha256).hexdigest().encode("ascii")
-                )
-                return b"HMAC-JSON:" + sig + b":" + raw_json
-            except (TypeError, ValueError):
-                pass
-
-        raw = pickle.dumps(obj)
-        sig = hmac.new(self._secret_key, raw, hashlib.sha256).hexdigest().encode("ascii")
-        return b"HMAC-SHA256:" + sig + b":" + raw
+        """Delegate checkpoint signing to the codec module."""
+        return sign_and_serialize(self._secret_key, obj, use_json=use_json)
 
     def _verify_and_deserialize(self, payload: Any) -> Any | None:
-        """Verifies HMAC signature and deserializes checkpoint payload securely."""
-        raw_payload = self._coerce_payload_bytes(payload)
-        if raw_payload is None:
-            return None
-
-        secret_keys = getattr(self, "_secret_keys", (self._secret_key,))
-        if self._secret_key not in secret_keys:
-            secret_keys = (self._secret_key, *secret_keys)
-
-        def _matches_any_key(sig: bytes, raw: bytes) -> bool:
-            for key in secret_keys:
-                expected = hmac.new(key, raw, hashlib.sha256).hexdigest().encode("ascii")
-                if hmac.compare_digest(sig, expected):
-                    return True
-            return False
-
-        if raw_payload.startswith(b"HMAC-SERDE:"):
-            parts = raw_payload.split(b":", 2)
-            if len(parts) == 3:
-                sig, raw = parts[1], parts[2]
-                if not _matches_any_key(sig, raw):
-                    CHECKPOINT_PERSIST_ERRORS_TOTAL.labels(
-                        backend="redis", operation="verify"
-                    ).inc()
-                    logger.error(
-                        "Security Alert: Redis checkpoint HMAC-SERDE signature mismatch! "
-                        "Tampered payload rejected (thread/checkpoint unknown)."
-                    )
-                    return None
-                return self._decode_serde_value(json.loads(raw.decode("utf-8")))
-
-        if raw_payload.startswith(b"HMAC-JSON:"):
-            parts = raw_payload.split(b":", 2)
-            if len(parts) == 3:
-                sig = parts[1]
-                raw = parts[2]
-                if not _matches_any_key(sig, raw):
-                    CHECKPOINT_PERSIST_ERRORS_TOTAL.labels(
-                        backend="redis", operation="verify"
-                    ).inc()
-                    logger.error(
-                        "Security Alert: Redis checkpoint HMAC-JSON signature mismatch! "
-                        "Tampered payload rejected (thread/checkpoint unknown)."
-                    )
-                    return None
-                return json.loads(raw.decode("utf-8"))
-
-        if raw_payload.startswith(b"HMAC-SHA256:"):
-            parts = raw_payload.split(b":", 2)
-            if len(parts) == 3:
-                sig = parts[1]
-                raw = parts[2]
-                if not _matches_any_key(sig, raw):
-                    CHECKPOINT_PERSIST_ERRORS_TOTAL.labels(
-                        backend="redis", operation="verify"
-                    ).inc()
-                    logger.error(
-                        "Security Alert: Redis checkpoint HMAC signature mismatch! "
-                        "Tampered payload rejected (thread/checkpoint unknown)."
-                    )
-                    return None
-                return pickle.loads(raw)
-        production_invariants = is_strict_env(self.settings)
-        if getattr(self.settings, "allow_legacy_unsigned_checkpoints", False) and not production_invariants:
-            logger.warning("Loading an unsigned legacy checkpoint; migrate it immediately.")
-            try:
-                return pickle.loads(raw_payload)
-            except Exception as exc:
-                logger.warning("Could not deserialize legacy Redis payload: %s", exc)
-        else:
-            CHECKPOINT_PERSIST_ERRORS_TOTAL.labels(
-                backend="redis", operation="verify"
-            ).inc()
-            logger.error("Security Alert: rejected unsigned Redis checkpoint payload.")
-        return None
+        """Delegate signature verification to the codec module."""
+        return verify_and_deserialize(
+            payload,
+            secret_key=self._secret_key,
+            secret_keys=getattr(self, "_secret_keys", (self._secret_key,)),
+            serde=self.serde,
+            allow_legacy_unsigned=bool(
+                getattr(self.settings, "allow_legacy_unsigned_checkpoints", False)
+            ),
+            strict_env=is_strict_env(self.settings),
+        )
 
     def _checkpoint_payload(
         self,
@@ -607,57 +437,32 @@ class RedisSaver(MemorySaver):
         the async counterpart uses SCAN for large deployments.
         """
         self._assert_tenant_scope(tenant_scope)
-        cleaned_threads = 0
+        cleaned = 0
         if self._redis_client is not None:
             try:
-                from src.agentic.core.redis import iter_redis_keys
-
-                index_pattern = f"{self.key_prefix}:index:{self._namespace()}:*"
-                for idx_key in iter_redis_keys(self._redis_client, index_pattern, count=200):
-                    ttl_left = self._redis_client.ttl(idx_key)
-                    members = self._redis_client.smembers(idx_key)
-                    if not members or ttl_left == -2:
-                        self._redis_client.delete(idx_key)
-                        cleaned_threads += 1
-                    elif ttl_left == -1:
-                        self._redis_client.expire(idx_key, max_idle_seconds)
+                pattern = f"{self.key_prefix}:index:{self._namespace()}:*"
+                cleaned += cleanup_sync_indexes(
+                    self._redis_client, pattern, max_idle_seconds
+                )
             except Exception as e:
                 logger.warning(f"Error during RedisSaver cleanup_inactive_threads: {e}")
-
-        # Also purge any empty in-memory threads
-        for t_id in list(self.storage.keys()):
-            if not self.storage[t_id] or all(not v for v in self.storage[t_id].values()):
-                del self.storage[t_id]
-                cleaned_threads += 1
-        return cleaned_threads
+        return cleaned + purge_empty_local_threads(self.storage)
 
     async def acleanup_inactive_threads(
         self, max_idle_seconds: int = 86400 * 30, tenant_scope: str | None = None
     ) -> int:
         """Asynchronously scan this tenant's indexes; never call Redis KEYS."""
         self._assert_tenant_scope(tenant_scope)
-        cleaned_threads = 0
+        cleaned = 0
         if self._async_redis_client is not None:
             try:
                 pattern = f"{self.key_prefix}:index:{self._namespace()}:*"
-                async for idx_key in self._async_redis_client.scan_iter(match=pattern, count=200):
-                    ttl_left = await self._async_redis_client.ttl(idx_key)
-                    members = await self._async_redis_client.scard(idx_key)
-                    if not members or ttl_left == -2:
-                        await self._async_redis_client.delete(idx_key)
-                        cleaned_threads += 1
-                    elif ttl_left == -1:
-                        await self._async_redis_client.expire(idx_key, max_idle_seconds)
+                cleaned += await cleanup_async_indexes(
+                    self._async_redis_client, pattern, max_idle_seconds
+                )
             except Exception as exc:
                 logger.warning("Error during async Redis checkpoint cleanup: %s", exc)
-
-        for thread_id in list(self.storage.keys()):
-            if not self.storage[thread_id] or all(
-                not namespace for namespace in self.storage[thread_id].values()
-            ):
-                del self.storage[thread_id]
-                cleaned_threads += 1
-        return cleaned_threads
+        return cleaned + purge_empty_local_threads(self.storage)
 
     @staticmethod
     def _latest_checkpoint_id(members: Any) -> str:

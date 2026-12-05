@@ -1,4 +1,4 @@
-.PHONY: install infra-up infra-down serve-vllm serve-llama-chat serve-llama-embed serve-mcp serve-agents dev lint audit test test-prepare eval eval-smoke eval-release eval-deep eval-ragas prr-evidence ingest docker-build load-test db-migrate db-upgrade clean memory-status pre-flight
+.PHONY: install infra-up infra-down serve-vllm serve-llama-chat serve-llama-embed serve-mcp serve-agents dev lint architecture audit test test-prepare eval eval-smoke eval-release eval-deep eval-ragas prr-evidence ingest docker-build load-test db-migrate db-upgrade clean memory-status pre-flight
 
 PYTHON := uv run --no-sync python
 PYTEST := uv run --no-sync pytest
@@ -34,7 +34,10 @@ serve-agents:
 dev:
 	uvicorn src.agentic.api.main:app --host 0.0.0.0 --port 8000 --reload
 
-lint:
+architecture:
+	uv run --no-sync python -m src.agentic.core.architecture_contract
+
+lint: architecture
 	uv run --no-sync ruff check .
 	uv run --no-sync mypy src/ evals/ scripts/
 

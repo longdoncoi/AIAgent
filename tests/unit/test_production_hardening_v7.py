@@ -247,7 +247,7 @@ async def test_rag_server_invalidation_polling_and_fips_md5() -> None:
 
     assert calls == 1
 
-    rag_cache_src = (ROOT / "src" / "agentic" / "cache" / "rag_cache.py").read_text(
+    rag_cache_src = (ROOT / "src" / "agentic" / "cache" / "rag_cache_support.py").read_text(
         encoding="utf-8"
     )
     assert "usedforsecurity=False" in rag_cache_src

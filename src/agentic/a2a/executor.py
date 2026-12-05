@@ -10,41 +10,30 @@ import json
 import logging
 import socket
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator
 from typing import Any, Literal
-from urllib.parse import urlparse
 
 from a2a.server.agent_execution import AgentExecutor, RequestContext
-from a2a.server.apps import A2AStarletteApplication
-from a2a.server.context import ServerCallContext
 from a2a.server.events import EventQueue
-from a2a.server.request_handlers import DefaultRequestHandler
-from a2a.server.tasks import InMemoryTaskStore, TaskStore, TaskUpdater
-from a2a.types import DataPart, InvalidParamsError, Part, Task, TextPart
-from a2a.utils.constants import AGENT_CARD_WELL_KNOWN_PATH
+from a2a.server.tasks import TaskUpdater
+from a2a.types import DataPart, InvalidParamsError, Part, TextPart
 from a2a.utils.errors import ServerError
 from langchain_core.messages import HumanMessage, ToolMessage
-from opentelemetry import trace
+from opentelemetry import trace as trace
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
-from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
-from pydantic import BaseModel, Field, ValidationError
-from sse_starlette.sse import EventSourceResponse
-from starlette.applications import Starlette
-from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
-from starlette.routing import Route
+from pydantic import BaseModel, Field
 
 from src.agentic.a2a.cards import AgentCard
 from src.agentic.a2a.identity import verify_request
-from src.agentic.a2a.tenant import normalize_tenant_id
-from src.agentic.core.config import get_settings, is_strict_env
+from src.agentic.a2a.server import create_a2a_server as create_a2a_server
+from src.agentic.a2a.task_store import RedisTaskStore as RedisTaskStore
+from src.agentic.core.config import get_settings as get_settings
 from src.agentic.core.errors import ToolCallApprovalRequired
 from src.agentic.core.execution_context import (
     ToolExecutionContext,
     reset_tool_execution_context,
     set_tool_execution_context,
 )
-from src.agentic.observability.metrics_auth import authorize_metrics_request
 from src.agentic.rag.tools import preserve_rag_citations
 from src.agentic.safety.guardrails import get_guardrails
 from src.agentic.tools.mcp_client import get_mcp_client_manager
@@ -78,150 +67,6 @@ def _message_has_tool_calls(message: Any) -> bool:
             if inner is not None and _message_has_tool_calls(inner):
                 return True
     return False
-
-
-class RedisTaskStore(TaskStore):
-    """Multi-pod A2A ``TaskStore`` backed by Redis with local in-memory fallback.
-
-    Keys and fallback records are namespaced by the caller's tenant. The tenant
-    is carried on the authenticated request as ``X-Tenant-ID`` and exposed via
-    ``ServerCallContext.state["headers"]``. Missing tenant context fails closed
-    in staging/production instead of falling back to a global namespace.
-    """
-
-    _UNSCOPED = "__unscoped__"
-
-    def __init__(
-        self,
-        *,
-        key_prefix: str = "agentic:a2a:task",
-        ttl_seconds: int = 86400,
-    ) -> None:
-        self._key_prefix = key_prefix
-        self._ttl_seconds = ttl_seconds
-        self._fallback = InMemoryTaskStore()
-
-    @staticmethod
-    def _tenant_from_context(context: ServerCallContext | None) -> str:
-        if context is None:
-            return ""
-        state = getattr(context, "state", None)
-        if not isinstance(state, dict):
-            return ""
-        direct = normalize_tenant_id(state.get("tenant_id"))
-        if direct:
-            return direct
-        headers = state.get("headers")
-        if isinstance(headers, dict):
-            for key, value in headers.items():
-                if str(key).lower() == "x-tenant-id":
-                    return normalize_tenant_id(value)
-        return ""
-
-    def _tenant(self, context: ServerCallContext | None) -> str | None:
-        tenant = self._tenant_from_context(context)
-        if tenant:
-            return tenant
-        if is_strict_env(get_settings()):
-            logger.error(
-                "A2A task store called without tenant context; refusing unscoped access."
-            )
-            return None
-        return self._UNSCOPED
-
-    def _redis_key(self, task_id: str, tenant_id: str) -> str:
-        return f"{self._key_prefix}:tenant:{tenant_id}:{task_id}"
-
-    @staticmethod
-    def _fallback_id(task_id: str, tenant_id: str) -> str:
-        return f"{tenant_id}:{task_id}"
-
-    @staticmethod
-    def _client() -> Any | None:
-        settings = get_settings()
-        target_url = settings.redis_state_url or settings.redis_url
-        if not target_url:
-            return None
-        try:
-            from src.agentic.core.redis import get_async_redis_client
-
-            return get_async_redis_client(target_url, decode_responses=True)
-        except Exception:
-            return None
-
-    async def save(self, task: Task, context: ServerCallContext | None = None) -> None:
-        tenant_id = self._tenant(context)
-        if tenant_id is None:
-            return
-        metadata = dict(task.metadata or {})
-        existing_tenant = str(metadata.get("tenant_id") or "")
-        if existing_tenant and existing_tenant != tenant_id:
-            logger.error(
-                "Refusing to persist A2A task '%s' across tenants (%s -> %s).",
-                task.id,
-                existing_tenant,
-                tenant_id,
-            )
-            return
-        metadata["tenant_id"] = tenant_id
-        stored_task = task.model_copy(update={"metadata": metadata})
-        await self._fallback.save(
-            stored_task.model_copy(update={"id": self._fallback_id(task.id, tenant_id)}),
-            context,
-        )
-        client = self._client()
-        if client is not None:
-            try:
-                await client.set(
-                    self._redis_key(task.id, tenant_id),
-                    stored_task.model_dump_json(),
-                    ex=self._ttl_seconds,
-                )
-            except Exception as exc:
-                logger.warning("RedisTaskStore save failed for '%s': %s", task.id, exc)
-
-    async def get(self, task_id: str, context: ServerCallContext | None = None) -> Task | None:
-        tenant_id = self._tenant(context)
-        if tenant_id is None:
-            return None
-        client = self._client()
-        if client is not None:
-            try:
-                raw = await client.get(self._redis_key(task_id, tenant_id))
-                if raw:
-                    if isinstance(raw, bytes):
-                        raw = raw.decode("utf-8")
-                    task = Task.model_validate_json(raw)
-                    stored_tenant = str((task.metadata or {}).get("tenant_id") or "")
-                    if stored_tenant and stored_tenant != tenant_id:
-                        logger.error(
-                            "Refusing cross-tenant A2A task read for '%s'.", task_id
-                        )
-                        return None
-                    return task
-            except Exception as exc:
-                logger.warning("RedisTaskStore get failed for '%s': %s", task_id, exc)
-        fallback = await self._fallback.get(
-            self._fallback_id(task_id, tenant_id), context
-        )
-        if fallback is not None and fallback.id != task_id:
-            return fallback.model_copy(update={"id": task_id})
-        return fallback
-
-    async def delete(self, task_id: str, context: ServerCallContext | None = None) -> None:
-        tenant_id = self._tenant(context)
-        if tenant_id is None:
-            return
-        await self._fallback.delete(self._fallback_id(task_id, tenant_id), context)
-        client = self._client()
-        if client is not None:
-            try:
-                await client.delete(self._redis_key(task_id, tenant_id))
-                if tenant_id == self._UNSCOPED:
-                    # Remove pre-migration flat keys in non-strict environments.
-                    await client.delete(f"{self._key_prefix}:{task_id}")
-            except Exception as exc:
-                logger.warning("RedisTaskStore delete failed for '%s': %s", task_id, exc)
 
 
 class A2ATaskPayload(BaseModel):
@@ -909,168 +754,3 @@ def _tcp_reachable(host: str, port: int, timeout: float = 0.3) -> bool:
             return True
     except OSError:
         return False
-
-
-def create_a2a_server(
-    card: AgentCard,
-    graph: Any,
-    readiness_check: Callable[[], Awaitable[tuple[bool, dict[str, str]]]] | None = None,
-    lifespan: Any | None = None,
-    task_store: TaskStore | None = None,
-) -> Starlette:
-    """Build an official ``A2AStarletteApplication`` server backed by ``DefaultRequestHandler``."""
-    executor = A2AAgentExecutor(card=card, graph=graph)
-    settings = get_settings()
-    if task_store is not None:
-        effective_task_store = task_store
-    elif settings.environment != "test" and (settings.redis_state_url or settings.redis_url):
-        effective_task_store = RedisTaskStore()
-    else:
-        effective_task_store = InMemoryTaskStore()
-    request_handler = DefaultRequestHandler(
-        agent_executor=executor,
-        task_store=effective_task_store,
-    )
-    a2a_app = A2AStarletteApplication(
-        agent_card=card,
-        http_handler=request_handler,
-    )
-    app = a2a_app.build(
-        agent_card_url=AGENT_CARD_WELL_KNOWN_PATH,
-        rpc_url="/a2a",
-        lifespan=lifespan,
-    )
-    app.state.a2a_app = a2a_app
-    app.state.a2a_handler = request_handler
-    app.state.a2a_executor = executor
-    app.state.task_store = effective_task_store
-
-    async def health(_request: Request) -> JSONResponse:
-        return JSONResponse({"status": "ok", "agent": card.name})
-
-    async def ready(_request: Request) -> Response:
-        """Readiness probe verifying downstream agent dependencies."""
-        settings = get_settings()
-        checks: dict[str, str] = {}
-        is_ready = True
-        if settings.require_model_gateway_ready:
-            parsed = urlparse(settings.litellm_base_url)
-            gw_ok = await asyncio.to_thread(
-                _tcp_reachable,
-                parsed.hostname or "localhost",
-                parsed.port or (443 if parsed.scheme == "https" else 80),
-            )
-            checks["model_gateway"] = "ok" if gw_ok else "offline"
-            if not gw_ok:
-                is_ready = False
-        if readiness_check is not None:
-            dep_ok, dep_checks = await readiness_check()
-            checks.update(dep_checks)
-            if not dep_ok:
-                is_ready = False
-        return JSONResponse(
-            status_code=200 if is_ready else 503,
-            content={
-                "status": "ready" if is_ready else "unhealthy",
-                "agent": card.name,
-                "checks": checks,
-            },
-        )
-
-    async def metrics(request: Request) -> Response:
-        """Expose the process registry scraped by the agent ServiceMonitor."""
-        decision = authorize_metrics_request(
-            request.headers.get("authorization"), get_settings()
-        )
-        if not decision.allowed:
-            return JSONResponse(
-                status_code=decision.status_code,
-                content={"detail": decision.detail},
-                headers=decision.headers,
-            )
-        return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
-
-    def _validate_target(target_agent: str) -> JSONResponse | None:
-        if target_agent != card.name and target_agent != card.name.replace("_agent", ""):
-            return JSONResponse(
-                status_code=400,
-                content={
-                    "detail": f"Target agent mismatch: expected '{card.name}', got '{target_agent}'"
-                },
-            )
-        return None
-
-    async def run_task(raw_request: Request) -> Response:
-        """Compatibility REST task endpoint delegating to the A2A executor."""
-        try:
-            body = await raw_request.json()
-            task_req = A2ATaskRequest.model_validate(body)
-        except ValidationError as exc:
-            return JSONResponse(status_code=422, content={"detail": json.loads(exc.json())})
-        except Exception:
-            return JSONResponse(status_code=400, content={"detail": "Invalid JSON payload."})
-
-        mismatch = _validate_target(task_req.target_agent)
-        if mismatch is not None:
-            return mismatch
-
-        tracer = trace.get_tracer("agentic-a2a")
-        extracted_context = TraceContextTextMapPropagator().extract(carrier=raw_request.headers)
-        with tracer.start_as_current_span(
-            f"a2a.agent.{card.name}", context=extracted_context
-        ) as span:
-            span.set_attribute("a2a.caller", task_req.caller)
-            span.set_attribute("a2a.task_id", task_req.task_id)
-            resp = await executor.execute(task_req)
-            assert resp is not None
-            return JSONResponse(resp.model_dump(mode="json"))
-
-    async def run_task_stream(raw_request: Request) -> Response:
-        """Compatibility SSE streaming endpoint delegating to the A2A executor."""
-        try:
-            body = await raw_request.json()
-            task_req = A2ATaskRequest.model_validate(body)
-        except ValidationError as exc:
-            return JSONResponse(status_code=422, content={"detail": json.loads(exc.json())})
-        except Exception:
-            return JSONResponse(status_code=400, content={"detail": "Invalid JSON payload."})
-
-        mismatch = _validate_target(task_req.target_agent)
-        if mismatch is not None:
-            return mismatch
-
-        tracer = trace.get_tracer("agentic-a2a")
-        extracted_context = TraceContextTextMapPropagator().extract(carrier=raw_request.headers)
-
-        async def _stream_generator() -> AsyncIterator[dict[str, str]]:
-            with tracer.start_as_current_span(
-                f"a2a.agent.{card.name}.stream", context=extracted_context
-            ) as span:
-                span.set_attribute("a2a.caller", task_req.caller)
-                span.set_attribute("a2a.task_id", task_req.task_id)
-                span.set_attribute("a2a.stream", True)
-                async for ev in executor.execute_stream(task_req):
-                    yield {
-                        "event": str(ev.get("event", "message")),
-                        "data": json.dumps(ev, ensure_ascii=False),
-                    }
-
-        return EventSourceResponse(_stream_generator())
-
-    sdk_extra_routes = [
-        route
-        for route in a2a_app.routes(agent_card_url="/a2a/card", rpc_url="/")
-        if getattr(route, "path", None) in {"/", "/a2a/card"}
-    ]
-    app.routes.extend(
-        [
-            *sdk_extra_routes,
-            Route("/health", health, methods=["GET"], name="health"),
-            Route("/ready", ready, methods=["GET"], name="ready"),
-            Route("/metrics", metrics, methods=["GET"], name="metrics"),
-            Route("/a2a/tasks", run_task, methods=["POST"], name="a2a_tasks"),
-            Route("/a2a/tasks/stream", run_task_stream, methods=["POST"], name="a2a_tasks_stream"),
-        ]
-    )
-    app.add_middleware(_A2AServiceAuthMiddleware)
-    return app

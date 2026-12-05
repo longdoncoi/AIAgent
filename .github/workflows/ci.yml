@@ -71,6 +71,9 @@ jobs:
       - name: Type Check (mypy)
         run: uv run --no-sync mypy src/ evals/ scripts/
 
+      - name: Architecture Contract (layering, core isolation, cycles)
+        run: uv run --no-sync python -m src.agentic.core.architecture_contract
+
       - name: Static Security Scan (bandit High-Severity Gate)
         run: uv run --no-sync bandit -r src/ -lll -q
 

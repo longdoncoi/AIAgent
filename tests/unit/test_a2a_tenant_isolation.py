@@ -87,7 +87,7 @@ async def test_task_store_rejects_cross_tenant_metadata_and_missing_tenant() -> 
         assert await store.get("spoofed", _context("tenant-a")) is None
 
         # Strict environments fail closed when the caller omits tenant context.
-        with patch("src.agentic.a2a.executor.is_strict_env", return_value=True):
+        with patch("src.agentic.a2a.task_store.is_strict_env", return_value=True):
             await store.save(_task("no-tenant", "tenant-a", "A"))
             assert kv == {}
             assert await store.get("no-tenant", None) is None
@@ -191,12 +191,12 @@ async def test_task_store_tenant_parsing_and_client_resolution() -> None:
     )
 
     with patch(
-        "src.agentic.a2a.executor.get_settings",
+        "src.agentic.a2a.task_store.get_settings",
         return_value=SimpleNamespace(redis_url="", redis_state_url=""),
     ):
         assert store._client() is None
     with patch(
-        "src.agentic.a2a.executor.get_settings",
+        "src.agentic.a2a.task_store.get_settings",
         return_value=SimpleNamespace(redis_url="redis://cache", redis_state_url=""),
     ), patch(
         "src.agentic.core.redis.get_async_redis_client",
@@ -212,7 +212,7 @@ async def test_task_store_tenant_parsing_and_client_resolution() -> None:
             ("delete", ("agentic:a2a:task:tenant:tenant-a:task-1",), {})
         ]
 
-        with patch("src.agentic.a2a.executor.is_strict_env", return_value=False):
+        with patch("src.agentic.a2a.task_store.is_strict_env", return_value=False):
             await store.delete("task-2", None)
         assert redis.calls[-2:] == [
             ("delete", ("agentic:a2a:task:tenant:__unscoped__:task-2",), {}),
@@ -256,7 +256,7 @@ async def test_task_store_redis_branches_and_fallback_rewrite() -> None:
 @pytest.mark.asyncio
 async def test_task_store_strict_missing_tenant_blocks_every_operation() -> None:
     store = RedisTaskStore()
-    with patch("src.agentic.a2a.executor.is_strict_env", return_value=True):
+    with patch("src.agentic.a2a.task_store.is_strict_env", return_value=True):
         await store.save(_task("t", "tenant-a", "A"), None)
         assert await store.get("t", None) is None
         await store.delete("t", None)

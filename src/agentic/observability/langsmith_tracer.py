@@ -7,8 +7,8 @@ from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from typing import Any, Literal, cast
 
-from src.agentic.cache.redaction import redact_pii
 from src.agentic.core.config import Settings, get_settings
+from src.agentic.core.redaction import redact_pii
 
 RunType = Literal["tool", "chain", "llm", "retriever", "embedding", "prompt", "parser"]
 
