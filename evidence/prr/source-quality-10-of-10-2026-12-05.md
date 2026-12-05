@@ -13,6 +13,7 @@ not replace Release Board evidence.
 | Coverage | `scripts/check_coverage_thresholds.py coverage.json` | PASS — line **93.43%**, branch **84.55%**, core line **98.64%**; all critical floors PASS |
 | Architecture contract | `uv run --no-sync python -m src.agentic.core.architecture_contract` | PASS — no unapproved layer edge, no cycle, `core` has no outward imports |
 | Debt ratchet | `pytest tests/unit/test_quality_budgets.py` | PASS |
+| PRR evidence | `make prr-evidence` | PASS — all 10 checks at `288bb34`; verdict `AUTO-EVIDENCE PENDING REVIEW BOARD` |
 
 ## Structural changes
 
