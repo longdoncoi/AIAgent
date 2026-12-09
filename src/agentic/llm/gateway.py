@@ -1,0 +1,801 @@
+"""Model Gateway resolving model aliases to the LiteLLM Proxy over OpenAI-compatible HTTP.
+
+This module uses ``langchain_openai.ChatOpenAI`` (subclassed as
+:class:`_PromptCachedChatOpenAI`) pointed at ``settings.litellm_base_url``
+(e.g. ``http://localhost:4000/v1``) rather than importing or calling the
+``litellm`` Python SDK directly. All traffic—including circuit-breaker
+fallback—flows through the standalone LiteLLM Proxy router configured in
+``configs/litellm_config.yaml``.
+
+The gateway deliberately does NOT inspect, reorder, or strip messages: system
+prompts (including the planner's) must survive regardless of whether
+``enable_kv_cache_prefix_optimization`` is on or off. KV-cache handling is
+limited to HTTP headers set by :func:`get_kv_cache_headers`.
+
+Callers that use LangGraph ``astream_events`` must request ``streaming=True``
+here (the gateway does not guess streaming intent).
+"""
+
+import asyncio
+import logging
+import threading
+import time
+from typing import Any
+
+import httpx
+import yaml
+from langchain_core.callbacks import AsyncCallbackHandler
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import AIMessage, BaseMessage
+from langchain_core.outputs import LLMResult
+from langchain_openai import ChatOpenAI
+from pydantic import PrivateAttr, SecretStr
+
+from src.agentic.cache.kv_cache import get_kv_cache_headers
+from src.agentic.cache.prompt_cache import get_prompt_cache
+from src.agentic.core.config import Settings, get_settings, is_strict_env
+from src.agentic.core.execution_context import cost_allocation_tags, get_tool_execution_context
+from src.agentic.core.retry_budget import get_retry_budget
+from src.agentic.observability.metrics import (
+    COST_ALLOCATION_TOTAL,
+    MODEL_PROXY_FALLBACK_TOTAL,
+    TOKEN_COST_TOTAL,
+    TOKENS_TOTAL,
+    bound_metric_label,
+)
+
+logger = logging.getLogger(__name__)
+
+# Fallback alias configured in configs/litellm_config.yaml. It must be routed
+# through LiteLLM (same base_url/api_key as every other alias) -- bypassing the
+# router with a direct llama.cpp URL was the original credential/alias bug.
+_FALLBACK_ALIAS = "llama-chat-backup"
+
+# Indicative, self-hosted-equivalent USD price per 1K tokens: (prompt, completion).
+# Hardcoded on purpose so cost is always observable; these are NOT billing-grade
+# tariffs and should be replaced by real provider pricing when metering exists.
+_PRICE_PER_1K_USD: dict[str, tuple[float, float]] = {
+    "reasoning-llm": (0.012, 0.024),  # ~72B reasoning class
+    "fast-llm": (0.002, 0.004),  # ~14B chat class
+    "coding-llm": (0.006, 0.012),  # ~32B coder class
+    "llama-chat-backup": (0.002, 0.004),  # CPU/llama.cpp backup
+    "other": (0.005, 0.010),  # bounded default for unknown custom aliases
+}
+
+
+def _bounded_alias(alias: str) -> str:
+    """Keep metric label cardinality bounded: map unknown aliases to 'other'."""
+    return alias if alias in _PRICE_PER_1K_USD else "other"
+
+
+def _record_cost(alias: str, prompt_tokens: int, completion_tokens: int) -> None:
+    """Record estimated cost after a call/stream using the alias price map."""
+    bounded = _bounded_alias(alias)
+    prompt_price, completion_price = _PRICE_PER_1K_USD[bounded]
+    if prompt_tokens:
+        TOKEN_COST_TOTAL.labels(model_alias=bounded, token_type="prompt").inc(
+            prompt_tokens / 1000.0 * prompt_price
+        )
+    if completion_tokens:
+        TOKEN_COST_TOTAL.labels(model_alias=bounded, token_type="completion").inc(
+            completion_tokens / 1000.0 * completion_price
+        )
+    tags = cost_allocation_tags(str(get_settings().environment))
+    total_cost = (
+        prompt_tokens / 1000.0 * prompt_price + completion_tokens / 1000.0 * completion_price
+    )
+    COST_ALLOCATION_TOTAL.labels(
+        client_id=bound_metric_label("client_id", tags["client_id"]),
+        department=bound_metric_label("department", tags["department"]),
+        env=tags["env"],
+    ).inc(total_cost)
+
+
+def _validate_fallback_alias(settings: Settings, failed_alias: str) -> str:
+    """Return a valid LiteLLM-router fallback alias, or raise with a clear error.
+
+    A fallback is only usable when it is defined in the LiteLLM config with an
+    api_base and api_key. Otherwise we refuse to fall back rather than silently
+    talk to a direct endpoint with the wrong credentials/alias.
+    """
+    config_path = settings.litellm_config_path
+    try:
+        with open(config_path, encoding="utf-8") as handle:
+            config = yaml.safe_load(handle) or {}
+    except (OSError, yaml.YAMLError) as exc:
+        raise RuntimeError(
+            f"Circuit breaker is OPEN for '{failed_alias}' but the LiteLLM config "
+            f"at {config_path} could not be read ({exc}); refusing to fall back."
+        ) from exc
+
+    entries = config.get("model_list", []) if isinstance(config, dict) else []
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("model_name") != _FALLBACK_ALIAS:
+            continue
+        params = entry.get("litellm_params")
+        if (
+            isinstance(params, dict)
+            and params.get("api_base")
+            and params.get("api_key")
+        ):
+            return _FALLBACK_ALIAS
+    raise RuntimeError(
+        f"Circuit breaker is OPEN for '{failed_alias}' but no valid fallback alias "
+        f"'{_FALLBACK_ALIAS}' is configured in {config_path}; refusing to bypass "
+        "the LiteLLM router with mismatched credentials."
+    )
+
+
+class _AwaitableNone:
+    """Helper enabling callback methods to be called synchronously or awaited."""
+
+    def __await__(self) -> Any:
+        async def _noop() -> None:
+            pass
+
+        return _noop().__await__()
+
+
+_http_client_lock = threading.Lock()
+_sync_http_client: httpx.Client | None = None
+_async_http_clients_by_loop: dict[int, tuple[Any, httpx.AsyncClient]] = {}
+
+
+def _get_sync_http_client() -> httpx.Client:
+    """Return a shared synchronous httpx Client for LLM Gateway calls."""
+    global _sync_http_client
+    with _http_client_lock:
+        if _sync_http_client is None or _sync_http_client.is_closed:
+            _sync_http_client = httpx.Client(
+                limits=httpx.Limits(
+                    max_keepalive_connections=50,
+                    max_connections=get_settings().llm_http_max_connections,
+                    keepalive_expiry=30.0,
+                ),
+            )
+        return _sync_http_client
+
+
+def _get_async_http_client() -> httpx.AsyncClient | None:
+    """Return a loop-scoped pooled httpx AsyncClient when running inside an event loop."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    loop_id = id(loop)
+    with _http_client_lock:
+        stale = [
+            lid
+            for lid, (stored_loop, _cli) in _async_http_clients_by_loop.items()
+            if stored_loop.is_closed()
+        ]
+        for lid in stale:
+            _async_http_clients_by_loop.pop(lid, None)
+
+        entry = _async_http_clients_by_loop.get(loop_id)
+        if entry is None or entry[0] is not loop or entry[1].is_closed:
+            client = httpx.AsyncClient(
+                limits=httpx.Limits(
+                    max_keepalive_connections=50,
+                    max_connections=get_settings().llm_http_max_connections,
+                    keepalive_expiry=30.0,
+                ),
+            )
+            _async_http_clients_by_loop[loop_id] = (loop, client)
+            return client
+        return entry[1]
+
+
+async def aclose_llm_clients() -> None:
+    """Gracefully close pooled HTTP clients used by LLM Gateway instances."""
+    global _sync_http_client
+    with _http_client_lock:
+        sync_cli = _sync_http_client
+        _sync_http_client = None
+        async_to_close = list(_async_http_clients_by_loop.values())
+        _async_http_clients_by_loop.clear()
+
+    if sync_cli is not None and not sync_cli.is_closed:
+        sync_cli.close()
+    for loop_ref, async_cli in async_to_close:
+        if not async_cli.is_closed and not loop_ref.is_closed():
+            await async_cli.aclose()
+
+
+def _merge_runtime_spend_metadata(extra_body: Any) -> dict[str, Any]:
+    """Attach live per-request ``spend_logs_metadata`` from the active execution context."""
+    body = dict(extra_body) if isinstance(extra_body, dict) else {}
+    meta = dict(body.get("metadata") or {}) if isinstance(body.get("metadata"), dict) else {}
+    existing_spend = (
+        dict(meta.get("spend_logs_metadata") or {})
+        if isinstance(meta.get("spend_logs_metadata"), dict)
+        else {}
+    )
+    allocation = cost_allocation_tags(str(get_settings().environment))
+    protected = {
+        "client_id": allocation["client_id"],
+        "department": allocation["department"],
+        "environment": allocation["env"],
+        "agent": allocation["agent"],
+    }
+    meta["spend_logs_metadata"] = {**existing_spend, **protected}
+    body["metadata"] = meta
+    return body
+
+
+class _PromptCachedChatOpenAI(ChatOpenAI):
+    """ChatOpenAI with exact-match prompt caching on invoke/ainvoke.
+
+    Cache namespace is alias + temperature + SHA-256 of the FULL message list,
+    plus the request owner/tenant id when available, so tenant-specific prompts
+    never collide and raw prompt text is never persisted (only the hash key and
+    the response text). Streaming calls and tool/structured-output calls bypass
+    the cache entirely, so the streaming path pays no cache overhead.
+    """
+
+    _cache_alias: str = PrivateAttr(default="")
+    _cache_enabled: bool = PrivateAttr(default=True)
+    _breaker_probe_alias: str | None = PrivateAttr(default=None)
+
+    def _apply_runtime_breaker(self, kwargs: dict[str, Any]) -> dict[str, Any]:
+        """Re-evaluate fallback on every call, including singleton-bound agents."""
+        # ``get_llm`` already made the breaker decision for a HALF_OPEN probe.
+        # Calling should_fallback() again here would observe the probe as busy
+        # and route the very probe request to the fallback model.
+        if self._breaker_probe_alias is not None:
+            return kwargs
+        if (
+            self._cache_alias
+            and self._cache_alias != _FALLBACK_ALIAS
+            and _circuit_breaker.should_fallback(self._cache_alias)
+            and kwargs.get("model") != _FALLBACK_ALIAS
+        ):
+            updated = dict(kwargs)
+            updated["model"] = _validate_fallback_alias(get_settings(), self._cache_alias)
+            return updated
+        return kwargs
+
+    async def _apply_runtime_breaker_async(self, kwargs: dict[str, Any]) -> dict[str, Any]:
+        """Async counterpart that keeps fallback YAML reads off the event loop."""
+        if (
+            self._breaker_probe_alias is None
+            and self._cache_alias
+            and self._cache_alias != _FALLBACK_ALIAS
+            and _circuit_breaker.should_fallback(self._cache_alias)
+            and kwargs.get("model") != _FALLBACK_ALIAS
+        ):
+            updated = dict(kwargs)
+            updated["model"] = await asyncio.to_thread(
+                _validate_fallback_alias, get_settings(), self._cache_alias
+            )
+            return updated
+        return kwargs
+
+    def _cache_messages(self, input: Any) -> list[Any] | None:
+        """Build the message list used for the cache-key hash (never sent to the model)."""
+        if isinstance(input, str):
+            messages: list[Any] = [input]
+        elif isinstance(input, (list, tuple)):
+            messages = list(input)
+        elif hasattr(input, "to_messages"):
+            messages = list(input.to_messages())
+        else:
+            return None
+        settings = get_settings()
+        strict = is_strict_env(settings)
+        context = get_tool_execution_context()
+        if context is None:
+            # An unscoped request has no safe cache namespace. Outside strict
+            # environments keep the historical unscoped behaviour for tests and
+            # local tooling; staging/production must never share cached prompts.
+            return None if strict else messages
+        tenant_id = str(context.tenant_id or "").strip()
+        owner_id = str(context.owner_id or "").strip()
+        if strict and not tenant_id:
+            return None
+        if not tenant_id and not owner_id:
+            return None if strict else messages
+        # Include both identifiers: tenant prevents cross-org collisions and
+        # owner keeps one user's prompts from being replayed to a colleague.
+        messages.append(
+            {
+                "role": "system",
+                "content": f"tenant_scope:tenant={tenant_id or '-'};owner={owner_id or '-'}",
+            }
+        )
+        return messages
+
+    def _get_request_payload(
+        self,
+        input_: Any,
+        *,
+        stop: list[str] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        payload = super()._get_request_payload(input_, stop=stop, **kwargs)
+        payload["extra_body"] = _merge_runtime_spend_metadata(payload.get("extra_body"))
+        return payload
+
+    def _should_use_cache(self, kwargs: dict[str, Any]) -> bool:
+        if not self._cache_enabled or self.streaming or kwargs or self._breaker_probe_alias:
+            return False
+        return not (self.temperature is not None and self.temperature > 0.7)
+
+    def invoke(self, input: Any, config: Any = None, **kwargs: Any) -> Any:
+        if not self._should_use_cache(kwargs):
+            kwargs = self._apply_runtime_breaker(kwargs)
+            return super().invoke(input, config=config, **kwargs)
+        messages = self._cache_messages(input)
+        if messages is None:
+            kwargs = self._apply_runtime_breaker(kwargs)
+            return super().invoke(input, config=config, **kwargs)
+
+        cache = get_prompt_cache()
+        temperature = float(self.temperature or 0.0)
+        cached = cache.get_response(self._cache_alias, messages, temperature)
+        if cached is not None:
+            return AIMessage(content=cached)
+        kwargs = self._apply_runtime_breaker(kwargs)
+        response = super().invoke(input, config=config, **kwargs)
+        if isinstance(response, AIMessage) and isinstance(response.content, str):
+            cache.set_response(self._cache_alias, messages, temperature, response.content)
+        return response
+
+    async def ainvoke(self, input: Any, config: Any = None, **kwargs: Any) -> Any:
+        if not self._should_use_cache(kwargs):
+            kwargs = await self._apply_runtime_breaker_async(kwargs)
+            return await super().ainvoke(input, config=config, **kwargs)
+        messages = self._cache_messages(input)
+        if messages is None:
+            kwargs = await self._apply_runtime_breaker_async(kwargs)
+            return await super().ainvoke(input, config=config, **kwargs)
+
+        cache = get_prompt_cache()
+        temperature = float(self.temperature or 0.0)
+        cached = await asyncio.to_thread(
+            cache.get_response, self._cache_alias, messages, temperature
+        )
+        if cached is not None:
+            return AIMessage(content=cached)
+        kwargs = await self._apply_runtime_breaker_async(kwargs)
+        response = await super().ainvoke(input, config=config, **kwargs)
+        if isinstance(response, AIMessage) and isinstance(response.content, str):
+            await asyncio.to_thread(
+                cache.set_response, self._cache_alias, messages, temperature, response.content
+            )
+        return response
+
+
+class TokenMetricsCallbackHandler(AsyncCallbackHandler):
+    """Tracks tokens and estimated cost per model alias into Prometheus metrics.
+
+    Supports sync invoke, async ainvoke and streamed calls. Providers that do
+    not return token usage (common for streaming) are estimated from character
+    counts (~4 chars/token) so cost is still observable.
+    """
+
+    def __init__(self, model_alias: str) -> None:
+        super().__init__()
+        self.model_alias = model_alias
+        self._bounded_alias = _bounded_alias(model_alias)
+        # Per-run counters: model instances are shared across concurrent requests.
+        self._prompt_chars_by_run: dict[str, int] = {}
+        self._completion_chars_by_run: dict[str, int] = {}
+        self._lock = threading.Lock()
+        self._prompt_chars = 0
+        self._completion_chars = 0
+
+    def _consume_chars(self, run_id: str | None) -> tuple[int, int]:
+        key = str(run_id or "default")
+        with self._lock:
+            prompt = self._prompt_chars_by_run.pop(key, 0)
+            completion = self._completion_chars_by_run.pop(key, 0)
+        return prompt, completion
+
+    @staticmethod
+    def _extract_observed_model(response: LLMResult) -> str:
+        """Inspect LLMResult metadata for the backend model name returned by LiteLLM."""
+        if response.llm_output:
+            model_name = response.llm_output.get("model_name") or response.llm_output.get("model")
+            if model_name:
+                return str(model_name).strip()
+        for gen_list in response.generations or []:
+            for gen in gen_list:
+                info = getattr(gen, "generation_info", None) or {}
+                if isinstance(info, dict) and (info.get("model_name") or info.get("model")):
+                    return str(info.get("model_name") or info.get("model")).strip()
+                msg = getattr(gen, "message", None)
+                meta = getattr(msg, "response_metadata", None) if msg is not None else None
+                if isinstance(meta, dict) and (meta.get("model_name") or meta.get("model")):
+                    return str(meta.get("model_name") or meta.get("model")).strip()
+        return ""
+
+    @staticmethod
+    def _is_proxy_fallback(requested_alias: str, observed_model: str) -> bool:
+        """Return True if LiteLLM silently served a backup/downgraded model for an alias."""
+        if not observed_model or requested_alias == _FALLBACK_ALIAS:
+            return False
+        obs = observed_model.strip().lower()
+        if any(tok in obs for tok in (_FALLBACK_ALIAS, "llama-server", "llama-chat-backup")):
+            return True
+        return bool(requested_alias in {"reasoning-llm", "coding-llm"} and any(tok in obs for tok in ("fast-llm", "qwen2.5-14b", "14b-instruct")))
+
+    def _record_success(self, response: LLMResult, run_id: str | None = None) -> None:
+        observed_model = self._extract_observed_model(response)
+        if self._is_proxy_fallback(self.model_alias, observed_model):
+            bounded_obs = observed_model[:64]
+            MODEL_PROXY_FALLBACK_TOTAL.labels(
+                requested_alias=self._bounded_alias,
+                observed_model=bounded_obs,
+            ).inc()
+            # A fallback response is not fresh evidence that the primary is
+            # still failing. When the breaker already routed this call to the
+            # backup, recording another failure would keep refreshing
+            # ``last_failure_time`` under continuous traffic and permanently
+            # latch the breaker in OPEN. Only a CLOSED alias (LiteLLM's own
+            # server-side fallback) counts as a new failure.
+            if _circuit_breaker.current_state(self.model_alias) == "CLOSED":
+                _circuit_breaker.record_failure(self.model_alias)
+            logger.warning(
+                "LiteLLM server-side fallback detected: requested_alias='%s' served by '%s'.",
+                self.model_alias,
+                bounded_obs,
+            )
+        else:
+            _circuit_breaker.record_success(self.model_alias)
+        usage: dict[str, Any] = {}
+        if response.llm_output and "token_usage" in response.llm_output:
+            raw_usage = response.llm_output["token_usage"]
+            if isinstance(raw_usage, dict):
+                usage = raw_usage
+        prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
+        completion_tokens = int(usage.get("completion_tokens", 0) or 0)
+        run_prompt, run_completion = self._consume_chars(run_id)
+        if not prompt_tokens:
+            prompt_tokens = run_prompt // 4
+        if not completion_tokens:
+            completion_tokens = run_completion // 4
+
+        if prompt_tokens:
+            TOKENS_TOTAL.labels(model_alias=self._bounded_alias, token_type="prompt").inc(
+                prompt_tokens
+            )
+        if completion_tokens:
+            TOKENS_TOTAL.labels(model_alias=self._bounded_alias, token_type="completion").inc(
+                completion_tokens
+            )
+        _record_cost(self.model_alias, prompt_tokens, completion_tokens)
+
+    def _record_error(self, error: BaseException) -> None:
+        """Trip the shared breaker from real provider failures (5xx/connection), ignoring 4xx client errors."""
+        status = getattr(error, "status_code", None) or getattr(error, "http_status", None)
+        client_error = status in {400, 401, 403, 404, 409, 422, 429}
+        class_name = type(error).__name__.lower()
+        if not client_error and any(
+            m in class_name for m in ("badrequest", "notfound", "permission", "unauthorized", "validation")
+        ):
+            client_error = True
+        if client_error:
+            logger.debug("Client error on alias '%s'; not tripping breaker: %s", self.model_alias, type(error).__name__)
+            return
+        _circuit_breaker.record_failure(self.model_alias)
+        logger.warning(
+            "Model request failed for alias '%s': %s", self.model_alias, type(error).__name__
+        )
+
+    def on_llm_start(self, serialized: dict[str, Any], prompts: list[str], **kwargs: Any) -> Any:
+        key = str(kwargs.get("run_id") or "default")
+        with self._lock:
+            self._prompt_chars_by_run[key] = sum(len(prompt) for prompt in prompts)
+            self._completion_chars_by_run[key] = 0
+        return _AwaitableNone()
+
+    def on_chat_model_start(
+        self,
+        serialized: dict[str, Any],
+        messages: list[list[BaseMessage]],
+        **kwargs: Any,
+    ) -> Any:
+        key = str(kwargs.get("run_id") or "default")
+        with self._lock:
+            self._prompt_chars_by_run[key] = sum(
+                len(str(message.content)) for batch in messages for message in batch
+            )
+            self._completion_chars_by_run[key] = 0
+        return _AwaitableNone()
+
+    def on_llm_new_token(
+        self,
+        token: str | list[str | dict[str, Any]],
+        *,
+        chunk: Any = None,
+        run_id: Any = None,
+        parent_run_id: Any = None,
+        tags: list[str] | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        # Signature matches AsyncCallbackHandler/LLMManagerMixin; token may be
+        # a structured list for some providers.
+        key = str(run_id or "default")
+        with self._lock:
+            self._completion_chars_by_run[key] = (
+                self._completion_chars_by_run.get(key, 0)
+                + (len(token) if isinstance(token, str) else len(str(token)))
+            )
+        return _AwaitableNone()
+
+    def on_llm_end(self, response: LLMResult, **kwargs: Any) -> Any:
+        self._record_success(response, kwargs.get("run_id"))
+        return _AwaitableNone()
+
+    def on_llm_error(self, error: BaseException, **kwargs: Any) -> Any:
+        # Error callbacks do not receive on_llm_end; release per-run buffers
+        # or a long-lived shared model accumulates one entry per failed call.
+        self._consume_chars(kwargs.get("run_id"))
+        self._record_error(error)
+        return _AwaitableNone()
+
+
+class ModelCircuitBreaker:
+    """Circuit Breaker tracking model endpoint health and failing over to CPU / backup endpoints."""
+
+    def __init__(self, failure_threshold: int = 3, recovery_time_seconds: float = 30.0) -> None:
+        self.failure_threshold = failure_threshold
+        self.recovery_time_seconds = recovery_time_seconds
+        self.failures: dict[str, int] = {}
+        self.last_failure_time: dict[str, float] = {}
+        self.state: dict[str, str] = {}  # CLOSED, OPEN, HALF_OPEN
+        self.trip_count: dict[str, int] = {}
+        # Only one request may probe a recovered primary at a time.
+        self.probe_in_flight: dict[str, bool] = {}
+        self.probe_deadline: dict[str, float] = {}
+        self._lock = threading.Lock()
+
+    def record_success(self, alias: str) -> None:
+        with self._lock:
+            self.failures[alias] = 0
+            self.trip_count[alias] = 0
+            self.state[alias] = "CLOSED"
+            self.probe_in_flight[alias] = False
+            self.probe_deadline.pop(alias, None)
+
+    def record_failure(self, alias: str) -> None:
+        with self._lock:
+            previous_state = self.state.get(alias, "CLOSED")
+            self.probe_in_flight[alias] = False
+            self.probe_deadline.pop(alias, None)
+            self.failures[alias] = self.failures.get(alias, 0) + 1
+            self.last_failure_time[alias] = time.time()
+            if previous_state == "HALF_OPEN" or self.failures[alias] >= self.failure_threshold:
+                self.state[alias] = "OPEN"
+                self.trip_count[alias] = self.trip_count.get(alias, 0) + 1
+                logger.warning(
+                    f"Circuit Breaker tripped to OPEN for model alias '{alias}' "
+                    f"(consecutive trips: {self.trip_count[alias]})"
+                )
+
+    def current_state(self, alias: str) -> str:
+        with self._lock:
+            return self.state.get(alias, "CLOSED")
+
+    def should_fallback(self, alias: str) -> bool:
+        with self._lock:
+            st = self.state.get(alias, "CLOSED")
+            if st == "CLOSED":
+                return False
+            if st == "OPEN":
+                now = time.time()
+                trips = min(self.trip_count.get(alias, 1), 5)
+                effective_recovery = self.recovery_time_seconds * (1.2 ** (trips - 1))
+                if now - self.last_failure_time.get(alias, 0) > effective_recovery:
+                    self.state[alias] = "HALF_OPEN"
+                    self.probe_in_flight[alias] = True
+                    self.probe_deadline[alias] = now + self.recovery_time_seconds
+                    return False
+                return True
+            # HALF_OPEN: allow exactly one primary probe; concurrent callers
+            # continue to use the fallback until the probe resolves.
+            if self.probe_in_flight.get(alias) and time.time() >= self.probe_deadline.get(alias, 0.0):
+                logger.warning("Releasing stale circuit-breaker probe for alias '%s'.", alias)
+                self.probe_in_flight[alias] = False
+                self.probe_deadline.pop(alias, None)
+            if not self.probe_in_flight.get(alias):
+                self.probe_in_flight[alias] = True
+                self.probe_deadline[alias] = time.time() + self.recovery_time_seconds
+                return False
+            return True
+
+    def probe_in_flight_for(self, alias: str) -> bool:
+        """Return whether the current caller owns a HALF_OPEN probe slot."""
+        with self._lock:
+            return self.state.get(alias, "CLOSED") == "HALF_OPEN" and self.probe_in_flight.get(alias, False)
+
+
+_circuit_breaker = ModelCircuitBreaker()
+_socket_cache: dict[tuple[str, int], tuple[float, bool]] = {}
+_socket_cache_lock = threading.Lock()
+SOCKET_PROBE_TTL = 5.0  # seconds
+
+
+def check_endpoint_reachability(
+    host: str,
+    port: int,
+    timeout: float = 0.2,
+    ttl: float = SOCKET_PROBE_TTL,
+) -> bool:
+    """Checks TCP socket reachability with TTL caching to avoid blocking repeated calls."""
+    now = time.time()
+    key = (host, port)
+    if ttl > 0.0:
+        with _socket_cache_lock:
+            if key in _socket_cache:
+                ts, status = _socket_cache[key]
+                if now - ts < ttl:
+                    return status
+
+    import socket
+
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            is_active = True
+    except Exception:
+        is_active = False
+
+    if ttl > 0.0:
+        with _socket_cache_lock:
+            _socket_cache[key] = (now, is_active)
+    return is_active
+
+
+def reload_gateway_config() -> None:
+    """Dynamically resets circuit breaker and model gateway state on config reload."""
+    global _circuit_breaker
+    with _circuit_breaker._lock:
+        _circuit_breaker.failures.clear()
+        _circuit_breaker.last_failure_time.clear()
+        _circuit_breaker.state.clear()
+        _circuit_breaker.trip_count.clear()
+        _circuit_breaker.probe_in_flight.clear()
+        _circuit_breaker.probe_deadline.clear()
+    with _socket_cache_lock:
+        _socket_cache.clear()
+    logger.info("ModelCircuitBreaker and gateway socket cache reset during config reload.")
+
+
+def get_llm(
+    alias: str = "reasoning-llm",
+    temperature: float = 0.2,
+    streaming: bool = False,
+    timeout: float | None = None,
+    **kwargs: Any,
+) -> BaseChatModel:
+    """Instantiate an OpenAI-compatible ``ChatOpenAI`` client pointing to the LiteLLM Proxy.
+
+    Note: This platform does NOT use the ``litellm`` Python SDK; it talks to
+    the LiteLLM Proxy HTTP gateway (``settings.litellm_base_url``) via
+    ``langchain_openai.ChatOpenAI``.
+
+    Aliases:
+    - 'reasoning-llm': High-capacity model for Supervisor, Planning, Reflection, RAG.
+    - 'fast-llm': Fast, low-latency model for ChatAgent.
+    - 'coding-llm': Code generation & debugging model for CodingAgent.
+
+    All traffic (including circuit-breaker fallback) goes through the LiteLLM
+    Proxy. The gateway never removes or rewrites SystemMessages, so planner
+    system prompts survive with KV-cache prefix optimization enabled or
+    disabled. For LangGraph ``astream_events`` streaming, callers must pass
+    ``streaming=True`` here.
+    """
+    settings = get_settings()
+
+    # Map aliases to model identifiers configured in LiteLLM router
+    model_name_map = {
+        "reasoning-llm": settings.default_reasoning_model,
+        "fast-llm": settings.default_fast_model,
+        "coding-llm": settings.default_coding_model,
+    }
+
+    model_name = model_name_map.get(alias, alias)
+    base_url = settings.litellm_base_url
+    api_key = settings.litellm_api_key
+
+    requested_alias = alias
+
+    # Check circuit breaker status. Fallback is a *router alias*, not a direct
+    # llama.cpp URL: reusing litellm_api_key with a raw endpoint (or reusing the
+    # 'fast-llm' alias whose credentials differ) was the original credential bug.
+    if _circuit_breaker.should_fallback(requested_alias):
+        fallback_alias = _validate_fallback_alias(settings, requested_alias)
+        logger.warning(
+            "Circuit breaker active for alias '%s'. Routing to LiteLLM fallback "
+            "alias '%s' via %s (no direct endpoint bypass).",
+            requested_alias,
+            fallback_alias,
+            base_url,
+        )
+        alias = fallback_alias
+        model_name = fallback_alias
+
+    # Only the validated Settings label may select test-mode timeouts.
+    is_test_or_ci = settings.environment == "test"
+
+    # Enforce deterministic, configured timeouts without blocking sync socket probes
+    effective_timeout = (
+        timeout if timeout is not None else (0.5 if is_test_or_ci else 60.0)
+    )
+    active_budget = get_retry_budget()
+    max_retries = (
+        0
+        if is_test_or_ci
+        else min(2, active_budget.remaining if active_budget is not None else 2)
+    )
+    # Hard generation ceiling from settings; never let a caller silently drop it.
+    effective_max_tokens = int(kwargs.pop("max_tokens", settings.max_output_tokens))
+
+    # Include KV-cache and token tracking callbacks
+    callbacks = kwargs.pop("callbacks", []) or []
+    callbacks.append(TokenMetricsCallbackHandler(model_alias=alias))
+
+    default_headers = get_kv_cache_headers() if settings.enable_kv_cache_prefix_optimization else {}
+    if "extra_headers" in kwargs:
+        default_headers.update(kwargs.pop("extra_headers"))
+
+    # LiteLLM persists this request metadata in spend logs.  Protected billing
+    # dimensions always come from the verified A2A/JWT execution context and
+    # overwrite same-named values supplied by internal callers.
+    extra_body = kwargs.pop("extra_body", {}) or {}
+    if not isinstance(extra_body, dict):
+        raise TypeError("extra_body must be a mapping")
+    metadata = extra_body.get("metadata", {}) or {}
+    if not isinstance(metadata, dict):
+        raise TypeError("extra_body.metadata must be a mapping")
+    spend_metadata = metadata.get("spend_logs_metadata", {}) or {}
+    if not isinstance(spend_metadata, dict):
+        raise TypeError("extra_body.metadata.spend_logs_metadata must be a mapping")
+    allocation = cost_allocation_tags(str(settings.environment))
+    protected_allocation = {
+        "client_id": allocation["client_id"],
+        "department": allocation["department"],
+        "environment": allocation["env"],
+        "agent": allocation["agent"],
+    }
+    metadata = {
+        **metadata,
+        "spend_logs_metadata": {**spend_metadata, **protected_allocation},
+    }
+    extra_body = {**extra_body, "metadata": metadata}
+
+    logger.debug(
+        f"Resolved LLM alias '{alias}' -> model='{model_name}' at base_url='{base_url}' (timeout={effective_timeout}s)"
+    )
+
+    # ChatOpenAI aliases max_tokens -> max_completion_tokens in newer
+    # langchain-openai releases, so build the kwargs dynamically to keep the
+    # configured ceiling explicit without tripping strict mypy call-arg checks.
+    chat_model_kwargs: dict[str, Any] = {
+        "model": model_name,
+        "base_url": base_url,
+        "api_key": SecretStr(api_key),
+        "temperature": temperature,
+        "streaming": streaming,
+        "timeout": effective_timeout,
+        "max_tokens": effective_max_tokens,
+        "max_retries": max_retries,
+        "callbacks": callbacks,
+        "default_headers": default_headers,
+        "extra_body": extra_body,
+    }
+    if streaming and "stream_usage" not in kwargs:
+        chat_model_kwargs["stream_usage"] = True
+    if "http_client" not in kwargs:
+        chat_model_kwargs["http_client"] = _get_sync_http_client()
+    if "http_async_client" not in kwargs:
+        async_http = _get_async_http_client()
+        if async_http is not None:
+            chat_model_kwargs["http_async_client"] = async_http
+    llm = _PromptCachedChatOpenAI(**chat_model_kwargs, **kwargs)
+    llm._cache_alias = _bounded_alias(alias)
+    llm._cache_enabled = settings.enable_prompt_cache
+    if alias == requested_alias and _circuit_breaker.probe_in_flight_for(requested_alias):
+        llm._breaker_probe_alias = requested_alias
+    return llm

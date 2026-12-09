@@ -1,0 +1,22 @@
+# troubleshooting.md — Verified Gotchas & Fixes
+
+- **MCP nested exceptions**: ASGI task-group wraps client/server errors in nested `ExceptionGroup`. Tests must recursively inspect `BaseExceptionGroup` leaves for `MCPError`.
+- **Windows `pytest-cov` & full `make test` runtime**: Focused `--cov` runs can stall; iterate with `--no-cov`, then run full `make test` (~17–25 min on Windows due to RAGAS + CrossEncoder) with >= 25 min timeout as authoritative coverage gate.
+- **SQLite test isolation**: Always pass `storage_dir=tmp_path` to `LongTermStore(force_sqlite=True)`; an AST regression test blocks tests writing to tracked `data/memory/`.
+- **Circuit breaker tests**: Use 60s recovery window and shift `last_failure_time` instead of `sleep()` to avoid xdist timing flakiness.
+- **`reranker._model_cache` in `pytest --count=N`**: Clear cache via `patch.dict(reranker_module._model_cache, {}, clear=True)` between repeated runs.
+- **`asyncio.wait_for` mock warning**: Do not replace `asyncio.wait_for` with `AsyncMock` when passing unawaited coroutines (`Event.wait` leaks `RuntimeWarning`).
+- **`evals/deepeval_runner.py` mypy mismatch**: Local has `--extra deepeval`, CI uses `--extra dev` (`ignore_missing_imports=true`). Use `if TYPE_CHECKING:` base class + `cast(...)` so both pass cleanly.
+- **`evals/__init__.py` eager imports**: Keep `__getattr__` lazy exports and lightweight probes in `evals/prerequisites.py` so offline preflight fails in ~2.6s instead of ~16s.
+- **Smoke eval slowness**: `run_eval.py --mode smoke` must use `asearch_policy()` + `CrossEncoderReranker(use_neural=False)` (never neural download in smoke mode).
+- **Alembic `revision` > 32 chars**: `alembic_version.version_num` is `VARCHAR(32)`; `--sql` offline mode misses truncation, live Postgres fails with `StringDataRightTruncation`.
+- **PgBouncer transaction pooling**: Always set `prepare_threshold=None` in `short_term.py` & `long_term.py` pools (`POOL_MODE=transaction`).
+- **Async LangGraph checkpointer**: Must use `AsyncPostgresSaver` inside FastAPI lifespan (`aget_state`), never sync `PostgresSaver`.
+- **Per-file branch coverage cliff**: `check_coverage_thresholds.py` checks exact unrounded percentages (e.g. `short_term.py` >= 85% branch) in addition to global floors.
+- **BuildKit `COPY --from` ARG**: Cannot interpolate `${ARG}` in `COPY --from=...`; declare `FROM ... AS uv` then `COPY --from=uv`.
+- **Chainguard runtime & Trivy**: Debian slim images fail zero-HIGH/CRITICAL Trivy gate; use pinned Chainguard UID `65532` runtime (no shell; launch via `runtime_entrypoint.py`).
+- **OCI image tags**: Verify digest via registry before pinning `tag@sha256:digest` in K8s/Compose.
+- **Kustomize overlay cycle**: Overlays live in `deploy/overlays/{production,production-ha}` referencing `../../k8s` (never nested inside `deploy/k8s/`).
+- **Makefile Python mismatch**: Pin `PYTHON := uv run --no-sync python` and `PYTEST := uv run --no-sync pytest` to avoid system Python.
+- **Gitleaks squash false-positives**: Fingerprints include commit SHA; after git squash, add historical fingerprints to `.gitleaksignore` and concatenate test secret literals at HEAD.
+- **PRR evidence & two-commit release**: `generate_prr_evidence.py` writes diagnostics on failure and exits 1; release attestation uses two-commit protocol (`C` code -> `A` `release-board.json` referencing `C` -> tag on `A`).

@@ -1,0 +1,19 @@
+# state-memory.md — L6 Memory, Checkpointing, Audit & RTBF
+
+Root: [AGENTS.md](../../AGENTS.md) · Architecture: [Architecture.md](../../Architecture.md)
+
+## 1. Short-Term Memory (`short_term.py`, `redis_saver.py`, `thread_registry.py`)
+- **Postgres Checkpointer**: `AsyncPostgresSaver(conn=AsyncConnectionPool)` managed in FastAPI lifespan (`aget_state` on API; never sync `PostgresSaver` for async graph). `min_size=2, max_size=20`, `prepare_threshold=None` for PgBouncer `POOL_MODE=transaction` (`MAX_PREPARED_STATEMENTS=100`). Health via `is_checkpointer_healthy()` in `/readyz` (also checks both `redis_url` & `redis_state_url`, fail-closed in prod).
+- **Least-Privilege DB URIs**: Separate `postgres_app_uri` (runtime DML) from `postgres_migration_uri` (`agentic-maintenance-secrets` for `db-migration-job`). Runtime sets `AUTO_RUN_MIGRATIONS=false` and runs read-only `check_database_migrations()` fail-closed in prod instead of DDL `saver.setup()`.
+- **Redis Split**: `redis-cache` (`REDIS_URL`, `allkeys-lru`) for RAG/Prompt cache & rate limiting vs `redis-state` (`REDIS_STATE_URL`, `noeviction`) for `RedisSaver`, anti-replay nonces, `ThreadRegistry`, JTI revocation, and RAG invalidation counters.
+- **HMAC & Tenant Isolation**: `CHECKPOINT_HMAC_SECRET` must differ from `S2S_INTERNAL_TOKEN` on `api`/`maintenance`/`all` roles; key rotation supported via `checkpoint_hmac_previous_secrets` across `RedisSaver`, `ThreadRegistry`, and `audit.py`. Public `thread_id` is atomically claimed per principal and mapped to HMAC-scoped internal checkpoint ID; legacy unsigned deserialization forbidden in prod. HITL resume verifies public thread + registered owner + current interrupt `step_id`.
+- **K8s Storage & Sync**: `ReadWriteMany` PVCs (`agentic-rag-data`, `agentic-mcp-scratch`) specify `storageClassName: efs-sc`. ArgoCD Sync Waves: `-1` SA/SecretStore -> `0` ConfigMap/datastores -> `1` `db-migration-job` -> `2` deployments -> `3` bootstrap.
+
+## 2. Long-Term Memory, Audit & RTBF (`long_term.py`, `audit.py`, `data_lifecycle.py`)
+- **Long-Term Store**: Reuses `short_term.py` pool (`_get_pg_conn()`), Postgres FTS (`to_tsvector`/`plainto_tsquery` queried by `planner.py`), retention cleanup via `scripts/cleanup_checkpoints.py` (`delete_older_than`), SQLite WAL dead-letter fallback. Consolidates Semantic/Episodic/Procedural entries post-`finalize` (`consolidation.py`).
+- **Immutable Audit Logs (`003_audit_logs.py`, `004_audit_logs_seq_and_checkpoints.py`)**: `prev_hash` chain + monotonic `chain_seq` (`BigInteger` Identity) + `pg_advisory_xact_lock`, Postgres trigger `trg_audit_logs_immutable` + `REVOKE UPDATE, DELETE, TRUNCATE ON audit_logs FROM PUBLIC`. Async callers offload via `asyncio.to_thread(record_audit_event, ...)`. Verify via `scripts/verify_audit_chain.py`.
+- **Alembic (`migrations/`, `STRICT_MIGRATION=true` in CI)**: Tracks `long_term_memories`, `audit_logs` (`chain_seq`), `checkpoints`, `checkpoint_migrations`, `checkpoint_blobs`, `checkpoint_writes` (`task_path`). Keep revision IDs <= 32 chars.
+- **RTBF & Backups**: User RTBF (`owner_id == user_id`) is isolated from tenant corpus purge (`purge_tenant_corpus=True`), fans out deletions across `redis-state` and `redis-cache`, and records `actor_id` + `target_user_id` in audit `details`. Qdrant CronJob `agentic-qdrant-backup` (`agentic-qdrant-backups` PVC, streaming SHA-256, fail-closed upload, 14-day retention) + `scripts/restore_drill.py` (`--smoke`, `--pg-dump`, `--qdrant-snapshot`).
+
+## 3. Related PRR Reviews
+- [REVIEW_STATE, MEMORY & PERSISTENCE.md](../reviews/REVIEW_STATE,%20MEMORY%20&%20PERSISTENCE.md) · [REVIEW_DATA GOVERNANCE & RAG RBAC.md](../reviews/REVIEW_DATA%20GOVERNANCE%20&%20RAG%20RBAC.md) · [REVIEW_COMPLIANCE, PRIVACY & AI ETHICS.md](../reviews/REVIEW_COMPLIANCE,%20PRIVACY%20&%20AI%20ETHICS.md)
