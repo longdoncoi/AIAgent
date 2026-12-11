@@ -19,6 +19,15 @@ from src.agentic.safety.policy import get_policy_manager
 logger = logging.getLogger(__name__)
 
 
+def _step_timeout_seconds(settings: Any, step: Step) -> float:
+    """Return the per-agent call budget, falling back to the global value."""
+    overrides = getattr(settings, "a2a_step_timeout_overrides", None) or {}
+    override = overrides.get(step.agent)
+    if override is not None and float(override) > 0:
+        return float(override)
+    return float(settings.a2a_call_timeout_seconds)
+
+
 @traced_operation("orchestrator.dispatch")
 async def dispatch_node(state: AgentState) -> dict[str, Any]:
     """Dispatches ready steps (fan-out in parallel) to designated A2A sub-agents."""
@@ -130,6 +139,17 @@ async def dispatch_node(state: AgentState) -> dict[str, Any]:
             else:
                 approved_tool_call = None
                 approved_digests = []
+            approved_results_entry = (
+                getattr(state, "approved_tool_results", {}) or {}
+            ).get(step.id)
+            if (
+                isinstance(approved_results_entry, dict)
+                and approved_results_entry.get("step_fingerprint") == step_fp
+                and isinstance(approved_results_entry.get("results"), list)
+            ):
+                a2a_context["prior_tool_results"] = list(
+                    approved_results_entry["results"]
+                )
             idem_key = compute_idempotency_key(
                 step,
                 tenant_id=tenant_id,
@@ -139,6 +159,7 @@ async def dispatch_node(state: AgentState) -> dict[str, Any]:
                 step_fingerprint=step_fp,
                 reflection_count=state.reflection_count,
             )
+            step_timeout = _step_timeout_seconds(settings, step)
             step_metadata = {
                 # Signed, step-scoped capability: the sub-agent verifies
                 # it at the tool boundary. No caller-controlled boolean.
@@ -185,7 +206,7 @@ async def dispatch_node(state: AgentState) -> dict[str, Any]:
                 "approved_tool_call": approved_tool_call,
                 "client_id": str(state.metadata.get("client_id") or "unattributed"),
                 "tenant_id": tenant_id,
-                "deadline_at": time.time() + float(settings.max_execution_timeout_seconds),
+                "deadline_at": time.time() + step_timeout,
             }
             try:
                 if settings.use_temporal_dispatch:
@@ -195,42 +216,12 @@ async def dispatch_node(state: AgentState) -> dict[str, Any]:
                         temporal_search_attributes,
                     )
 
+                    # The Temporal worker signs a fresh envelope on every
+                    # network retry with its narrowly scoped delegated key.
+                    # Pre-signing here would freeze one nonce into workflow
+                    # history and make any retry after the first attempt an
+                    # automatic replay.
                     temporal_metadata = dict(step_metadata)
-                    if settings.approval_private_key:
-                        if hasattr(a2a_client, "prepare_signed_metadata"):
-                            temporal_metadata = a2a_client.prepare_signed_metadata(
-                                target_agent=step.agent,
-                                step_id=step.id,
-                                instruction=step.input_query,
-                                context=a2a_context,
-                                metadata=temporal_metadata,
-                                ttl_seconds=600,
-                            )
-                        else:
-                            from src.agentic.a2a.executor import A2ATaskPayload, A2ATaskRequest
-                            from src.agentic.a2a.identity import sign_request
-
-                            temporal_metadata.update(
-                                {
-                                    "step_id": step.id,
-                                    "caller": "supervisor",
-                                    "target_agent": step.agent,
-                                    "idempotency_key": idem_key,
-                                }
-                            )
-                            pre_req = A2ATaskRequest(
-                                task_id=step.id,
-                                caller="supervisor",
-                                target_agent=step.agent,
-                                payload=A2ATaskPayload(
-                                    instruction=step.input_query, context=a2a_context
-                                ),
-                                metadata=temporal_metadata,
-                                idempotency_key=idem_key,
-                            )
-                            sign_request(pre_req, settings, ttl_seconds=600)
-                            temporal_metadata = dict(pre_req.metadata)
-
                     temporal_client = await get_temporal_client(settings)
                     try:
                         deadline_value = temporal_metadata.get("deadline_at")
@@ -241,7 +232,9 @@ async def dispatch_node(state: AgentState) -> dict[str, Any]:
                             int(deadline_value - time.time()),
                         )
                     except (TypeError, ValueError):
-                        temporal_deadline = settings.max_execution_timeout_seconds
+                        temporal_deadline = max(
+                            1, int(step_timeout)
+                        )
                     wf_id = (
                         f"agent-step-{state.thread_id or 'anon'}-{step.id}-"
                         f"r{state.reflection_count}-{uuid.uuid4().hex[:8]}"
@@ -276,6 +269,7 @@ async def dispatch_node(state: AgentState) -> dict[str, Any]:
                         err_payload = extract_tool_approval_payload(wf_exc)
                         if err_payload is not None:
                             raw_arguments = err_payload.get("arguments")
+                            raw_completed = err_payload.get("completed_tool_calls")
                             pending_approvals.append(
                                 {
                                     "step_id": step.id,
@@ -286,6 +280,11 @@ async def dispatch_node(state: AgentState) -> dict[str, Any]:
                                         else {}
                                     ),
                                     "args_digest": str(err_payload.get("args_digest") or ""),
+                                    "completed_tool_calls": (
+                                        list(raw_completed)
+                                        if isinstance(raw_completed, list)
+                                        else []
+                                    ),
                                 }
                             )
                             step.status = "pending"
@@ -303,7 +302,7 @@ async def dispatch_node(state: AgentState) -> dict[str, Any]:
                     instruction=step.input_query,
                     context=a2a_context,
                     metadata=step_metadata,
-                    timeout=60.0,
+                    timeout=step_timeout,
                 ):
                     ev_type = event.get("event")
                     if ev_type == "token":
@@ -320,6 +319,9 @@ async def dispatch_node(state: AgentState) -> dict[str, Any]:
                                 "tool_name": str(event.get("tool_name") or ""),
                                 "arguments": dict(event.get("arguments") or {}),
                                 "args_digest": str(event.get("args_digest") or ""),
+                                "completed_tool_calls": list(
+                                    event.get("completed_tool_calls") or []
+                                ),
                             }
                         )
                         step.status = "pending"
@@ -353,6 +355,7 @@ async def dispatch_node(state: AgentState) -> dict[str, Any]:
             "current_step_index": completed_count,
             "approval_granted": None,  # Reset for next steps
             "pending_tool_approval": pending_tool_approval,
+            "pending_tool_approvals": pending_approvals,
         }
     finally:
         NODE_DURATION.labels(node_name="dispatch").observe(time.time() - start_t)

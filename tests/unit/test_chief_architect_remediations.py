@@ -92,6 +92,12 @@ def test_alembic_revision_ids_fit_alembic_version_and_004_ddl() -> None:
     assert "task_path" in up_sql
     assert "CREATE TABLE checkpoint_migrations" in up_sql
     assert "INSERT INTO checkpoint_migrations" in up_sql
+    assert "idx_ltm_content_trgm" in up_sql
+    assert "idx_ltm_content_tsv" in up_sql
+    assert "idx_ltm_metadata_gin" in up_sql
+    assert "idx_checkpoints_metadata_user_id" in up_sql
+    assert "idx_checkpoints_metadata_owner_id" in up_sql
+    assert "idx_audit_logs_scope_chain" in up_sql
 
     down_buf = io.StringIO()
     cfg_down = Config(str(ROOT / "alembic.ini"))

@@ -3,6 +3,7 @@ import asyncio
 import logging
 import re
 import threading
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, cast
@@ -27,6 +28,7 @@ from src.agentic.core.qdrant import (
     get_async_qdrant_client,
     get_qdrant_client,
 )
+from src.agentic.rag.docstore import load_docstore_entries
 from src.agentic.rag.embedding import configure_embedding_model, invalidate_embedding_provider_cache
 from src.agentic.rag.ingestion import load_documents_from_dir
 from src.agentic.rag.metrics import (
@@ -69,11 +71,9 @@ class HybridRetriever:
         self._docstore: Any = None
         self._storage_context: StorageContext | None = None
         self._invalidate_lock = threading.Lock()
+        self._hierarchy_cache: tuple[int, int, float, bool] | None = None
         self._bm25_lock = threading.Lock()
         self._bm25_cache_key: tuple[int, int] | None = None
-        self._bm25_nodes: list[TextNode] = []
-        self._bm25_tokenized: list[list[str]] = []
-        self._bm25_index: Any = None
         self._degraded_reasons: list[str] = []
         self._load_storage()
 
@@ -172,8 +172,12 @@ class HybridRetriever:
             self._bm25_cache = cache_dict
 
         norm_tenant = str(tenant_id).strip().lower() if tenant_id else None
-        doc_count = len(self._docstore.docs) if self._docstore else -1
-        cache_key = (id(self._docstore), doc_count)
+        docstore = self._docstore
+        # ``SimpleDocumentStore`` has no ``__len__``: an empty store is truthy,
+        # so truthiness checks silently disabled every stateless fallback.
+        has_docstore_entries = bool(getattr(docstore, "docs", None))
+        doc_count = len(docstore.docs) if docstore is not None else -1
+        cache_key = (id(docstore), doc_count)
         with lock:
             cached = cache_dict.get(norm_tenant)
             if cached is not None and cached[0] == cache_key:
@@ -182,10 +186,10 @@ class HybridRetriever:
             nodes: list[TextNode] = []
             max_nodes = int(getattr(self.settings, "rag_bm25_max_nodes", 10_000))
             truncated = False
-            if self._docstore:
+            if has_docstore_entries:
                 all_text_nodes: list[TextNode] = []
                 leaf_nodes: list[TextNode] = []
-                for candidate in self._docstore.docs.values():
+                for candidate in docstore.docs.values():
                     if not isinstance(candidate, TextNode):
                         continue
                     metadata = getattr(candidate, "metadata", None) or {}
@@ -222,6 +226,10 @@ class HybridRetriever:
                             ]
                         )
                     next_offset: Any = None
+                    scan_cap = int(
+                        getattr(self.settings, "rag_lexical_scan_max_points", 10_000)
+                    )
+                    scanned = 0
                     while True:
                         scroll_kwargs: dict[str, Any] = {
                             "collection_name": self.settings.qdrant_collection_name,
@@ -233,6 +241,7 @@ class HybridRetriever:
                         if next_offset is not None:
                             scroll_kwargs["offset"] = next_offset
                         points, next_offset = q_client.scroll(**scroll_kwargs)
+                        scanned += len(points)
                         for pt in points:
                             payload = dict(getattr(pt, "payload", None) or {})
                             text = str(payload.pop("text", "") or "")
@@ -245,51 +254,37 @@ class HybridRetriever:
                             break
                         if len(nodes) >= max_nodes:
                             break
+                        if scanned >= scan_cap:
+                            logger.warning(
+                                "Qdrant lexical fallback scan capped at %s points; "
+                                "returning partial lexical candidates.",
+                                scanned,
+                            )
+                            break
                 except Exception as exc:
                     logger.debug("Qdrant stateless lexical scroll failed: %s", exc)
             if (
                 not nodes
-                and not self._docstore
-                and getattr(self.settings, "environment", None) != "test"
+                and not has_docstore_entries
+                and getattr(self.settings, "enable_redis_cache", False)
             ):
                 try:
-                    import hashlib
-                    import json
-
-                    from src.agentic.core.redis import get_redis_client
-                    redis_url = self.settings.redis_state_url or self.settings.redis_url
-                    r_client = get_redis_client(redis_url) if redis_url else None
-                    if r_client is not None:
-                        digest = hashlib.sha256(
-                            str(self.index_dir.resolve()).encode()
-                        ).hexdigest()[:16]
-                        docstore_key = f"agentic:rag:docstore:v1:{digest}"
-                        raw_items: list[tuple[object, object]] = []
-                        if hasattr(r_client, "hscan_iter"):
-                            for item in r_client.hscan_iter(docstore_key, count=min(max_nodes + 1, 500)):
-                                raw_items.append(item)
-                                if len(raw_items) > max_nodes:
-                                    break
-                        else:
-                            # Compatibility for minimal Redis test doubles. Real
-                            # Redis clients use HSCAN above and never materialize
-                            # the full shared docstore.
-                            raw_map = r_client.hgetall(docstore_key) or {}
-                            raw_items = list(raw_map.items())[: max_nodes + 1]
-                        for _, raw_val in raw_items[:max_nodes]:
-                            text_val = raw_val.decode("utf-8") if isinstance(raw_val, bytes) else str(raw_val)
-                            item = json.loads(text_val)
-                            meta = item.get("metadata") or {}
-                            if norm_tenant is not None:
-                                doc_tenant = str(meta.get("tenant_id") or "").strip().lower()
-                                if doc_tenant not in {norm_tenant, "public", ""}:
-                                    continue
-                            if item.get("text"):
-                                nodes.append(TextNode(text=str(item["text"]), metadata=meta))
-                        truncated = len(raw_items) > max_nodes
+                    # Must match the writer: the rebuildable docstore lives on
+                    # the evictable cache Redis, not durable state Redis.
+                    entries, truncated = load_docstore_entries(
+                        self.index_dir, max_nodes, self.settings
+                    )
+                    for item in entries:
+                        meta = item.get("metadata") or {}
+                        if norm_tenant is not None:
+                            doc_tenant = str(meta.get("tenant_id") or "").strip().lower()
+                            if doc_tenant not in {norm_tenant, "public", ""}:
+                                continue
+                        if item.get("text"):
+                            nodes.append(TextNode(text=str(item["text"]), metadata=meta))
                 except Exception as exc:
                     logger.debug("Redis shared docstore fallback failed: %s", exc)
-            if not nodes and not self._docstore:
+            if not nodes and not has_docstore_entries:
                 for doc in load_documents_from_dir(
                     self.raw_dir,
                     max_documents=max_nodes + 1,
@@ -512,13 +507,36 @@ class HybridRetriever:
             # Test doubles and custom docstores do not expose a concrete mapping;
             # let the normal constructor/retrieval exception path handle them.
             return True
+        # This check is O(corpus) and used to run on every retrieval. Cache the
+        # verdict for a short window keyed by the docstore generation so normal
+        # traffic does not rescan the whole corpus per query.
+        cache_key = (id(docs), len(docs))
+        now = time.monotonic()
+        with self._invalidate_lock:
+            cached = self._hierarchy_cache
+            if (
+                cached is not None
+                and cached[0] == cache_key[0]
+                and cached[1] == cache_key[1]
+                and now < cached[2]
+            ):
+                return cached[3]
         doc_ids = {str(node_id) for node_id in docs}
+        complete = True
         for node in docs.values():
             parent = getattr(node, "parent_node", None)
             parent_id = getattr(parent, "node_id", None) if parent is not None else None
             if parent_id is not None and str(parent_id) not in doc_ids:
-                return False
-        return True
+                complete = False
+                break
+        with self._invalidate_lock:
+            self._hierarchy_cache = (
+                cache_key[0],
+                cache_key[1],
+                now + 60.0,
+                complete,
+            )
+        return complete
 
     @staticmethod
     def _bounded_auto_merge(
@@ -700,6 +718,24 @@ class HybridRetriever:
             return []
         pushdown = self._build_metadata_filters(filters or {})
         extra_kwargs: dict[str, Any] = {"filters": pushdown} if pushdown is not None else {}
+        vector_store = getattr(self._index, "vector_store", None)
+        if (
+            vector_store is not None
+            and hasattr(vector_store, "_aclient")
+            and getattr(vector_store, "_aclient", None) is None
+            and getattr(vector_store, "_client", None) is not None
+        ):
+            # Retriever singletons initialized inside ``asyncio.to_thread`` have
+            # ``_aclient=None`` because no event loop was running at init time.
+            # Bind the loop-scoped async client here before calling ``aretrieve``.
+            aq_client = get_async_qdrant_client(self.settings)
+            if aq_client is not None:
+                vector_store._aclient = aq_client
+        can_aretrieve = not (
+            vector_store is not None
+            and hasattr(vector_store, "_aclient")
+            and getattr(vector_store, "_aclient", None) is None
+        )
         try:
             retriever = self._index.as_retriever(similarity_top_k=top_k, **extra_kwargs)
             if self._storage_context:
@@ -710,14 +746,14 @@ class HybridRetriever:
                         "Persisted RAG hierarchy is incomplete; using the base retriever."
                     )
                     aretrieve_fn = getattr(retriever, "aretrieve", None)
-                    if callable(aretrieve_fn):
+                    if can_aretrieve and callable(aretrieve_fn):
                         return cast(list[NodeWithScore], await aretrieve_fn(query))
                     return await asyncio.to_thread(retriever.retrieve, query)
                 auto_retriever = AutoMergingRetriever(
                     retriever, storage_context=self._storage_context, verbose=False
                 )
                 aretrieve_fn = getattr(retriever, "aretrieve", None)
-                if callable(aretrieve_fn):
+                if can_aretrieve and callable(aretrieve_fn):
                     initial_nodes = cast(list[NodeWithScore], await aretrieve_fn(query))
                 else:
                     initial_nodes = await asyncio.to_thread(retriever.retrieve, query)
@@ -725,7 +761,7 @@ class HybridRetriever:
                     self._bounded_auto_merge, auto_retriever, initial_nodes
                 )
             aretrieve_fn = getattr(retriever, "aretrieve", None)
-            if callable(aretrieve_fn):
+            if can_aretrieve and callable(aretrieve_fn):
                 return cast(list[NodeWithScore], await aretrieve_fn(query))
             return await asyncio.to_thread(retriever.retrieve, query)
         except Exception as e:
@@ -733,7 +769,7 @@ class HybridRetriever:
             try:
                 retriever = self._index.as_retriever(similarity_top_k=top_k, **extra_kwargs)
                 aretrieve_fn = getattr(retriever, "aretrieve", None)
-                if callable(aretrieve_fn):
+                if can_aretrieve and callable(aretrieve_fn):
                     return cast(list[NodeWithScore], await aretrieve_fn(query))
                 return await asyncio.to_thread(retriever.retrieve, query)
             except Exception as exc:
@@ -802,12 +838,10 @@ class HybridRetriever:
             self._index = None
             self._docstore = None
             self._storage_context = None
+            self._hierarchy_cache = None
             self._degraded_reasons = []
             with self._bm25_lock:
                 self._bm25_cache_key = None
-                self._bm25_nodes = []
-                self._bm25_tokenized = []
-                self._bm25_index = None
             invalidate_embedding_provider_cache()
             self._load_storage()
 
@@ -815,9 +849,15 @@ class HybridRetriever:
 _retriever_instance: HybridRetriever | None = None
 
 def get_hybrid_retriever() -> HybridRetriever:
-    """Returns singleton HybridRetriever instance."""
+    """Returns singleton HybridRetriever instance.
+
+    Invalidation wiring is intentionally lazy: importing this module must not
+    construct a RAGCache/Redis client as a side effect in API or CLI processes
+    that never serve RAG traffic.
+    """
     global _retriever_instance
     if _retriever_instance is None:
+        _register_invalidation_callback()
         _retriever_instance = HybridRetriever()
     return _retriever_instance
 
@@ -851,9 +891,6 @@ def _register_invalidation_callback() -> None:
         get_rag_cache().register_invalidation_callback(reset_hybrid_retriever)
     except Exception as exc:  # pragma: no cover - best-effort wiring
         logger.warning("Could not register RAG invalidation callback: %s", exc)
-
-
-_register_invalidation_callback()
 
 
 def get_qdrant_vector_store(

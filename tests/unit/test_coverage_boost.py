@@ -517,20 +517,26 @@ async def test_rate_limiter_redis_and_token_branches():
 
 @pytest.mark.asyncio
 async def test_middleware_dispatch_http_429_and_exceptions():
+    import src.agentic.api.middleware as mw
+
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
-        # 1. Rate limit exceeded simulation
-        with patch("src.agentic.api.middleware._rate_limiter.is_allowed", return_value=(False, 45)):
+        # 1. Rate limit exceeded simulation. The limiter is built lazily, so
+        # inject a double for the whole request rather than mutating None.
+        request_limited = MagicMock()
+        request_limited.is_allowed.return_value = (False, 45)
+        with patch.object(mw, "_rate_limiter", request_limited):
             resp = await client.get("/api/v1/chat/models")
             assert resp.status_code == 429
             assert "Retry-After" in resp.headers
             assert resp.headers["Retry-After"] == "45"
 
         # 2. Token rate limit exceeded simulation
-        import src.agentic.api.middleware as mw
-
+        token_limited = MagicMock()
+        token_limited.is_allowed.return_value = (True, 0)
+        token_limited.is_token_allowed.return_value = (False, 30)
         with (
-            patch.object(mw._rate_limiter, "is_token_allowed", return_value=(False, 30)),
+            patch.object(mw, "_rate_limiter", token_limited),
             patch.object(mw._settings, "enable_token_rate_limit", True),
         ):
             resp = await client.post(
@@ -939,7 +945,12 @@ async def test_hitl_rejection_and_modification_branches():
         approval_granted=True,
     )
     with patch("src.agentic.orchestrator.nodes.hitl.interrupt") as mock_interrupt:
-        mock_interrupt.return_value = {"approved": True}
+        mock_interrupt.side_effect = lambda payload: {
+            "approved": True,
+            "step_id": payload["step_id"],
+            "fingerprint": payload["fingerprint"],
+            "turn_id": payload["turn_id"],
+        }
         res_approved = await hitl_node(state_approved)
         mock_interrupt.assert_called_once()
     assert res_approved["approval_granted"] is True
@@ -952,7 +963,13 @@ async def test_hitl_rejection_and_modification_branches():
     )
     with patch(
         "src.agentic.orchestrator.nodes.hitl.interrupt",
-        return_value={"approved": True, "modified_input": "terraform plan -out=tfplan"},
+        side_effect=lambda payload: {
+            "approved": True,
+            "modified_input": "terraform plan -out=tfplan",
+            "step_id": payload["step_id"],
+            "fingerprint": payload["fingerprint"],
+            "turn_id": payload["turn_id"],
+        },
     ):
         res_int = await hitl_node(state_interrupt)
         assert res_int["approval_granted"] is True

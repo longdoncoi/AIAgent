@@ -134,9 +134,9 @@ class ThreadRegistry:
         # ``THREAD_REGISTRY_BACKEND=local`` (or inject a client directly) rather
         # than relying on pytest-runtime introspection in production code.
         backend = getattr(self.settings, "thread_registry_backend", "auto")
-        if backend == "auto" and getattr(self.settings, "environment", None) == "test":
-            # ``auto`` keeps hermetic unit tests on the in-process registry;
-            # deployment environments still require distributed state.
+        if backend == "auto" and not getattr(self.settings, "redis_state_url", None):
+            # ``auto`` uses the in-process registry only when no durable state
+            # Redis is configured. Tests and local dev need no runtime sniffing.
             backend = "local"
         if self._local_only or backend == "local":
             if is_strict_env(self.settings):
@@ -462,7 +462,12 @@ class ThreadRegistry:
         return False
 
     async def _renew_lease_loop(
-        self, thread_id: str, token: str, tenant_id: str, interval: float
+        self,
+        thread_id: str,
+        token: str,
+        tenant_id: str,
+        interval: float,
+        lost_event: asyncio.Event | None = None,
     ) -> None:
         while True:
             await asyncio.sleep(interval)
@@ -478,6 +483,8 @@ class ThreadRegistry:
                     "Thread lease lost for thread '%s'; another worker may take over.",
                     thread_id,
                 )
+                if lost_event is not None:
+                    lost_event.set()
                 return
 
     def start_lease_heartbeat(
@@ -487,12 +494,15 @@ class ThreadRegistry:
         tenant_id: str = "default",
         *,
         ttl_seconds: int | None = None,
+        lost_event: asyncio.Event | None = None,
     ) -> asyncio.Task[None]:
         """Start the renewal loop for an already acquired lease token.
 
         Call sites that cannot wrap their work in ``async with lease(...)``
         (for example a long-lived SSE generator) must use this so the lease
-        does not silently expire mid-execution.
+        does not silently expire mid-execution. When ``lost_event`` is given it
+        is set as soon as renewal fails, letting the caller abort work that
+        another worker may now own.
         """
         ttl = max(10, int(ttl_seconds or self.settings.thread_lease_ttl_seconds))
         configured_interval = float(
@@ -500,7 +510,7 @@ class ThreadRegistry:
         )
         interval = max(1.0, min(configured_interval, ttl / 3))
         return asyncio.create_task(
-            self._renew_lease_loop(thread_id, token, tenant_id, interval),
+            self._renew_lease_loop(thread_id, token, tenant_id, interval, lost_event),
             name=f"thread-lease-heartbeat:{thread_id}",
         )
 

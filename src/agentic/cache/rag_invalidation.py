@@ -9,17 +9,24 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import time
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
+
+from redis.exceptions import RedisError
 
 from src.agentic.cache.rag_cache_support import (
     RAG_CACHE_KEY_PREFIX,
     RAG_INVALIDATION_CHANNEL,
     RAG_INVALIDATION_GENERATION_KEY,
+    RAG_INVALIDATION_GLOBAL_KEY,
     RAG_INVALIDATION_LATEST_KEY,
+    RAG_INVALIDATION_LOG_KEY,
+    RAG_INVALIDATION_LOG_LIMIT,
+    RAG_INVALIDATION_TENANT_PREFIX,
     cache_index_keys,
 )
 
@@ -27,6 +34,11 @@ if TYPE_CHECKING:
     from src.agentic.cache.rag_cache import RAGCache
 
 logger = logging.getLogger(__name__)
+
+# Best-effort invalidation paths must not crash a request, but a programming
+# error should still surface. Redis transport errors, malformed values, and
+# test-double RuntimeErrors cover the expected failure modes.
+_BEST_EFFORT_ERRORS = (RedisError, OSError, RuntimeError, ValueError, TypeError)
 
 
 async def poll_rag_invalidation(stop: asyncio.Event, *, interval: float = 5.0) -> None:
@@ -78,6 +90,64 @@ class RAGInvalidationManager:
     @generation.setter
     def generation(self, value: int) -> None:
         self._cache._invalidation_generation = value
+
+    @staticmethod
+    def _tenant_generation_key(tenant_id: str) -> str:
+        digest = hashlib.sha256(tenant_id.strip().lower().encode("utf-8")).hexdigest()[:32]
+        return f"{RAG_INVALIDATION_TENANT_PREFIX}{digest}"
+
+    def _log_client(self) -> Any:
+        """Return the evictable Redis used for the bounded invalidation log."""
+        try:
+            return self._cache._ensure_cache_redis()
+        except _BEST_EFFORT_ERRORS as exc:  # pragma: no cover - best effort
+            logger.debug("Could not open RAG invalidation log client: %s", exc)
+            return None
+
+    def generation_state(self, tenant_id: str | None = None) -> tuple[int, int]:
+        """Return ``(global_generation, tenant_generation)`` for L2 fencing."""
+        cache = self._cache
+        client = cache._invalidation_client()
+        global_generation = 0
+        tenant_generation = 0
+        if client is not None:
+            try:
+                raw_global = client.get(RAG_INVALIDATION_GLOBAL_KEY)
+                if raw_global is not None:
+                    global_generation = int(cache._as_text(raw_global).strip())
+                normalized_tenant = str(tenant_id or "").strip().lower()
+                if normalized_tenant:
+                    raw_tenant = client.get(
+                        self._tenant_generation_key(normalized_tenant)
+                    )
+                    if raw_tenant is not None:
+                        tenant_generation = int(cache._as_text(raw_tenant).strip())
+            except _BEST_EFFORT_ERRORS as exc:  # pragma: no cover - best effort
+                logger.debug("Could not read RAG generation state: %s", exc)
+        return global_generation, tenant_generation
+
+    def _clear_tenant_l1(self, tenant_id: str) -> int:
+        """Drop only the named tenant's L1 entries after a tenant-wide event."""
+        cache = self._cache
+        normalized = tenant_id.strip().lower()
+        with cache._lock:
+            doomed = [
+                key
+                for key, (_expiry, _result, metadata) in cache._cache.items()
+                if str(metadata.get("tenant_id") or "").strip().lower() == normalized
+            ]
+            for key in doomed:
+                cache._cache.pop(key, None)
+                cache._cache_generations.pop(key, None)
+            semantic_doomed = [
+                idx
+                for idx, entry in enumerate(cache._semantic_entries)
+                if str(entry.get("metadata", {}).get("tenant_id") or "").strip().lower()
+                == normalized
+            ]
+            for idx in reversed(semantic_doomed):
+                del cache._semantic_entries[idx]
+        return len(doomed) + len(semantic_doomed)
 
     def _collect_targets(
         self, source: str, tenant_id: str | None = None
@@ -166,9 +236,12 @@ class RAGInvalidationManager:
     ) -> int:
         """Delete only matched keys and return the real number of removed keys."""
         cache = self._cache
+        generations = getattr(cache, "_cache_generations", None)
         with cache._lock:
             for key in exact_keys:
                 cache._cache.pop(key, None)
+                if generations is not None:
+                    generations.pop(key, None)
             for idx in reversed(semantic_indexes):
                 if 0 <= idx < len(cache._semantic_entries):
                     del cache._semantic_entries[idx]
@@ -303,11 +376,36 @@ class RAGInvalidationManager:
                 "ts": time.time(),
             }
             if tenant_id:
-                payload_dict["tenant_id"] = tenant_id.strip().lower()
+                normalized_tenant = tenant_id.strip().lower()
+                payload_dict["tenant_id"] = normalized_tenant
+                payload_dict["scope"] = "tenant"
+                # A tenant-scoped generation fences that tenant's L2 values
+                # without forcing every other tenant to miss.
+                inv_client.incr(self._tenant_generation_key(normalized_tenant))
+            else:
+                payload_dict["scope"] = "global"
+                inv_client.incr(RAG_INVALIDATION_GLOBAL_KEY)
             if owner_id:
                 payload_dict["owner_id"] = owner_id.strip()
+                payload_dict["scope"] = "owner"
             message = json.dumps(payload_dict, ensure_ascii=False)
             inv_client.set(RAG_INVALIDATION_LATEST_KEY, message, ex=3600)
+            # A bounded event log lets a replica that missed pub/sub apply
+            # every invalidation, not just the most recent one. It lives on
+            # the evictable cache instance: the noeviction state Redis must be
+            # reserved for durable counters/checkpoints, and losing the log
+            # only degrades to the safe full-invalidation fallback.
+            log_client = self._log_client()
+            rpush = getattr(log_client, "rpush", None)
+            ltrim = getattr(log_client, "ltrim", None)
+            if log_client is not None and callable(rpush):
+                rpush(RAG_INVALIDATION_LOG_KEY, message)
+                if callable(ltrim):
+                    ltrim(
+                        RAG_INVALIDATION_LOG_KEY,
+                        -RAG_INVALIDATION_LOG_LIMIT,
+                        -1,
+                    )
             inv_client.publish(RAG_INVALIDATION_CHANNEL, message)
             # This pod already invalidates its own entries via the caller;
             # recording the generation prevents a redundant self-trigger.
@@ -335,8 +433,87 @@ class RAGInvalidationManager:
             if callback not in cache._invalidation_callbacks:
                 cache._invalidation_callbacks.append(callback)
 
+    def _apply_event(self, event: dict[str, Any], generation: int) -> int:
+        """Apply one invalidation event to this replica's L1/L2 state."""
+        cache = self._cache
+        doc_id = str(event.get("doc_id", ""))
+        file_path = str(event.get("file_path", ""))
+        target_tenant = str(event.get("tenant_id", "")).strip().lower()
+        target_owner = str(event.get("owner_id", ""))
+        if target_owner:
+            return self.invalidate_by_owner(
+                target_owner, tenant_id=target_tenant or None
+            )
+        if target_tenant:
+            removed = 0
+            if doc_id:
+                removed += self.invalidate_by_source(
+                    doc_id, tenant_id=target_tenant
+                )
+            if file_path and file_path != doc_id:
+                removed += self.invalidate_by_source(
+                    file_path, tenant_id=target_tenant
+                )
+            if not doc_id and not file_path:
+                removed += self._clear_tenant_l1(target_tenant)
+            logger.info(
+                "Applied tenant-scoped remote RAG invalidation generation=%s "
+                "tenant_id=%s doc_id=%s file_path=%s; removed %s entries.",
+                generation,
+                target_tenant,
+                doc_id,
+                file_path,
+                removed,
+            )
+            return removed
+
+        with cache._lock:
+            cache._cache.clear()
+            cache._cache_generations.clear()
+            cache._semantic_entries.clear()
+        # New Redis deployments use provenance sorted-set indexes and therefore
+        # fence global L2 invalidation without scanning. A minimal/legacy Redis
+        # client has no index primitives; retain a compatibility cleanup for
+        # that explicitly unsupported case.
+        inv_client = cache._invalidation_client()
+        if inv_client is not None and not all(
+            callable(getattr(inv_client, method, None))
+            for method in ("zadd", "zrangebyscore", "zremrangebyscore")
+        ):
+            _clear_legacy_l2_values(cache, generation)
+        logger.info(
+            "Applied global remote RAG invalidation generation=%s doc_id=%s "
+            "file_path=%s; cleared local L1 cache; L2 values are fenced lazily "
+            "by generation without an O(N) scan.",
+            generation,
+            doc_id,
+            file_path,
+        )
+        return 0
+
+    def _parse_log_events(self) -> list[dict[str, Any]]:
+        inv_client = self._log_client()
+        lrange = getattr(inv_client, "lrange", None)
+        if not callable(lrange):
+            return []
+        try:
+            raw_events = lrange(RAG_INVALIDATION_LOG_KEY, 0, -1) or []
+        except _BEST_EFFORT_ERRORS as exc:  # pragma: no cover - best effort
+            logger.debug("Could not read RAG invalidation log: %s", exc)
+            return []
+        events: list[dict[str, Any]] = []
+        for raw in raw_events:
+            try:
+                parsed = json.loads(self._cache._as_text(raw))
+            except (TypeError, ValueError):
+                continue
+            if isinstance(parsed, dict) and "generation" in parsed:
+                events.append(parsed)
+        events.sort(key=lambda item: int(item.get("generation", 0)))
+        return events
+
     def check_generation(self) -> int | None:
-        """Poll the shared generation key and apply remote invalidation if it advanced."""
+        """Poll the shared generation key and apply every missed invalidation."""
         cache = self._cache
         inv_client = cache._invalidation_client()
         if inv_client is None:
@@ -346,77 +523,58 @@ class RAGInvalidationManager:
             if raw_generation is None:
                 return cache._invalidation_generation
             generation = int(cache._as_text(raw_generation).strip())
-            if generation <= cache._invalidation_generation:
+            previous = cache._invalidation_generation
+            if generation <= previous:
                 return generation
 
-            doc_id = file_path = target_tenant = target_owner = ""
-            latest_raw = inv_client.get(RAG_INVALIDATION_LATEST_KEY)
-            if latest_raw is not None:
-                try:
-                    latest = json.loads(cache._as_text(latest_raw))
-                    doc_id = str(latest.get("doc_id", ""))
-                    file_path = str(latest.get("file_path", ""))
-                    target_tenant = str(latest.get("tenant_id", ""))
-                    target_owner = str(latest.get("owner_id", ""))
-                except (TypeError, ValueError):
-                    pass
+            events = self._parse_log_events()
+            advanced = [
+                event
+                for event in events
+                if int(event.get("generation", 0)) > previous
+            ]
+            oldest = int(events[0].get("generation", 0)) if events else generation
+            log_covers_gap = bool(advanced) and oldest <= previous + 1
 
             cache._invalidation_generation = generation
-            # When an owner_id or tenant_id is attached to the invalidation
-            # event, only evict matching entries so other tenants' warm caches
-            # stay intact.
-            if target_owner:
-                removed = self.invalidate_by_owner(
-                    target_owner, tenant_id=target_tenant or None
-                )
-                logger.info(
-                    "Applied owner-scoped remote RAG invalidation generation=%s "
-                    "tenant_id=%s owner_id=%s; removed %s entries.",
-                    generation,
-                    target_tenant or None,
-                    target_owner,
-                    removed,
-                )
-            elif target_tenant:
-                removed = self.invalidate_by_source(doc_id, tenant_id=target_tenant)
-                if file_path and file_path != doc_id:
-                    removed += self.invalidate_by_source(file_path, tenant_id=target_tenant)
-                logger.info(
-                    "Applied tenant-scoped remote RAG invalidation generation=%s "
-                    "tenant_id=%s doc_id=%s file_path=%s; removed %s entries.",
-                    generation,
-                    target_tenant,
-                    doc_id,
-                    file_path,
-                    removed,
-                )
+            if not log_covers_gap:
+                # Either the log is unavailable/empty, or this replica fell
+                # behind the bounded log. Fail safe: invalidate everything
+                # locally rather than silently keeping stale answers.
+                legacy_event: dict[str, Any] = {}
+                latest_raw = inv_client.get(RAG_INVALIDATION_LATEST_KEY)
+                if latest_raw is not None:
+                    try:
+                        parsed_latest = json.loads(cache._as_text(latest_raw))
+                        if isinstance(parsed_latest, dict):
+                            legacy_event = parsed_latest
+                    except (TypeError, ValueError):
+                        pass
+                if legacy_event:
+                    self._apply_event(legacy_event, generation)
+                else:
+                    self._apply_event(
+                        {"scope": "global", "generation": generation},
+                        generation,
+                    )
+                applied_events = [legacy_event or {"generation": generation}]
             else:
-                with cache._lock:
-                    cache._cache.clear()
-                    cache._semantic_entries.clear()
-                # New Redis deployments use provenance sorted-set indexes and
-                # therefore fence global L2 invalidation without scanning. A
-                # minimal/legacy Redis client has no index primitives; retain a
-                # compatibility cleanup for that explicitly unsupported case.
-                if not all(
-                    callable(getattr(inv_client, method, None))
-                    for method in ("zadd", "zrangebyscore", "zremrangebyscore")
-                ):
-                    _clear_legacy_l2_values(cache, generation)
-                logger.info(
-                    "Applied remote RAG invalidation generation=%s doc_id=%s file_path=%s; "
-                    "cleared local L1 cache; L2 values are fenced lazily by generation "
-                    "without an O(N) scan.",
-                    generation,
-                    doc_id,
-                    file_path,
-                )
-            for callback in list(cache._invalidation_callbacks):
-                try:
-                    callback(doc_id, file_path, generation)
-                except Exception as ex:
-                    logger.warning("RAG invalidation callback failed: %s", ex)
+                applied_events = advanced
+                for event in advanced:
+                    self._apply_event(event, generation)
+
+            for event in applied_events:
+                event_generation = int(event.get("generation", generation))
+                for callback in list(cache._invalidation_callbacks):
+                    try:
+                        callback(
+                            str(event.get("doc_id", "")),
+                            str(event.get("file_path", "")),
+                            event_generation,
+                        )
+                    except Exception as ex:
+                        logger.warning("RAG invalidation callback failed: %s", ex)
             return generation
-        except Exception as ex:
+        except _BEST_EFFORT_ERRORS as ex:
             logger.warning("Could not check RAG invalidation generation: %s", ex)
             return None

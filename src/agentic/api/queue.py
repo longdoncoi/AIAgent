@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import time
@@ -10,11 +11,46 @@ import uuid
 from collections import deque
 from collections.abc import AsyncIterator, Mapping
 from contextlib import suppress
-from dataclasses import dataclass
-from typing import Any, Literal, Protocol, cast
+from typing import cast
 
+from src.agentic.api.queue_jobs import QueueJobMixin
+from src.agentic.api.queue_scripts import (
+    ACTIVE_SLOTS_KEY as _ACTIVE_SLOTS_KEY,
+)
+from src.agentic.api.queue_scripts import (
+    APPROVAL_DEDUPE_PREFIX as _APPROVAL_DEDUPE_PREFIX,
+)
+from src.agentic.api.queue_scripts import (
+    JOB_KEY_PREFIX as _JOB_KEY_PREFIX,
+)
+from src.agentic.api.queue_scripts import (
+    JOB_QUEUE_KEY as _JOB_QUEUE_KEY,
+)
+from src.agentic.api.queue_scripts import (
+    RECLAIM_EXPIRED_JOBS_SCRIPT as _RECLAIM_EXPIRED_JOBS_SCRIPT,
+)
+from src.agentic.api.queue_scripts import (
+    RELEASE_SLOT_SCRIPT as _RELEASE_SLOT_SCRIPT,
+)
+from src.agentic.api.queue_scripts import (
+    RENEW_SLOT_SCRIPT as _RENEW_SLOT_SCRIPT,
+)
+from src.agentic.api.queue_scripts import (
+    TRY_ACQUIRE_SCRIPT as _TRY_ACQUIRE_SCRIPT,
+)
+from src.agentic.api.queue_scripts import (
+    WAIT_QUEUE_KEY as _WAIT_QUEUE_KEY,
+)
+from src.agentic.api.queue_types import (
+    JobNotFoundError,
+    JobOwnershipError,
+    QueueFullError,
+    QueueTicket,
+    QueueTimeoutError,
+    QueueUnavailableError,
+    RedisClientProto,
+)
 from src.agentic.core.config import get_settings, is_strict_env
-from src.agentic.core.schemas import ChatJobStatusResponse, ChatResponse
 from src.agentic.observability.metrics import (
     CHAT_ACTIVE_EXECUTIONS,
     CHAT_QUEUE_DEPTH,
@@ -22,169 +58,30 @@ from src.agentic.observability.metrics import (
     CHAT_QUEUE_WAIT_DURATION,
 )
 
+__all__ = [
+    "_RECLAIM_EXPIRED_JOBS_SCRIPT",
+    "ChatExecutionQueue",
+    "JobNotFoundError",
+    "JobOwnershipError",
+    "QueueFullError",
+    "QueueTicket",
+    "QueueTimeoutError",
+    "QueueUnavailableError",
+    "get_chat_queue",
+    "set_chat_queue",
+]
+
 logger = logging.getLogger(__name__)
 
 
-class _RedisClientProto(Protocol):
-    async def eval(self, script: str, numkeys: int, *keys_and_args: str) -> list[int]: ...
-    async def zremrangebyscore(self, name: str, min: str, max: float) -> int: ...
-    async def zcard(self, name: str) -> int: ...
-    async def set(
-        self,
-        name: str,
-        value: str,
-        *,
-        ex: int | float | None = None,
-        nx: bool = False,
-        xx: bool = False,
-    ) -> object: ...
-    async def get(self, name: str) -> str | bytes | None: ...
-    async def delete(self, *names: str) -> int: ...
-    async def rpush(self, name: str, *values: str) -> int: ...
-    async def llen(self, name: str) -> int: ...
-    async def lrem(self, name: str, count: int, value: str) -> int: ...
-    async def zadd(self, name: str, mapping: Mapping[str, float]) -> int: ...
-    async def zrem(self, name: str, *values: str) -> int: ...
-    async def blpop(self, keys: str, timeout: int = 0) -> tuple[str, str] | None: ...
+class ChatExecutionQueue(QueueJobMixin):
 
-_ACTIVE_SLOTS_KEY = "agentic:chat:active_slots"
-_WAIT_QUEUE_KEY = "agentic:chat:wait_queue"
-_JOB_QUEUE_KEY = "agentic:chat:job_queue"
-_JOB_INFLIGHT_KEY = "agentic:chat:job_inflight"
-_JOB_INFLIGHT_DEADLINES_KEY = "agentic:chat:job_inflight_deadlines"
-_JOB_KEY_PREFIX = "agentic:chat:job:"
-_JOB_CLAIM_PREFIX = "agentic:chat:job-claim:"
-
-# Reclaim expired in-flight async jobs back onto the ready queue.
-# KEYS[1] = inflight_deadlines zset, KEYS[2] = inflight list, KEYS[3] = job_queue list
-# ARGV[1] = now_epoch (float)
-_RECLAIM_EXPIRED_JOBS_SCRIPT = """
-local expired = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, 32)
-local moved = 0
-for _, job_id in ipairs(expired) do
-    redis.call('ZREM', KEYS[1], job_id)
-    local removed = redis.call('LREM', KEYS[2], 1, job_id)
-    if removed > 0 then
-        redis.call('RPUSH', KEYS[3], job_id)
-        moved = moved + 1
-    end
-end
-return moved
-"""
-
-# Atomic admission + FIFO queue check in Redis.
-# KEYS[1] = active_slots zset (member=ticket_id, score=expiry_epoch)
-# KEYS[2] = wait_queue zset (member=ticket_id, score=enqueue_epoch)
-# ARGV[1] = ticket_id
-# ARGV[2] = now_epoch (float)
-# ARGV[3] = active_expiry_epoch (float)
-# ARGV[4] = wait_stale_cutoff_epoch (float)
-# ARGV[5] = max_concurrent (int)
-# ARGV[6] = max_queue_depth (int)
-# Returns: {status, position, active_count, wait_count}
-# status: 1 = acquired, 0 = queued, -1 = queue_full
-_TRY_ACQUIRE_SCRIPT = """
-local now = tonumber(ARGV[2])
-local active_expiry = tonumber(ARGV[3])
-local wait_cutoff = tonumber(ARGV[4])
-local max_concurrent = tonumber(ARGV[5])
-local max_queue_depth = tonumber(ARGV[6])
-local ticket = ARGV[1]
-
-redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now)
-redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', wait_cutoff)
-
-local active = redis.call('ZCARD', KEYS[1])
-local waiting = redis.call('ZCARD', KEYS[2])
-local rank = redis.call('ZRANK', KEYS[2], ticket)
-
-if redis.call('ZSCORE', KEYS[1], ticket) ~= false then
-    return {1, 0, active, waiting}
-end
-
-if rank == false then
-    if waiting >= max_queue_depth then
-        return {-1, waiting, active, waiting}
-    end
-    redis.call('ZADD', KEYS[2], now, ticket)
-    waiting = waiting + 1
-    rank = redis.call('ZRANK', KEYS[2], ticket)
-end
-
--- Fill every currently free slot from the FIFO queue in this atomic turn.
--- This avoids the old head-only admission bottleneck when several slots are
--- released together.
-local free_slots = max_concurrent - active
-if free_slots > 0 then
-    local candidates = redis.call('ZRANGE', KEYS[2], 0, free_slots - 1)
-    for _, candidate in ipairs(candidates) do
-        redis.call('ZREM', KEYS[2], candidate)
-        redis.call('ZADD', KEYS[1], active_expiry, candidate)
-    end
-    active = active + #candidates
-    waiting = waiting - #candidates
-end
-
-if redis.call('ZSCORE', KEYS[1], ticket) ~= false then
-    return {1, 0, active, waiting}
-end
-rank = redis.call('ZRANK', KEYS[2], ticket)
-return {0, tonumber(rank) + 1, active, waiting}
-"""
-
-_RELEASE_SLOT_SCRIPT = """
-redis.call('ZREM', KEYS[1], ARGV[1])
-redis.call('ZREM', KEYS[2], ARGV[1])
-return {redis.call('ZCARD', KEYS[1]), redis.call('ZCARD', KEYS[2])}
-"""
-
-# Extend an active slot's expiry atomically, but only while the ticket is
-# still present (a slot that was reclaimed is never resurrected).
-# KEYS[1] = active_slots zset, ARGV[1] = ticket_id, ARGV[2] = new expiry epoch
-_RENEW_SLOT_SCRIPT = """
-if redis.call('ZSCORE', KEYS[1], ARGV[1]) == false then
-    return 0
-end
-redis.call('ZADD', KEYS[1], ARGV[2], ARGV[1])
-return 1
-"""
-
-
-class QueueFullError(RuntimeError):
-    """Raised when the chat waiting queue is at capacity."""
-
-
-class QueueTimeoutError(TimeoutError):
-    """Raised when a queued chat request exceeds its maximum wait timeout."""
-
-
-class QueueUnavailableError(RuntimeError):
-    """Raised in strict environments when the distributed queue Redis store is unreachable."""
-
-
-class JobNotFoundError(LookupError):
-    """Raised when an async chat job ID cannot be found."""
-
-
-class JobOwnershipError(PermissionError):
-    """Raised when a caller attempts to read another principal's async chat job."""
-
-
-@dataclass(frozen=True)
-class QueueTicket:
-    """Represents an acquired execution slot."""
-
-    ticket_id: str
-    waited_seconds: float
-
-
-class ChatExecutionQueue:
     """Admission-controlled FIFO queue for bounding concurrent chat graph executions."""
 
     def __init__(
         self,
         *,
-        redis_client: _RedisClientProto | None = None,
+        redis_client: RedisClientProto | None = None,
         local_only: bool = False,
         max_concurrent: int | None = None,
         max_queue_depth: int | None = None,
@@ -206,7 +103,7 @@ class ChatExecutionQueue:
         )
         self._active_ttl = float(max(settings.max_execution_timeout_seconds * 2, 180))
         self._local_only = local_only
-        self._redis: _RedisClientProto | None = redis_client
+        self._redis: RedisClientProto | None = redis_client
         self._owns_redis = redis_client is None
         self._local_loop: asyncio.AbstractEventLoop | None = None
         # A job that outlives the slot TTL must keep its admission slot, or the
@@ -214,6 +111,8 @@ class ChatExecutionQueue:
         self._slot_heartbeats: dict[str, asyncio.Task[None]] = {}
         self._job_heartbeats: dict[str, asyncio.Task[None]] = {}
         self._local_job_claims: set[str] = set()
+        # Maps a server-bound approval identity to the job that first queued it.
+        self._local_approval_dedupe: dict[str, tuple[str, float]] = {}
 
         # Local in-process fallback state
         self._local_lock = asyncio.Lock()
@@ -239,6 +138,7 @@ class ChatExecutionQueue:
         self._local_wait_queue.clear()
         self._local_wait_events.clear()
         self._local_job_claims.clear()
+        self._local_approval_dedupe.clear()
         self._local_jobs.clear()
         self._local_job_queue = asyncio.Queue()
 
@@ -254,7 +154,11 @@ class ChatExecutionQueue:
         # In "auto" mode outside strict envs, use Redis only when explicitly enabled.
         return bool(settings.enable_redis_rate_limit or settings.use_redis_checkpoint)
 
-    def _get_redis(self) -> _RedisClientProto | None:
+    def uses_distributed_backend(self) -> bool:
+        """True when jobs are executed by a worker pool instead of this process."""
+        return self._use_redis()
+
+    def _get_redis(self) -> RedisClientProto | None:
         if not self._use_redis():
             return None
         if self._redis is not None:
@@ -263,7 +167,7 @@ class ChatExecutionQueue:
         from src.agentic.core.redis import get_async_redis_client
 
         client = cast(
-            _RedisClientProto | None,
+            RedisClientProto | None,
             get_async_redis_client(settings.redis_state_url or settings.redis_url),
         )
         if client is None and (is_strict_env(settings) or settings.chat_queue_backend == "redis"):
@@ -308,7 +212,7 @@ class ChatExecutionQueue:
                     "Chat slot heartbeat failed for ticket %s; retrying", ticket_id
                 )
                 continue
-            if not bool(cast(Any, renewed)):
+            if not bool(renewed):
                 logger.warning(
                     "Chat slot %s expired before release; stopping heartbeat.", ticket_id
                 )
@@ -675,8 +579,45 @@ class ChatExecutionQueue:
         if waiting_jobs >= self._max_queue_depth:
             CHAT_QUEUE_REJECTIONS_TOTAL.labels(reason="approval_queue_full").inc()
             raise QueueFullError("Async approval queue is full; please retry shortly.")
-        job_id = uuid.uuid4().hex
         now = time.time()
+        fingerprint = str(resume_payload.get("fingerprint") or "")
+        turn_id = str(resume_payload.get("turn_id") or "")
+        # The reservation must identify the *decision*, not just the step:
+        # approve/reject and modified inputs are distinct mutations of the same
+        # pending checkpoint and must never dedupe onto one another.
+        decision_fingerprint = json.dumps(
+            {
+                "approved": bool(resume_payload.get("approved", False)),
+                "reason": str(resume_payload.get("reason") or ""),
+                "modified_input": str(resume_payload.get("modified_input") or ""),
+                "args_digest": str(resume_payload.get("args_digest") or ""),
+                "approver_id": str(resume_payload.get("approver_id") or ""),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        dedupe_identity = "|".join(
+            (
+                tenant_id,
+                thread_id,
+                str(step_id),
+                fingerprint,
+                turn_id,
+                hashlib.sha256(decision_fingerprint.encode("utf-8")).hexdigest(),
+            )
+        )
+        dedupe_token = hashlib.sha256(dedupe_identity.encode("utf-8")).hexdigest()
+        job_id, duplicate = await self._reserve_approval_job(
+            dedupe_token, settings.chat_async_job_ttl_seconds
+        )
+        if duplicate:
+            logger.info(
+                "Approval resume for thread %s step %s is already queued as job %s",
+                thread_id,
+                step_id,
+                job_id,
+            )
+            return job_id, 0
         roles = user.get("roles")
         roles_list = list(roles) if isinstance(roles, (list, tuple)) else [str(user.get("role") or "supervisor")]
         record: dict[str, object] = {
@@ -688,6 +629,8 @@ class ChatExecutionQueue:
             "tenant_id": tenant_id,
             "step_id": step_id,
             "resume_payload": resume_payload,
+            "approval_dedupe_token": dedupe_token,
+            "resume_attempts": 0,
             "user": {"user_id": str(user.get("user_id") or "supervisor"), "tenant_id": tenant_id, "roles": roles_list},
             "status": "queued",
             "queue_position": waiting_jobs + 1,
@@ -696,259 +639,99 @@ class ChatExecutionQueue:
             "created_at": now,
             "updated_at": now,
         }
-        if not self._use_redis():
-            self._prune_local_jobs(now, settings.chat_async_job_ttl_seconds)
-            self._local_jobs[job_id] = record
-            await self._local_job_queue.put(job_id)
-            return job_id, self._local_job_queue.qsize()
-        client = self._get_redis()
-        if client is None:
-            raise QueueUnavailableError("Distributed chat queue Redis store is unavailable.")
-        await client.set(
-            f"{_JOB_KEY_PREFIX}{job_id}",
-            json.dumps(record, default=str),
-            ex=settings.chat_async_job_ttl_seconds,
-        )
-        return job_id, int(await client.rpush(_JOB_QUEUE_KEY, job_id))
-
-    def _prune_local_jobs(self, now: float, ttl_seconds: int) -> None:
-        expired = [
-            jid
-            for jid, rec in self._local_jobs.items()
-            if now - float(cast(float | int, rec.get("updated_at", now))) > ttl_seconds
-        ]
-        for jid in expired:
-            self._local_jobs.pop(jid, None)
-
-    async def _load_job_record(self, job_id: str) -> dict[str, object] | None:
-        if not self._use_redis():
-            return self._local_jobs.get(job_id)
-        client = self._get_redis()
-        if client is None:
-            return None
-        raw = await client.get(f"{_JOB_KEY_PREFIX}{job_id}")
-        if not raw:
-            return None
-        loaded = json.loads(raw)
-        return cast(dict[str, object], loaded) if isinstance(loaded, dict) else None
-
-    async def _save_job_record(self, job_id: str, record: dict[str, object]) -> None:
-        record["updated_at"] = time.time()
-        if not self._use_redis():
-            self._local_jobs[job_id] = record
-            return
-        client = self._get_redis()
-        if client is None:
-            return
-        await client.set(
-            f"{_JOB_KEY_PREFIX}{job_id}",
-            json.dumps(record, default=str),
-            ex=get_settings().chat_async_job_ttl_seconds,
-        )
-
-    async def purge_local_jobs(
-        self, owner_id: str, tenant_id: str | None, *, dry_run: bool = False
-    ) -> int:
-        """Purge local fallback job records for RTBF without touching other tenants."""
-        if self._use_redis():
-            return 0
-        matching = [
-            job_id
-            for job_id, record in self._local_jobs.items()
-            if str(record.get("owner_id") or "") == owner_id
-            and (tenant_id is None or str(record.get("tenant_id") or "") == tenant_id)
-        ]
-        if dry_run:
-            return len(matching)
-        matching_set = set(matching)
-        for job_id in matching:
-            self._local_jobs.pop(job_id, None)
-        if matching:
-            remaining: list[str] = []
-            while True:
-                try:
-                    remaining.append(self._local_job_queue.get_nowait())
-                except asyncio.QueueEmpty:
-                    break
-            for job_id in remaining:
-                if job_id not in matching_set:
-                    await self._local_job_queue.put(job_id)
-        return len(matching)
-
-    async def claim_job(self, job_id: str, worker_id: str) -> dict[str, object] | None:
-        """Atomically claim a non-terminal job before executing it."""
-        record = await self._load_job_record(job_id)
-        if record is None or record.get("status") in {"completed", "failed"}:
-            return None
-        claim_key = f"{_JOB_CLAIM_PREFIX}{job_id}"
-        if not self._use_redis():
-            if job_id in self._local_job_claims:
-                return None
-            self._local_job_claims.add(job_id)
-            return record
-        client = self._get_redis()
-        if client is None:
-            return None
-        claimed = await client.set(
-            claim_key,
-            worker_id,
-            ex=max(60, int(self._active_ttl)),
-            nx=True,
-        )
-        if not claimed:
-            return None
-        return record
-
-    async def renew_job_claim(self, job_id: str, worker_id: str) -> bool:
-        """Renew a claim only while it still belongs to this worker."""
-        if not self._use_redis():
-            return job_id in self._local_job_claims
-        client = self._get_redis()
-        if client is None:
-            return False
-        current = await client.get(f"{_JOB_CLAIM_PREFIX}{job_id}")
-        current_text = current.decode("utf-8") if isinstance(current, bytes) else str(current or "")
-        if current_text != worker_id:
-            return False
-        renewed = await client.set(
-            f"{_JOB_CLAIM_PREFIX}{job_id}",
-            worker_id,
-            ex=max(60, int(self._active_ttl)),
-            xx=True,
-        )
-        if not renewed:
-            return False
-        await client.zadd(
-            _JOB_INFLIGHT_DEADLINES_KEY,
-            {job_id: time.time() + max(60.0, float(self._active_ttl))},
-        )
-        return True
-
-    async def _renew_job_loop(self, job_id: str, worker_id: str, interval: float) -> None:
         try:
-            while True:
-                await asyncio.sleep(interval)
-                if not await self.renew_job_claim(job_id, worker_id):
-                    return
-        except asyncio.CancelledError:
+            if not self._use_redis():
+                self._prune_local_jobs(now, settings.chat_async_job_ttl_seconds)
+                self._local_jobs[job_id] = record
+                await self._local_job_queue.put(job_id)
+                return job_id, self._local_job_queue.qsize()
+            client = self._get_redis()
+            if client is None:
+                raise QueueUnavailableError(
+                    "Distributed chat queue Redis store is unavailable."
+                )
+            await client.set(
+                f"{_JOB_KEY_PREFIX}{job_id}",
+                json.dumps(record, default=str),
+                ex=settings.chat_async_job_ttl_seconds,
+            )
+            return job_id, int(await client.rpush(_JOB_QUEUE_KEY, job_id))
+        except BaseException:
+            # Never leave a reservation that points at a job which was not
+            # persisted; a retry must be able to queue the same decision.
+            await self.release_approval_dedupe(dedupe_token, job_id)
             raise
 
-    def start_job_heartbeat(self, job_id: str, worker_id: str) -> asyncio.Task[None]:
-        """Keep a long-running job claim alive until the worker finishes."""
-        existing = self._job_heartbeats.get(job_id)
-        if existing is not None and not existing.done():
-            return existing
-        interval = max(1.0, min(self._active_ttl / 3.0, 60.0))
-        task = asyncio.create_task(
-            self._renew_job_loop(job_id, worker_id, interval),
-            name=f"chat-job-heartbeat-{job_id}",
-        )
-        self._job_heartbeats[job_id] = task
-        return task
+    async def _reserve_approval_job(
+        self, dedupe_token: str, ttl_seconds: int
+    ) -> tuple[str, bool]:
+        """Reserve a unique job for a server-bound approval identity.
 
-    async def stop_job_heartbeat(self, job_id: str) -> None:
-        task = self._job_heartbeats.pop(job_id, None)
-        if task is not None:
-            task.cancel()
-            with suppress(asyncio.CancelledError):
-                await task
-
-    async def get_job_status(
-        self, job_id: str, *, owner_id: str, tenant_id: str
-    ) -> ChatJobStatusResponse:
-        """Fetch an async job status with strict owner and tenant isolation."""
-        record = await self._load_job_record(job_id)
-        if record is None:
-            raise JobNotFoundError(f"Job '{job_id}' not found.")
-        if record.get("owner_id") != owner_id or record.get("tenant_id") != tenant_id:
-            raise JobOwnershipError("Job belongs to another principal.")
-        raw_result = record.get("result")
-        parsed_result = ChatResponse.model_validate(raw_result) if isinstance(raw_result, dict) else None
-        return ChatJobStatusResponse(
-            job_id=str(record["job_id"]),
-            thread_id=str(record["thread_id"]),
-            status=cast(
-                Literal["queued", "running", "completed", "failed"],
-                record["status"],
-            ),
-            queue_position=int(cast(int | float, record.get("queue_position") or 0)),
-            result=parsed_result,
-            error=str(record["error"]) if record.get("error") is not None else None,
-            created_at=float(cast(float | int, record["created_at"])),
-            updated_at=float(cast(float | int, record["updated_at"])),
-        )
-
-    async def pop_job_id(self, timeout_seconds: float = 1.0) -> str | None:
-        """Pop the next queued job ID with at-least-once delivery semantics.
-
-        Uses Redis ``BLMOVE`` into an in-flight list paired with a visibility
-        deadline ZSET so crashed workers' jobs are reclaimed and re-queued.
+        Returns ``(job_id, duplicate)``. Duplicate submissions receive the
+        already-queued job ID and must not execute the resume a second time.
         """
         if not self._use_redis():
-            try:
-                return await asyncio.wait_for(self._local_job_queue.get(), timeout=timeout_seconds)
-            except TimeoutError:
-                return None
+            now = time.time()
+            expired = [
+                key
+                for key, (_job_id, expiry) in self._local_approval_dedupe.items()
+                if expiry <= now
+            ]
+            for key in expired:
+                self._local_approval_dedupe.pop(key, None)
+            existing = self._local_approval_dedupe.get(dedupe_token)
+            if existing is not None:
+                return existing[0], True
+            job_id = uuid.uuid4().hex
+            self._local_approval_dedupe[dedupe_token] = (
+                job_id,
+                now + ttl_seconds,
+            )
+            return job_id, False
         client = self._get_redis()
         if client is None:
-            await asyncio.sleep(timeout_seconds)
-            return None
-        now = time.time()
-        with suppress(Exception):
-            await client.eval(
-                _RECLAIM_EXPIRED_JOBS_SCRIPT,
-                3,
-                _JOB_INFLIGHT_DEADLINES_KEY,
-                _JOB_INFLIGHT_KEY,
-                _JOB_QUEUE_KEY,
-                f"{now:.6f}",
+            raise QueueUnavailableError(
+                "Distributed chat queue Redis store is unavailable."
             )
-        blmove = getattr(client, "blmove", None)
-        if callable(blmove):
-            moved = await blmove(
-                _JOB_QUEUE_KEY,
-                _JOB_INFLIGHT_KEY,
-                int(max(1, timeout_seconds)),
-                "LEFT",
-                "RIGHT",
-            )
-            if not moved:
-                return None
-            job_id = moved.decode("utf-8") if isinstance(moved, (bytes, bytearray)) else str(moved)
-            visibility_ttl = max(60.0, float(self._active_ttl))
-            await client.zadd(
-                _JOB_INFLIGHT_DEADLINES_KEY,
-                {job_id: time.time() + visibility_ttl},
-            )
-            return job_id
-        res = await client.blpop(_JOB_QUEUE_KEY, timeout=int(max(1, timeout_seconds)))
-        if not res:
-            return None
-        raw_id = res[1]
-        job_id = raw_id.decode("utf-8") if isinstance(raw_id, (bytes, bytearray)) else str(raw_id)
-        # Older Redis clients may not expose BLMOVE. Preserve at-least-once
-        # delivery by registering the popped job in the same in-flight state
-        # before handing it to a worker.
-        await client.rpush(_JOB_INFLIGHT_KEY, job_id)
-        await client.zadd(
-            _JOB_INFLIGHT_DEADLINES_KEY,
-            {job_id: time.time() + max(60.0, float(self._active_ttl))},
-        )
-        return job_id
+        key = f"{_APPROVAL_DEDUPE_PREFIX}{dedupe_token}"
+        for _ in range(2):
+            existing_raw = await client.get(key)
+            if existing_raw:
+                existing_id = (
+                    existing_raw.decode("utf-8")
+                    if isinstance(existing_raw, bytes)
+                    else str(existing_raw)
+                )
+                if await self._load_job_record(existing_id) is not None:
+                    return existing_id, True
+                # The job record expired before the reservation did.
+                await client.delete(key)
+            job_id = uuid.uuid4().hex
+            reserved = await client.set(key, job_id, ex=ttl_seconds, nx=True)
+            if reserved:
+                return job_id, False
+        raise QueueUnavailableError("Unable to reserve an approval resume slot.")
 
-    async def ack_job(self, job_id: str) -> None:
-        """Acknowledge completion (or terminal failure) of an in-flight async job."""
-        await self.stop_job_heartbeat(job_id)
-        self._local_job_claims.discard(job_id)
+    async def release_approval_dedupe(self, dedupe_token: str, job_id: str) -> None:
+        """Release a reservation without deleting a newer job's reservation."""
         if not self._use_redis():
+            existing = self._local_approval_dedupe.get(dedupe_token)
+            if existing is not None and existing[0] == job_id:
+                self._local_approval_dedupe.pop(dedupe_token, None)
             return
         client = self._get_redis()
         if client is None:
             return
+        key = f"{_APPROVAL_DEDUPE_PREFIX}{dedupe_token}"
         with suppress(Exception):
-            await client.zrem(_JOB_INFLIGHT_DEADLINES_KEY, job_id)
-            await client.lrem(_JOB_INFLIGHT_KEY, 1, job_id)
-            await client.delete(f"{_JOB_CLAIM_PREFIX}{job_id}")
+            current = await client.get(key)
+            current_id = (
+                current.decode("utf-8")
+                if isinstance(current, bytes)
+                else str(current or "")
+            )
+            if current_id == job_id:
+                await client.delete(key)
 
     async def aclose(self) -> None:
         """Clear local waiters on shutdown."""

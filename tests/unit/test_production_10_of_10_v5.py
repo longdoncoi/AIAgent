@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
 import importlib
 import json
 import sqlite3
@@ -281,17 +283,26 @@ def test_audit_record_sqlite_hash_verification_and_prod_fail_closed(
             (event_id,),
         ).fetchone()
     assert row is not None
-    expected_hash = audit.compute_audit_integrity_hash(
+    stored_details = json.loads(row[6])
+    event_hash = audit.compute_audit_integrity_hash(
         event_id=row[0],
         event_type=row[1],
         actor_id=row[2],
         thread_id=row[3],
         step_id=row[4],
         decision=row[5],
-        details=json.loads(row[6]),
+        details={k: v for k, v in stored_details.items() if k != "prev_hash"},
         created_at=row[8],
         signing_key=cfg.checkpoint_signing_key,
     )
+    expected_hash = hmac.new(
+        audit._audit_hmac_key(
+            cfg.checkpoint_signing_key,
+            integrity_version=int(stored_details.get("_integrity_version") or 1),
+        ),
+        f"{stored_details['prev_hash']}:{event_hash}".encode(),
+        hashlib.sha256,
+    ).hexdigest()
     assert row[7] == expected_hash
 
     prod_cfg = _prod_settings()
@@ -353,7 +364,17 @@ async def test_hitl_and_retention_emit_audit_events(monkeypatch: pytest.MonkeyPa
         plan=Plan(goal="run", steps=[step]),
         metadata={"user_id": "alice"},
     )
-    monkeypatch.setattr(hitl, "interrupt", lambda _payload: {"approved": True, "reason": "ok"})
+    monkeypatch.setattr(
+        hitl,
+        "interrupt",
+        lambda payload: {
+            "approved": True,
+            "reason": "ok",
+            "step_id": payload["step_id"],
+            "fingerprint": payload["fingerprint"],
+            "turn_id": payload["turn_id"],
+        },
+    )
     res = await hitl.hitl_node(state)
     assert res["approval_granted"] is True
 
@@ -574,7 +595,11 @@ async def test_context_and_thread_registry_branches(monkeypatch: pytest.MonkeyPa
     assert context.get_request_id() == "-"
 
     reg = ThreadRegistry()
-    reg.settings = Settings(environment="development")
+    reg.settings = Settings(
+        environment="development",
+        thread_registry_backend="redis",
+        redis_state_url="redis://localhost:6379/0",
+    )
     fake_redis = AsyncMock()
     fake_redis.ping = AsyncMock(return_value=True)
     fake_redis.set = AsyncMock(return_value=True)

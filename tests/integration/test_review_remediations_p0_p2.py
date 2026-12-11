@@ -284,8 +284,13 @@ async def test_p0_3_staging_inviolables_and_fail_closed_defaults(
     assert valid_staging.is_strict_environment is True
     assert valid_staging.is_production is False
 
-    # Development environment must reject hardcoded test tokens ("admin_token", "test_token", "secret")
-    dev_settings = Settings(environment="development", require_authentication=True)
+    # Development environment must reject hardcoded test tokens unless the
+    # explicit test-token flag is enabled (strict environments force it off).
+    dev_settings = Settings(
+        environment="development",
+        require_authentication=True,
+        enable_test_auth_tokens=False,
+    )
     with patch("src.agentic.api.deps.get_settings", return_value=dev_settings):
         for tok in ("admin_token", "test_token", "secret"):
             with pytest.raises(Exception) as exc_info:
@@ -332,6 +337,8 @@ async def test_p1_1_real_langgraph_hitl_pause_and_resume_zero_gauge_leak(
             config=config,
         )
         assert HITL_PENDING_APPROVALS._value.get() == before + 1
+        snapshot = await graph.aget_state(config)
+        interrupt_value = snapshot.tasks[0].interrupts[0].value
 
         with (
             patch("src.agentic.orchestrator.nodes.dispatch.get_a2a_client", return_value=_FakeA2A()),
@@ -339,7 +346,15 @@ async def test_p1_1_real_langgraph_hitl_pause_and_resume_zero_gauge_leak(
             patch("src.agentic.orchestrator.nodes.finalize.get_llm", return_value=_SynthLLM()),
         ):
             resumed = await graph.ainvoke(
-                Command(resume={"approved": True, "approver_id": "supervisor-bob"}),
+                Command(
+                    resume={
+                        "approved": True,
+                        "approver_id": "supervisor-bob",
+                        "step_id": interrupt_value["step_id"],
+                        "fingerprint": interrupt_value["fingerprint"],
+                        "turn_id": interrupt_value.get("turn_id", ""),
+                    }
+                ),
                 config=config,
             )
     assert resumed.get("final_answer")

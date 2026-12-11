@@ -2,14 +2,16 @@
 
 import asyncio
 import inspect
+import json
 import logging
 import uuid
 from collections.abc import Mapping
+from contextlib import suppress
 from pathlib import Path
-from typing import Any, Literal, Self
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field
 
 from src.agentic.api.deps import (
     require_platform_admin,
@@ -37,6 +39,9 @@ from src.agentic.workflows.rag_workflow import (
 logger = logging.getLogger(__name__)
 _AUDIT_LOGGER = logging.getLogger("agentic.audit.data_lifecycle")
 router = APIRouter(prefix="/api/v1/admin", tags=["Admin"])
+_RUNTIME_RELOAD_CHANNEL = "agentic:config:runtime-reload"
+_RUNTIME_INSTANCE_ID = uuid.uuid4().hex
+_runtime_reload_lock = asyncio.Lock()
 
 
 class PurgeRequest(BaseModel):
@@ -133,67 +138,209 @@ async def _authorize_workflow_access(
     return {"tenant_id": tenant_id, "memo": memo}
 
 
-async def _bind_approval_identity(
-    handle: object,
-    payload: dict[str, object],
-    current_user: Mapping[str, object],
-    settings: Settings,
-) -> dict[str, object]:
-    """Stamp JWT identity onto an approval and enforce four-eyes separation.
+_CDC_CONTROL_NAMES = frozenset({"enqueue_delta_event", "enqueue_delta_event_sync"})
 
-    ``approver_id`` is always overwritten from the verified token; a caller
-    cannot approve on behalf of someone else. The requester recorded by the
-    workflow must differ from the approver in strict environments.
+
+def _workflow_relative_path(value: object) -> Path | None:
+    """Return a safe relative path or ``None`` when it is absolute/traversing."""
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    relative = Path(raw)
+    if relative.is_absolute() or ".." in relative.parts or not relative.parts:
+        return None
+    return relative
+
+
+def _safe_doc_id(value: str) -> str:
+    """Reduce an attacker-controlled document id to a single safe file stem."""
+    sanitized = "".join(
+        char if (char.isalnum() or char in "._-") else "_" for char in value
+    ).strip("._-")
+    return sanitized or "document"
+
+
+def _pin_workflow_control_payload(
+    name: str,
+    payload: object,
+    *,
+    tenant_id: str,
+    is_platform_admin: bool,
+    settings: Settings,
+    memo: Mapping[str, object] | None = None,
+    caller_id: str = "",
+) -> object:
+    """Bind admin workflow control payloads to the caller's verified tenant.
+
+    Workflow IDs are tenant-authorized through the Temporal memo, but the
+    payload itself can still name another tenant's namespace (CDC metadata),
+    an arbitrary ingestion directory, or — for dynamically appended steps —
+    another tenant's RAG namespace through ``metadata``. Admin endpoints must
+    therefore rewrite tenant-owned fields and reject paths outside the
+    tenant's roots.
     """
-    tenant_id = _require_tenant_claim(current_user)
-    approver_id = str(current_user.get("user_id") or "").strip()
-    if not approver_id:
+    if (
+        name not in _CDC_CONTROL_NAMES
+        and name not in {"update_ingestion_paths", "append_step"}
+    ):
+        return payload
+    if not isinstance(payload, dict):
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="An authenticated user_id is required to approve.",
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Workflow control payload must be a JSON object.",
         )
-    bound = dict(payload)
-    bound["approver_id"] = approver_id
-    bound["tenant_id"] = tenant_id
-    bound["approver_roles"] = sorted(_user_roles(current_user))
-    query = getattr(handle, "query", None)
-    try:
-        if not callable(query):
-            raise RuntimeError("workflow handle does not support queries")
-        pending = query("get_pending_approval")
-        if inspect.isawaitable(pending):
-            pending = await pending
-    except Exception as exc:
-        if is_strict_env(settings):
+    clean = dict(payload)
+    if name == "append_step":
+        # The workflow memo is authoritative; both the caller tenant and the
+        # memo tenant are verified, so a platform admin cannot append a step
+        # into a workflow belonging to a different tenant.
+        memo_tenant = str((memo or {}).get("tenant_id") or "").strip().lower()
+        pinned_tenant = memo_tenant or tenant_id
+        memo_owner = str((memo or {}).get("owner_id") or "").strip()
+        metadata = clean.get("metadata")
+        meta = dict(metadata) if isinstance(metadata, dict) else {}
+        meta["tenant_id"] = pinned_tenant
+        if memo_owner or caller_id:
+            meta["owner_id"] = memo_owner or caller_id
+        clean["metadata"] = meta
+        return clean
+    if name in _CDC_CONTROL_NAMES:
+        doc_id = str(clean.get("doc_id") or "").strip()
+        if not doc_id:
             raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=f"Cannot verify pending approval owner: {exc}",
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="CDC event payload must include a non-empty 'doc_id'.",
+            )
+        action = str(clean.get("action") or "upsert").strip().lower()
+        if action not in {"upsert", "delete"}:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Invalid CDC action {action!r}; expected 'upsert' or 'delete'.",
+            )
+        relative = _workflow_relative_path(clean.get("file_path"))
+        if relative is None:
+            relative = (
+                Path("tenants") / tenant_id / f"delta_{_safe_doc_id(doc_id)}.md"
+            )
+        if not is_platform_admin and (
+            len(relative.parts) < 3
+            or relative.parts[0].lower() != "tenants"
+            or relative.parts[1].lower() != tenant_id.lower()
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=(
+                    "CDC file_path must stay under "
+                    f"'tenants/{tenant_id}/' for tenant administrators."
+                ),
+            )
+        clean["file_path"] = relative.as_posix()
+        clean["action"] = action
+        metadata = clean.get("metadata")
+        meta = dict(metadata) if isinstance(metadata, dict) else {}
+        meta["tenant_id"] = tenant_id
+        clean["metadata"] = meta
+        return clean
+
+    if is_platform_admin:
+        return clean
+    roots = {
+        "data_dir": (settings.data_dir / "raw" / "tenants" / tenant_id).resolve(),
+        "index_dir": (settings.data_dir / "index").resolve(),
+    }
+    for field, root in roots.items():
+        if not clean.get(field):
+            continue
+        candidate = Path(str(clean[field])).resolve()
+        try:
+            candidate.relative_to(root)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"{field} must stay under the tenant's configured root.",
             ) from exc
-        pending = None
-    if isinstance(pending, dict):
-        pending_tenant = str(pending.get("tenant_id") or "").strip().lower()
-        if pending_tenant and pending_tenant != tenant_id and not _is_platform_admin(current_user):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Pending approval belongs to a different tenant.",
+        clean[field] = str(candidate)
+    return clean
+
+
+async def apply_runtime_reload() -> None:
+    """Apply a hot reload to this pod; safe to run more than once."""
+    async with _runtime_reload_lock:
+        # 1. Reload policies & invalidate compiled sub-agent graphs so refreshed tools apply
+        reload_policy_manager()
+        try:
+            await get_mcp_client_manager().aclose()
+        except Exception:
+            logger.debug("Ignoring MCP client close during reload", exc_info=True)
+        reload_mcp_client_manager()
+        from src.agentic.a2a.client import get_a2a_client
+        from src.agentic.agents.chat.graph import reset_chat_graph
+        from src.agentic.agents.coding.graph import reset_coding_graph
+        from src.agentic.agents.rag.graph import reset_rag_graph
+
+        reset_chat_graph()
+        reset_coding_graph()
+        reset_rag_graph()
+        a2a_cli = get_a2a_client()
+        if hasattr(a2a_cli, "_local_executors"):
+            a2a_cli._local_executors.clear()
+
+        # 2. Reset gateway circuit breaker & models
+        reload_gateway_config()
+
+        # 3. Clear transient RAG cache (blocking Redis I/O off the event loop)
+        await asyncio.to_thread(get_rag_cache().clear)
+
+
+async def listen_for_runtime_reload(stop_event: asyncio.Event) -> None:
+    """Reload this pod when another replica broadcasts a config change."""
+    settings = get_settings()
+    target_url = settings.redis_url or settings.redis_state_url
+    if not target_url:
+        return
+    try:
+        from src.agentic.core.redis import get_async_redis_client
+
+        client = get_async_redis_client(target_url)
+        if client is None:
+            return
+        pubsub = client.pubsub()
+        await pubsub.subscribe(_RUNTIME_RELOAD_CHANNEL)
+    except Exception as exc:  # pragma: no cover - best effort
+        logger.warning("Runtime-reload subscriber unavailable: %s", exc)
+        return
+    try:
+        while not stop_event.is_set():
+            try:
+                message = await pubsub.get_message(
+                    ignore_subscribe_messages=True, timeout=1.0
+                )
+            except Exception as exc:  # pragma: no cover - best effort
+                logger.debug("Runtime-reload receive failed: %s", exc)
+                await asyncio.sleep(1.0)
+                continue
+            if not message:
+                await asyncio.sleep(0.05)
+                continue
+            try:
+                payload = json.loads(message.get("data") or b"{}")
+            except (TypeError, ValueError):
+                continue
+            if str(payload.get("origin") or "") == _RUNTIME_INSTANCE_ID:
+                continue
+            logger.info(
+                "Applying cluster runtime reload requested by %s",
+                payload.get("requested_by") or "unknown",
             )
-        requester_id = str(pending.get("requester_id") or "").strip()
-        if requester_id and requester_id == approver_id:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Four-eyes violation: the requester cannot approve their own action.",
-            )
-        if is_strict_env(settings) and not requester_id and not _is_platform_admin(current_user):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Pending approval has no attributable requester; access denied.",
-            )
-    elif is_strict_env(settings) and not _is_platform_admin(current_user):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Cannot verify pending approval ownership; access denied.",
-        )
-    return bound
+            try:
+                await apply_runtime_reload()
+            except Exception as exc:  # pragma: no cover - keep subscriber alive
+                logger.error("Cluster runtime reload failed: %s", exc)
+    finally:
+        with suppress(Exception):
+            await pubsub.unsubscribe(_RUNTIME_RELOAD_CHANNEL)
+        with suppress(Exception):
+            await pubsub.aclose()
 
 
 @router.post("/reload-configs")
@@ -201,37 +348,35 @@ async def reload_configs_endpoint(
     current_user: dict[str, Any] = Depends(require_platform_admin()),
 ) -> dict[str, str]:
     """Dynamically reloads policies, model gateway parameters, and cache without downtime."""
-    user_id = current_user.get("user_id", "admin")
+    user_id = str(current_user.get("user_id", "admin"))
     logger.info(f"Admin '{user_id}' requested system configuration hot-reload.")
+    await apply_runtime_reload()
 
-    # 1. Reload policies & invalidate compiled sub-agent graphs so refreshed tools apply
-    reload_policy_manager()
-    try:
-        await get_mcp_client_manager().aclose()
-    except Exception:
-        logger.debug("Ignoring MCP client close during reload", exc_info=True)
-    reload_mcp_client_manager()
-    from src.agentic.a2a.client import get_a2a_client
-    from src.agentic.agents.chat.graph import reset_chat_graph
-    from src.agentic.agents.coding.graph import reset_coding_graph
-    from src.agentic.agents.rag.graph import reset_rag_graph
+    cluster_wide = False
+    settings = get_settings()
+    target_url = settings.redis_url or settings.redis_state_url
+    if target_url:
+        try:
+            from src.agentic.core.redis import get_async_redis_client
 
-    reset_chat_graph()
-    reset_coding_graph()
-    reset_rag_graph()
-    a2a_cli = get_a2a_client()
-    if hasattr(a2a_cli, "_local_executors"):
-        a2a_cli._local_executors.clear()
-
-    # 2. Reset gateway circuit breaker & models
-    reload_gateway_config()
-
-    # 3. Clear transient RAG cache (blocking Redis I/O off the event loop)
-    await asyncio.to_thread(get_rag_cache().clear)
+            client = get_async_redis_client(target_url)
+            if client is not None:
+                await client.publish(
+                    _RUNTIME_RELOAD_CHANNEL,
+                    json.dumps(
+                        {"origin": _RUNTIME_INSTANCE_ID, "requested_by": user_id}
+                    ),
+                )
+                cluster_wide = True
+        except Exception as exc:
+            logger.warning("Could not broadcast runtime reload: %s", exc)
 
     return {
         "status": "ok",
-        "message": "Policies, Model Gateway routing, and RAG cache reloaded successfully.",
+        "message": (
+            "Policies, Model Gateway routing, and RAG cache reloaded successfully."
+        ),
+        "scope": "cluster" if cluster_wide else "pod",
     }
 
 
@@ -409,62 +554,29 @@ class WorkflowSignalRequest(BaseModel):
         "pause",
         "resume",
         "cancel_execution",
-        "submit_approval",
         "cancel_ingestion",
         "enqueue_delta_event",
     ]
     payload: dict[str, Any] | str | None = None
-
-    @model_validator(mode="after")
-    def _require_step_bound_approval(self) -> Self:
-        """HITL signals must name the exact pending step they approve."""
-        if self.signal_name != "submit_approval":
-            return self
-        payload = self.payload
-        if not isinstance(payload, dict) or "approved" not in payload:
-            raise ValueError(
-                "submit_approval payload must be an object containing 'approved'."
-            )
-        if not str(payload.get("step_id") or "").strip():
-            raise ValueError(
-                "submit_approval payload must include the pending 'step_id'."
-            )
-        return self
 
 
 class WorkflowUpdateRequest(BaseModel):
     """Allowlisted Temporal synchronous update request payload."""
 
     update_name: Literal[
-        "approve_and_continue",
         "append_step",
         "enqueue_delta_event_sync",
         "update_ingestion_paths",
     ]
     payload: dict[str, Any]
 
-    @model_validator(mode="after")
-    def _require_step_bound_approval(self) -> Self:
-        """HITL updates must name the exact pending step they approve."""
-        if self.update_name != "approve_and_continue":
-            return self
-        if "approved" not in self.payload:
-            raise ValueError(
-                "approve_and_continue payload must contain 'approved'."
-            )
-        if not str(self.payload.get("step_id") or "").strip():
-            raise ValueError(
-                "approve_and_continue payload must include the pending 'step_id'."
-            )
-        return self
-
 
 @router.get("/workflows/{workflow_id}/status")
 async def query_workflow_status_endpoint(
     workflow_id: str,
-    query_name: Literal[
-        "get_status", "get_progress", "get_results", "get_pending_approval"
-    ] = Query(default="get_status"),
+    query_name: Literal["get_status", "get_progress", "get_results"] = Query(
+        default="get_status"
+    ),
     current_user: dict[str, Any] = Depends(require_tenant_admin()),
 ) -> dict[str, Any]:
     """Query live deterministic state from a running or completed Temporal workflow."""
@@ -495,12 +607,16 @@ async def signal_workflow_endpoint(
     try:
         client = await get_temporal_client(settings)
         handle = client.get_workflow_handle(workflow_id)
-        await _authorize_workflow_access(handle, current_user, settings)
-        payload: dict[str, object] | str | None = req.payload
-        if req.signal_name == "submit_approval" and isinstance(payload, dict):
-            payload = await _bind_approval_identity(
-                handle, payload, current_user, settings
-            )
+        auth = await _authorize_workflow_access(handle, current_user, settings)
+        payload = _pin_workflow_control_payload(
+            req.signal_name,
+            req.payload,
+            tenant_id=str(auth["tenant_id"]),
+            is_platform_admin=_is_platform_admin(current_user),
+            settings=settings,
+            memo=auth.get("memo") if isinstance(auth.get("memo"), Mapping) else None,
+            caller_id=str(current_user.get("user_id") or ""),
+        )
         if payload is not None:
             await handle.signal(req.signal_name, payload)
         else:
@@ -530,12 +646,16 @@ async def update_workflow_endpoint(
     try:
         client = await get_temporal_client(settings)
         handle = client.get_workflow_handle(workflow_id)
-        await _authorize_workflow_access(handle, current_user, settings)
-        payload = req.payload
-        if req.update_name == "approve_and_continue":
-            payload = await _bind_approval_identity(
-                handle, payload, current_user, settings
-            )
+        auth = await _authorize_workflow_access(handle, current_user, settings)
+        payload = _pin_workflow_control_payload(
+            req.update_name,
+            req.payload,
+            tenant_id=str(auth["tenant_id"]),
+            is_platform_admin=_is_platform_admin(current_user),
+            settings=settings,
+            memo=auth.get("memo") if isinstance(auth.get("memo"), Mapping) else None,
+            caller_id=str(current_user.get("user_id") or ""),
+        )
         result = await handle.execute_update(req.update_name, payload)
         return {
             "status": "updated",

@@ -47,6 +47,32 @@ def test_load_soak_is_one_hundred_users_for_five_minutes() -> None:
     assert "LOCUST_AUTH_TOKEN" in text
 
 
+def test_load_1000_profile_is_one_thousand_sessions_with_slo_gate() -> None:
+    workflow = _workflow("live-e2e.yml")
+    jobs = workflow["jobs"]
+    assert isinstance(jobs, dict)
+    profile = jobs["load-1000"]
+    assert profile["needs"] == ["live-e2e"]
+    text = yaml.safe_dump(profile)
+    assert "scripts/load_test_1000_sessions.py" in text
+    assert "--mode http" in text
+    assert "--sessions 1000" in text
+    assert "--concurrency 1000" in text
+    assert "E2E_BEARER_TOKEN" in text
+
+
+def test_load_1000_gate_is_strict_for_deployed_and_deadlock_only_locally() -> None:
+    from scripts.load_test_1000_sessions import _gate_failures
+
+    assert _gate_failures(0.0, 2600.0, 4700.0, strict_latency=True) != []
+    assert _gate_failures(0.0, 2000.0, 4000.0, strict_latency=True) == []
+    # The single-process profile accepts saturation but still catches a hung
+    # queue that pushes the P99 past the deadlock guard.
+    assert _gate_failures(0.0, 6000.0, 12000.0, strict_latency=False) == []
+    assert _gate_failures(0.0, 6000.0, 30000.0, strict_latency=False) != []
+    assert _gate_failures(0.002, 100.0, 200.0, strict_latency=False) != []
+
+
 def test_chaos_workflow_requires_a_cluster_runner_and_confirmation() -> None:
     workflow = _workflow("live-e2e.yml")
     jobs = workflow["jobs"]

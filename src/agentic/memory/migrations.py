@@ -97,15 +97,10 @@ def run_database_migrations(
     """
     settings = get_settings()
     target_uri = db_uri or settings.postgres_migration_uri or settings.postgres_uri
-    parsed_target = urlparse(target_uri)
-    local_test_endpoint = (
-        str(getattr(settings, "environment", "production")).lower() == "test"
-        and (parsed_target.hostname or "").lower() in {"localhost", "127.0.0.1", "::1"}
-    )
     should_verify = (
         verify_reachability
         if verify_reachability is not None
-        else not local_test_endpoint
+        else not bool(getattr(settings, "migration_skip_reachability_check", False))
     )
     if should_verify and not _is_db_reachable(target_uri):
         raise RuntimeError(

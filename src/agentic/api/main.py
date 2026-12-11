@@ -92,6 +92,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
     stop_poller = asyncio.Event()
     poller = asyncio.create_task(_poll_rag_invalidation(stop_poller))
+    from src.agentic.api.routes.admin import listen_for_runtime_reload
+
+    reload_listener = asyncio.create_task(listen_for_runtime_reload(stop_poller))
     try:
         strict = is_strict_env(settings)
         if strict:
@@ -137,6 +140,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         poller.cancel()
         with suppress(asyncio.CancelledError, Exception):
             await poller
+        reload_listener.cancel()
+        with suppress(asyncio.CancelledError, Exception):
+            await reload_listener
         logger.info("Shutting down Agentic Platform...")
         for label, closer in (
             ("background tasks", _close_background_tasks),

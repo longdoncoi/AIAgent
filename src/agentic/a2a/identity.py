@@ -36,24 +36,27 @@ _MAX_SEEN_NONCES = 8192
 
 def _consume_nonce(nonce: str, ttl_seconds: int, settings: Settings | None = None) -> None:
     """Reject replayed A2A envelope nonces across Redis (when available) and local memory."""
-    if (
-        settings is not None
-        and settings.environment != "test"
-        and (settings.redis_state_url or settings.redis_url)
-    ):
+    strict = settings is not None and is_strict_env(settings)
+    if strict and not getattr(settings, "redis_state_url", None):
+        raise RuntimeError("A2A nonce store is unavailable in a strict environment")
+    if settings is not None and settings.redis_state_url:
         try:
-            client = get_redis_client(settings.redis_state_url or settings.redis_url)
-            if client is not None:
-                acquired = client.set(
-                    f"agentic:a2a:nonce:{nonce}", "1", nx=True, ex=ttl_seconds
-                )
-                if not acquired:
-                    raise ValueError("replayed A2A identity envelope nonce")
-                return
+            client = get_redis_client(settings.redis_state_url)
+            if client is None:
+                raise RuntimeError("A2A nonce store is unavailable")
+            acquired = client.set(
+                f"agentic:a2a:nonce:{nonce}", "1", nx=True, ex=ttl_seconds
+            )
+            if not acquired:
+                raise ValueError("replayed A2A identity envelope nonce")
+            return
         except ValueError:
             raise
-        except Exception:
-            pass
+        except Exception as exc:
+            if strict:
+                raise RuntimeError(
+                    "A2A nonce store is unavailable in a strict environment"
+                ) from exc
     now = time.time()
     expires_at = now + ttl_seconds
     with _NONCE_LOCK:
@@ -105,7 +108,13 @@ def sign_request(
     request: Any, settings: Settings, *, ttl_seconds: int | None = None
 ) -> None:
     """Attach a short-lived signature covering identity, payload, and routing fields."""
-    if not settings.approval_private_key:
+    delegated = bool(settings.delegated_worker_private_key)
+    private_material = (
+        settings.delegated_worker_private_key
+        if delegated
+        else settings.approval_private_key
+    )
+    if not private_material:
         if is_strict_env(settings):
             raise ValueError("A2A envelope signing key is unavailable")
         return
@@ -114,12 +123,17 @@ def sign_request(
     bounded_ttl = (
         min(900, max(120, int(ttl_seconds))) if ttl_seconds is not None else None
     )
-    private_key = Ed25519PrivateKey.from_private_bytes(_decode(settings.approval_private_key))
+    private_key = Ed25519PrivateKey.from_private_bytes(_decode(private_material))
     signature = private_key.sign(_canonical(request, issued_at, bounded_ttl, nonce))
+    configured_kid = (
+        settings.delegated_worker_key_id
+        if delegated
+        else settings.approval_key_id
+    )
     envelope: dict[str, Any] = {
         "issued_at": issued_at,
         "nonce": nonce,
-        "kid": settings.approval_key_id or _key_id(private_key.public_key().public_bytes_raw()),
+        "kid": configured_kid or _key_id(private_key.public_key().public_bytes_raw()),
         "signature": base64.urlsafe_b64encode(signature).decode("ascii").rstrip("="),
     }
     if bounded_ttl is not None:
@@ -163,6 +177,15 @@ def verify_request(
             public_key = None
     if public_key is None:
         public_key = settings.approval_previous_public_keys.get(raw_kid)
+    delegated_public_key = settings.delegated_worker_public_key
+    if public_key is None and delegated_public_key:
+        delegated_kid = settings.delegated_worker_key_id or _key_id(
+            _decode(delegated_public_key)
+        )
+        if hmac.compare_digest(
+            raw_kid.encode("utf-8"), delegated_kid.encode("utf-8")
+        ):
+            public_key = delegated_public_key
     if not public_key:
         raise ValueError("A2A envelope verification key is unavailable or untrusted")
 

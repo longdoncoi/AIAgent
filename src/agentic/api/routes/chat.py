@@ -29,6 +29,11 @@ from src.agentic.api.queue import (
     get_chat_queue,
 )
 from src.agentic.core.config import get_settings
+from src.agentic.core.deadline import (
+    ExecutionDeadlineExceeded,
+    ExecutionLeaseLost,
+    run_with_deadline,
+)
 from src.agentic.core.errors import GuardrailUnavailable, GuardrailViolation
 from src.agentic.core.execution_context import (
     ToolExecutionContext,
@@ -235,11 +240,12 @@ async def chat_endpoint(
 
     lease_token = ""
     lease_heartbeat: asyncio.Task[None] | None = None
+    lease_lost = asyncio.Event()
     try:
         try:
             lease_token = await registry.acquire_lease(thread_id, owner_id, tenant_id)
             lease_heartbeat = registry.start_lease_heartbeat(
-                thread_id, lease_token, tenant_id
+                thread_id, lease_token, tenant_id, lost_event=lease_lost
             )
         except ThreadBusyError as exc:
             raise HTTPException(
@@ -266,10 +272,25 @@ async def chat_endpoint(
         allocation_token = set_tool_execution_context(exec_ctx)
         try:
             with retry_budget_scope():
-                final_state = await graph.ainvoke(initial_input, config=config)
+                final_state = await run_with_deadline(
+                    graph.ainvoke(initial_input, config=config),
+                    timeout=float(settings.graph_execution_timeout_seconds),
+                    lease_lost=lease_lost,
+                    label=f"chat thread {thread_id}",
+                )
                 # Read the interrupt snapshot while the lease is still held: a concurrent
                 # request must not advance the same checkpoint between invoke and read.
                 state_snapshot = await _graph_state(graph, config)
+        except ExecutionLeaseLost as exc:
+            raise HTTPException(
+                status_code=409,
+                detail="Thread ownership was lost during execution; the result was discarded.",
+            ) from exc
+        except ExecutionDeadlineExceeded as exc:
+            raise HTTPException(
+                status_code=504,
+                detail="Agent execution timed out.",
+            ) from exc
         except Exception as e:
             logger.error(f"Execution error on thread {thread_id}: {e}", exc_info=True)
             raise HTTPException(status_code=500, detail="Agent execution failed.") from e
@@ -408,12 +429,13 @@ async def chat_stream_endpoint(
 
     lease_token = ""
     lease_heartbeat: asyncio.Task[None] | None = None
+    lease_lost = asyncio.Event()
     slot_ticket: QueueTicket | None = None
     if not ownership_error:
         try:
             lease_token = await registry.acquire_lease(thread_id, owner_id, tenant_id)
             lease_heartbeat = registry.start_lease_heartbeat(
-                thread_id, lease_token, tenant_id
+                thread_id, lease_token, tenant_id, lost_event=lease_lost
             )
         except ThreadBusyError:
             async def busy_gen() -> AsyncIterator[dict[str, typing.Any]]:
@@ -453,6 +475,7 @@ async def chat_stream_endpoint(
     slot_state: dict[str, object] = {
         "lease_token": lease_token,
         "lease_heartbeat": lease_heartbeat,
+        "lease_lost": lease_lost,
         "slot_ticket": slot_ticket,
     }
 
@@ -565,6 +588,41 @@ async def _finalize_stream_output(
         )
     return emitted, first_token_emitted
 
+
+async def _bounded_graph_events(
+    graph: typing.Any,
+    initial_input: dict[str, object],
+    *,
+    config: dict[str, object],
+    lease_lost: asyncio.Event | None,
+) -> AsyncIterator[dict[str, typing.Any]]:
+    """Yield graph events under a total deadline and the live thread lease.
+
+    A streaming run otherwise has no upper bound: a stalled provider can keep a
+    worker and lease alive forever, and a worker that already lost the lease can
+    still stream a result for a thread another replica now owns.
+    """
+    timeout = float(get_settings().graph_execution_timeout_seconds)
+    try:
+        async with asyncio.timeout(timeout):
+            async for event in graph.astream_events(
+                initial_input, config=config, version="v2"
+            ):
+                if lease_lost is not None and lease_lost.is_set():
+                    raise ExecutionLeaseLost(
+                        "thread lease lost during streaming execution"
+                    )
+                yield event
+    except ExecutionLeaseLost:
+        yield {
+            "__stream_error__": (
+                "Thread ownership was lost during execution; the result was discarded."
+            )
+        }
+    except TimeoutError:
+        yield {"__stream_error__": "Agent execution timed out."}
+
+
 async def _stream_event_generator(
     *,
     graph: typing.Any,
@@ -638,8 +696,12 @@ async def _stream_event_generator(
                 slot_state["lease_token"] = await registry.acquire_lease(
                     thread_id, owner_id, tenant_id
                 )
+                fallback_lost = slot_state.get("lease_lost")
                 slot_state["lease_heartbeat"] = registry.start_lease_heartbeat(
-                    thread_id, str(slot_state["lease_token"]), tenant_id
+                    thread_id,
+                    str(slot_state["lease_token"]),
+                    tenant_id,
+                    lost_event=fallback_lost if isinstance(fallback_lost, asyncio.Event) else None,
                 )
             except ThreadBusyError:
                 yield {
@@ -664,7 +726,21 @@ async def _stream_event_generator(
         }
 
         _RETRY_BUDGET_VAR.set(RetryBudget())
-        async for event in graph.astream_events(initial_input, config=config, version="v2"):
+        lease_lost = slot_state.get("lease_lost")
+        if not isinstance(lease_lost, asyncio.Event):
+            lease_lost = None
+        async for event in _bounded_graph_events(
+            graph, initial_input, config=config, lease_lost=lease_lost
+        ):
+            stream_error = event.get("__stream_error__")
+            if stream_error:
+                yield {
+                    "event": "error",
+                    "data": json.dumps(
+                        {"error": str(stream_error), "trace_id": active_trace_id}
+                    ),
+                }
+                return
             kind = event.get("event")
             event_name = str(event.get("name") or "")
             node_name = event.get("metadata", {}).get("langgraph_node") or event_name

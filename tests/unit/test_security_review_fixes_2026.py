@@ -409,11 +409,8 @@ def test_planner_dto_cannot_set_status_output_or_risk() -> None:
 
 
 @pytest.mark.asyncio
-async def test_admin_workflow_tenant_and_four_eyes_binding() -> None:
-    from src.agentic.api.routes.admin import (
-        _authorize_workflow_access,
-        _bind_approval_identity,
-    )
+async def test_admin_workflow_tenant_authorization() -> None:
+    from src.agentic.api.routes.admin import _authorize_workflow_access
 
     strict = SimpleNamespace(environment="production")
 
@@ -429,31 +426,14 @@ async def test_admin_workflow_tenant_and_four_eyes_binding() -> None:
         await _authorize_workflow_access(_OtherTenantHandle(), user, strict)
     assert tenant_exc.value.status_code == 403
 
-    class _SameRequesterHandle:
-        async def query(self, _name: str) -> Any:
-            return {"requester_id": "alice", "tenant_id": "acme"}
+    class _SameTenantHandle:
+        async def describe(self) -> Any:
+            return SimpleNamespace(memo={"tenant_id": "acme"})
 
-    with pytest.raises(HTTPException) as four_eyes_exc:
-        await _bind_approval_identity(
-            _SameRequesterHandle(),
-            {"approved": True, "step_id": "s1", "approver_id": "bob"},
-            user,
-            strict,
-        )
-    assert four_eyes_exc.value.status_code == 403
-
-    class _ValidHandle:
-        async def query(self, _name: str) -> Any:
-            return {"requester_id": "bob", "tenant_id": "acme"}
-
-    bound = await _bind_approval_identity(
-        _ValidHandle(),
-        {"approved": True, "step_id": "s1", "approver_id": "spoofed"},
-        user,
-        strict,
-    )
-    assert bound["approver_id"] == "alice"
-    assert bound["tenant_id"] == "acme"
+    # Four-eyes approval binding is enforced on the HITL approvals endpoint
+    # (``src/agentic/api/routes/approvals.py``); the Temporal approval signal
+    # path was removed with the dead workflow HITL implementation.
+    await _authorize_workflow_access(_SameTenantHandle(), user, strict)
 
 
 @pytest.mark.asyncio

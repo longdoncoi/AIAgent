@@ -181,6 +181,9 @@ def normalize_sse_payload(
                     "tool_name": str(data_payload.get("tool_name") or ""),
                     "arguments": dict(data_payload.get("arguments") or {}),
                     "args_digest": str(data_payload.get("args_digest") or ""),
+                    "completed_tool_calls": list(
+                        data_payload.get("completed_tool_calls") or []
+                    ),
                 }
             ]
         if state == "completed":

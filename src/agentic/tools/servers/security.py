@@ -6,13 +6,18 @@ again at this final trust boundary using a one-time grant bound to the exact
 tool name and arguments.
 """
 
+from __future__ import annotations
+
 import asyncio
 import hmac
 import json
 import logging
 import re
 from contextvars import ContextVar, Token
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
+
+if TYPE_CHECKING:
+    from mcp.server.transport_security import TransportSecuritySettings
 
 from src.agentic.core.config import get_settings, is_strict_env
 from src.agentic.safety.approvals import verify_tool_call_grant
@@ -103,6 +108,7 @@ class MCPServiceAuthMiddleware:
         send: Any,
         *,
         tenant_id: str | None = None,
+        caller: str | None = None,
     ) -> bool:
         """Fail closed for approval-gated JSON-RPC ``tools/call`` requests."""
         if not body:
@@ -115,6 +121,12 @@ class MCPServiceAuthMiddleware:
 
         requests = payload if isinstance(payload, list) else [payload]
         policy = get_policy_manager()
+        service_agents = {
+            str(key).strip().lower().replace("_", "-"): str(value).strip()
+            for key, value in (getattr(self.settings, "mcp_service_agents", {}) or {}).items()
+        }
+        mapped_agent = service_agents.get(str(caller or "").strip().lower().replace("_", "-"))
+        agent_key = policy.find_agent_key(mapped_agent or caller or "")
         for request in requests:
             if not isinstance(request, dict):
                 continue
@@ -136,6 +148,16 @@ class MCPServiceAuthMiddleware:
                 continue
             params = request.get("params") or {}
             tool_name = str(params.get("name") or "")
+            # Enforce the per-agent allowlist at the final trust boundary.
+            # Client-side checks are defence in depth, not the control.
+            if agent_key is not None and not policy.is_tool_allowed(agent_key, tool_name):
+                logger.warning(
+                    "Denied MCP tool '%s' for authenticated agent '%s'", tool_name, agent_key
+                )
+                await self._deny(
+                    send, 403, "Tool is not allowed for the authenticated agent."
+                )
+                return False
             arguments = params.get("arguments") or {}
             if not policy.is_approval_required(tool_name):
                 continue
@@ -163,17 +185,23 @@ class MCPServiceAuthMiddleware:
             await self._ok(send)
             return
         headers = {key.lower(): value for key, value in scope.get("headers", [])}
+        authenticated_service = ""
         if scope.get("type") == "http" and self.settings.require_authentication:
             supplied = headers.get(b"x-internal-service-token", b"").decode("utf-8")
             service_name = headers.get(b"x-internal-service-name", b"").decode("utf-8").strip().lower()
-            configured_token = getattr(self.settings, "s2s_service_tokens", {}).get(service_name)
+            # Kubernetes service names use hyphens; policy/config keys commonly
+            # use underscores. Normalize once for every downstream check.
+            service_name = service_name.replace("_", "-")
+            authenticated_service = service_name
+            configured_tokens = {
+                str(key).strip().lower().replace("_", "-"): value
+                for key, value in getattr(self.settings, "s2s_service_tokens", {}).items()
+            }
+            configured_token = configured_tokens.get(service_name)
             allowed_callers = {
-                str(item).strip().lower()
+                str(item).strip().lower().replace("_", "-")
                 for item in getattr(self.settings, "mcp_allowed_callers", [])
             }
-            if self.settings.is_strict_environment and service_name not in allowed_callers:
-                await self._deny(send, 403, "Service is not allowed to call this MCP server.")
-                return
             valid_tokens = (
                 [configured_token]
                 if configured_token
@@ -186,7 +214,14 @@ class MCPServiceAuthMiddleware:
                 tok and hmac.compare_digest(supplied_bytes, tok.encode("utf-8"))
                 for tok in valid_tokens
             ):
+                # Authenticate the caller before echoing any allowlist detail.
                 await self._deny(send, 401, "Unauthorized")
+                return
+            # Caller allowlisting is a server-side control in every
+            # environment; relying on the client to present an allowlisted
+            # name without checking it here would be no control at all.
+            if allowed_callers and service_name not in allowed_callers:
+                await self._deny(send, 403, "Service is not allowed to call this MCP server.")
                 return
         tenant_token: Token[str | None] | None = None
         if scope.get("type") == "http" and scope.get("method") == "POST":
@@ -207,13 +242,35 @@ class MCPServiceAuthMiddleware:
             if raw_tenant and not _TENANT_RE.fullmatch(raw_tenant):
                 await self._deny(send, 403, "Invalid tenant header.")
                 return
+            tenant_bindings = getattr(self.settings, "mcp_service_tenants", {}) or {}
+            if tenant_bindings:
+                normalized_bindings = {
+                    str(key).strip().lower().replace("_", "-"): tenants
+                    for key, tenants in tenant_bindings.items()
+                }
+                allowed_tenants = {
+                    str(tenant).strip().lower()
+                    for tenant in normalized_bindings.get(authenticated_service, [])
+                    if str(tenant).strip()
+                }
+                # The tenant header is caller-controlled; only the
+                # authenticated service identity can authorize it.
+                if not allowed_tenants or raw_tenant not in allowed_tenants:
+                    await self._deny(
+                        send, 403, "Tenant is not bound to this service identity."
+                    )
+                    return
             if is_strict_env(self.settings) and not raw_tenant:
                 # Tools must never fall back to a shared tenant namespace in
                 # production/staging: an S2S caller must identify its tenant.
                 await self._deny(send, 403, "Tenant header is required.")
                 return
             if not await self._authorize_tool_call(
-                headers, body, send, tenant_id=raw_tenant or None
+                headers,
+                body,
+                send,
+                tenant_id=raw_tenant or None,
+                caller=authenticated_service,
             ):
                 return
             receive = replay_receive
@@ -223,6 +280,46 @@ class MCPServiceAuthMiddleware:
         finally:
             if tenant_token is not None:
                 reset_mcp_tenant(tenant_token)
+
+
+def _mcp_transport_security(port: int) -> TransportSecuritySettings:
+    """Allow the deployment's service DNS names through DNS-rebinding checks.
+
+    ``MCPServer.streamable_http_app`` defaults to loopback-only Host headers,
+    which rejects Kubernetes service names such as
+    ``agentic-mcp-repo-svc:9002``. Build an explicit allowlist from the
+    configured MCP URLs plus loopback and operator-supplied hosts.
+    """
+    from urllib.parse import urlparse
+
+    from mcp.server.transport_security import TransportSecuritySettings
+
+    settings = get_settings()
+    hosts = {
+        f"127.0.0.1:{port}",
+        f"localhost:{port}",
+        f"[::1]:{port}",
+        f"0.0.0.0:{port}",
+    }
+    for attr in ("mcp_code_exec_url", "mcp_repo_url", "mcp_web_search_url"):
+        parsed = urlparse(str(getattr(settings, attr, "") or ""))
+        if parsed.netloc:
+            hosts.add(parsed.netloc)
+        if parsed.hostname:
+            hosts.add(f"{parsed.hostname}:{parsed.port or port}")
+    for extra in getattr(settings, "mcp_allowed_hosts", ()) or ():
+        value = str(extra).strip()
+        if value:
+            hosts.add(value)
+    ordered = sorted(hosts)
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=ordered,
+        allowed_origins=sorted(
+            {f"http://{host}" for host in ordered}
+            | {f"https://{host}" for host in ordered}
+        ),
+    )
 
 
 def run_mcp_server(mcp: Any, *, transport: str, port: int) -> None:
@@ -237,7 +334,12 @@ def run_mcp_server(mcp: Any, *, transport: str, port: int) -> None:
         factory = getattr(mcp, "streamable_http_app", None)
         if callable(factory):
             try:
-                app = factory(stateless_http=True, json_response=True)
+                app = factory(
+                    stateless_http=True,
+                    json_response=True,
+                    transport_security=_mcp_transport_security(port),
+                    host="0.0.0.0",
+                )
             except TypeError:
                 # Compatibility fallback for older MCPServer/FastMCP app signatures.
                 app = factory()

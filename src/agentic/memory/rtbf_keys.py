@@ -61,6 +61,7 @@ def _redis_patterns(
                 (
                     f"{_CHECKPOINT_KEY_PREFIX}:tenant:{tenant_component}:{escaped}:*",
                     f"{_CHECKPOINT_KEY_PREFIX}:writes:tenant:{tenant_component}:{escaped}:*",
+                    f"{_CHECKPOINT_KEY_PREFIX}:blobs:tenant:{tenant_component}:{escaped}:*",
                     f"{_CHECKPOINT_KEY_PREFIX}:index:tenant:{tenant_component}:{escaped}",
                     f"{_CHECKPOINT_KEY_PREFIX}:index:tenant:{tenant_component}:{escaped}:*",
                 )
@@ -75,6 +76,7 @@ def _redis_patterns(
                     (
                         f"{_CHECKPOINT_KEY_PREFIX}:tenant:default:{escaped}:*",
                         f"{_CHECKPOINT_KEY_PREFIX}:writes:tenant:default:{escaped}:*",
+                        f"{_CHECKPOINT_KEY_PREFIX}:blobs:tenant:default:{escaped}:*",
                         f"{_CHECKPOINT_KEY_PREFIX}:index:tenant:default:{escaped}",
                         f"{_CHECKPOINT_KEY_PREFIX}:index:tenant:default:{escaped}:*",
                     )
@@ -87,10 +89,12 @@ def _redis_patterns(
                 (
                     f"{_CHECKPOINT_KEY_PREFIX}:{escaped}:*",
                     f"{_CHECKPOINT_KEY_PREFIX}:writes:{escaped}:*",
+                    f"{_CHECKPOINT_KEY_PREFIX}:blobs:{escaped}:*",
                     f"{_CHECKPOINT_KEY_PREFIX}:index:{escaped}",
                     f"{_CHECKPOINT_KEY_PREFIX}:index:{escaped}:*",
                     f"{_CHECKPOINT_KEY_PREFIX}:tenant:*:{escaped}:*",
                     f"{_CHECKPOINT_KEY_PREFIX}:writes:tenant:*:{escaped}:*",
+                    f"{_CHECKPOINT_KEY_PREFIX}:blobs:tenant:*:{escaped}:*",
                     # Index keys have no trailing checkpoint id.
                     f"{_CHECKPOINT_KEY_PREFIX}:index:tenant:*:{escaped}",
                     f"{_CHECKPOINT_KEY_PREFIX}:index:tenant:*:{escaped}:*",

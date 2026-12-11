@@ -627,7 +627,14 @@ async def test_p1_two_phase_tool_call_hitl_approval(monkeypatch: pytest.MonkeyPa
 
     def _approve_tool(payload: dict) -> dict:
         captured_interrupts.append(payload)
-        return {"approved": True, "approver_id": "bob"}
+        return {
+            "approved": True,
+            "approver_id": "bob",
+            "step_id": payload["step_id"],
+            "fingerprint": payload["fingerprint"],
+            "turn_id": payload["turn_id"],
+            "args_digest": payload.get("args_digest"),
+        }
 
     monkeypatch.setattr("src.agentic.orchestrator.nodes.hitl.interrupt", _approve_tool)
     monkeypatch.setattr("src.agentic.orchestrator.nodes.hitl.record_audit_event", lambda **kw: "ok")

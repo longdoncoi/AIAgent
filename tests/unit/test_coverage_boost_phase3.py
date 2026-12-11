@@ -183,14 +183,21 @@ async def test_api_deps_get_current_user():
     assert exc_info.value.status_code == 401
     assert "Invalid authorization header format" in exc_info.value.detail
 
-    # Case 4: Hardcoded test tokens only accepted in "test", NEVER in "development"
-    with patch.object(settings, "environment", "development"):
+    # Case 4: Hardcoded test tokens require the explicit test flag and a
+    # non-strict environment; development rejects them when the flag is off.
+    with (
+        patch.object(settings, "environment", "development"),
+        patch.object(settings, "enable_test_auth_tokens", False),
+    ):
         for token in ["admin_token", "test_token", "secret"]:
             with pytest.raises(HTTPException) as exc_info:
                 await get_current_user(authorization=f"Bearer {token}")
             assert exc_info.value.status_code == 401
 
-    with patch.object(settings, "environment", "test"):
+    with (
+        patch.object(settings, "environment", "test"),
+        patch.object(settings, "enable_test_auth_tokens", True),
+    ):
         for token in ["admin_token", "test_token", "secret"]:
             u = await get_current_user(authorization=f"Bearer {token}")
             assert u["role"] == "admin"
@@ -882,7 +889,7 @@ async def test_prompt_cache_extended_branches():
 @pytest.mark.asyncio
 async def test_hitl_node_extended_branches():
     """Test hitl_node with empty plan, no ready steps, and resumed rejection."""
-    from src.agentic.orchestrator.nodes.hitl import hitl_node
+    from src.agentic.orchestrator.nodes.hitl import compute_step_fingerprint, hitl_node
     from src.agentic.orchestrator.state import AgentState
 
     # No plan / empty steps
@@ -906,7 +913,15 @@ async def test_hitl_node_extended_branches():
         status="pending",
     )
     state_high = AgentState(plan=Plan(goal="deploy", steps=[high_step]))
-    with patch("src.agentic.orchestrator.nodes.hitl.interrupt", return_value={"approved": False}):
+    with patch(
+        "src.agentic.orchestrator.nodes.hitl.interrupt",
+        return_value={
+            "approved": False,
+            "step_id": high_step.id,
+            "fingerprint": compute_step_fingerprint(high_step),
+            "turn_id": "",
+        },
+    ):
         res = await hitl_node(state_high)
         assert res["approval_granted"] is False
         assert res["requires_approval"] is False

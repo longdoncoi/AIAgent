@@ -691,7 +691,9 @@ async def test_guardrails_and_streaming_output_guard():
 
     # 2. check_semantic_safety safe branch (line 220)
     mock_llm = MagicMock()
-    mock_llm.ainvoke = AsyncMock(return_value=AIMessage(content="SAFE response"))
+    mock_llm.with_structured_output.return_value.ainvoke = AsyncMock(
+        return_value={"verdict": "SAFE", "reason": ""}
+    )
     with patch("src.agentic.llm.gateway.get_llm", return_value=mock_llm):
         is_safe, _msg = await gm.check_semantic_safety("Safe assistant content")
         assert is_safe is True

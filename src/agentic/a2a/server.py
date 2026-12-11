@@ -34,6 +34,28 @@ if TYPE_CHECKING:
     from src.agentic.a2a.executor import A2AAgentExecutor
 
 
+class DeferredGraph:
+    """Resolve an agent graph on first use instead of at module import.
+
+    Agent server modules are imported by tooling, tests and the control plane.
+    Building a graph (and its checkpointer/Redis clients) during import made
+    those processes pay for state they never use and could fail startup before
+    configuration was validated.
+    """
+
+    def __init__(self, factory: Callable[[], Any]) -> None:
+        self._factory = factory
+        self._graph: Any = None
+
+    def _resolve(self) -> Any:
+        if self._graph is None:
+            self._graph = self._factory()
+        return self._graph
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._resolve(), name)
+
+
 def create_a2a_server(
     card: AgentCard,
     graph: Any,
@@ -60,7 +82,7 @@ def create_a2a_server(
     configure_tracing(settings)
     if task_store is not None:
         effective_task_store = task_store
-    elif (settings.redis_state_url or settings.redis_url) and settings.environment != "test":
+    elif settings.redis_state_url:
         effective_task_store = RedisTaskStore()
     else:
         effective_task_store = InMemoryTaskStore()

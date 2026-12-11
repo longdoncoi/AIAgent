@@ -7,6 +7,7 @@ from unittest.mock import patch
 import pytest
 
 from src.agentic.api.middleware import RateLimiterUnavailable, SlidingWindowRateLimiter
+from src.agentic.api.queue import _RECLAIM_EXPIRED_JOBS_SCRIPT, ChatExecutionQueue
 from src.agentic.cache.prompt_cache import PromptCache
 from src.agentic.cache.rag_cache import RAGCache
 from src.agentic.core.config import get_settings
@@ -73,6 +74,53 @@ def test_circuit_breaker_failover_requires_valid_config(tmp_path) -> None:
             get_llm(alias="reasoning-llm")
     finally:
         gw._circuit_breaker = orig_cb
+
+
+def test_slow_llm_calls_are_bounded_by_timeout_and_retry_budget() -> None:
+    """A slow provider must hit the configured timeout, not hang a chat turn."""
+    settings = get_settings()
+    llm = get_llm(alias="reasoning-llm")
+    assert float(llm.request_timeout) == float(settings.llm_request_timeout_seconds)
+    assert int(llm.max_retries) == int(settings.llm_max_retries)
+
+
+class _CrashedWorkerRedis:
+    """Simulates a worker that claimed a job then died before recording a deadline."""
+
+    def __init__(self) -> None:
+        self.scripts: list[str] = []
+        self.deadlines: dict[str, float] = {}
+
+    async def eval(self, script: str, _numkeys: int, *_args: object) -> int:
+        self.scripts.append(script)
+        return 1
+
+    async def blmove(self, *_args: object) -> bytes:
+        return b"job-after-crash"
+
+    async def zadd(self, _key: str, mapping: dict[str, float]) -> int:
+        self.deadlines.update(mapping)
+        return 1
+
+
+@pytest.mark.asyncio
+async def test_worker_crash_reclaims_job_after_visibility_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A crashed worker's in-flight job is reclaimed and re-leased by a new worker."""
+    queue = ChatExecutionQueue(local_only=True)
+    redis = _CrashedWorkerRedis()
+    monkeypatch.setattr(queue, "_use_redis", lambda: True)
+    monkeypatch.setattr(queue, "_get_redis", lambda: redis)
+    try:
+        job_id = await queue.pop_job_id(timeout_seconds=1.0)
+        assert job_id == "job-after-crash"
+        # The reclaim Lua runs before the blocking pop so an expired lease is
+        # never lost, then the new worker records its own visibility deadline.
+        assert _RECLAIM_EXPIRED_JOBS_SCRIPT in redis.scripts
+        assert redis.deadlines[job_id] > 0
+    finally:
+        await queue.aclose()
 
 
 def test_redis_outage_graceful_degradation():

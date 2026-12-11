@@ -249,8 +249,13 @@ async def finalize_node(state: AgentState) -> dict[str, Any]:
     # Defense-in-depth citation gate. The reflector checks each RAG step, but
     # the synthesis model may still omit sources from the user-facing answer.
     # Preserve validated source records deterministically and refuse to publish
-    # an uncited RAG answer when upstream output is malformed.
-    rag_steps = [step for step in state.plan.steps if step.agent == "rag" and step.output]
+    # an uncited RAG answer when upstream output is malformed. Only completed
+    # RAG steps are evidence; a failed step's error text must not trip the gate.
+    rag_steps = [
+        step
+        for step in state.plan.steps
+        if step.agent == "rag" and step.status == "completed" and step.output
+    ]
     citations_by_key: dict[tuple[str, str], dict[str, Any]] = {}
     uncited_rag_steps: list[Step] = []
     for step in rag_steps:

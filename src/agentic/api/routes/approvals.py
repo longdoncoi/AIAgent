@@ -25,7 +25,10 @@ from src.agentic.core.execution_context import (
     set_tool_execution_context,
 )
 from src.agentic.core.schemas import ApprovalRequest, ApprovalResponse
-from src.agentic.memory.approval_store import list_pending_approvals
+from src.agentic.memory.approval_store import (
+    delete_pending_approval,
+    list_pending_approvals,
+)
 from src.agentic.memory.thread_registry import (
     ThreadBusyError,
     ThreadRegistryUnavailable,
@@ -60,28 +63,19 @@ async def resume_hitl_endpoint(
         raise HTTPException(status_code=400, detail="Path and payload thread IDs do not match.")
     tenant_id = str(current_user.get("tenant_id") or get_settings().rag_default_tenant_id)
     registry = get_thread_registry()
-    backend = getattr(registry.settings, "thread_registry_backend", "auto")
-    test_runtime = (
-        registry.settings.environment == "test"
-        and backend in {"auto", "local"}
-    )
+    queue = get_chat_queue()
     try:
         owner_id = await registry.owner(thread_id, tenant_id)
     except ThreadRegistryUnavailable as exc:
         raise HTTPException(status_code=503, detail="Thread registry is unavailable.") from exc
     if owner_id is None:
-        if test_runtime:
-            owner_id = str(current_user.get("user_id") or "test_owner")
-            checkpoint_thread_id = thread_id
-        else:
-            raise HTTPException(status_code=404, detail="Thread was not found.")
-    else:
-        try:
-            checkpoint_thread_id = await registry.checkpoint_thread_id(
-                thread_id, owner_id, tenant_id
-            )
-        except ThreadRegistryUnavailable as exc:
-            raise HTTPException(status_code=503, detail="Thread registry is unavailable.") from exc
+        raise HTTPException(status_code=404, detail="Thread was not found.")
+    try:
+        checkpoint_thread_id = await registry.checkpoint_thread_id(
+            thread_id, owner_id, tenant_id
+        )
+    except ThreadRegistryUnavailable as exc:
+        raise HTTPException(status_code=503, detail="Thread registry is unavailable.") from exc
     config = build_runtime_config(
         checkpoint_thread_id=checkpoint_thread_id,
         owner_id=owner_id,
@@ -105,7 +99,7 @@ async def resume_hitl_endpoint(
         if isinstance(interrupt_value, dict) and interrupt_value.get("step_id")
         else None
     )
-    if pending_step_id != req.step_id and not test_runtime:
+    if pending_step_id != req.step_id:
         raise HTTPException(status_code=409, detail="Approval does not match the pending step.")
 
     pending_fingerprint = (
@@ -148,55 +142,67 @@ async def resume_hitl_endpoint(
             detail="Four-eyes policy: requester cannot approve their own high-risk action.",
         )
 
-    if is_strict_env(settings):
+    # Bind the decision to the checkpoint interrupt whenever the interrupt
+    # exposes a binding. The strict-environment gate is not sufficient: the
+    # queued resume is replayed later by a worker, so any mismatch must be
+    # rejected here as well as re-verified inside ``hitl_node``.
+    if pending_fingerprint:
         supplied_fingerprint = req.decision.fingerprint
         if (
-            not pending_fingerprint
-            or not supplied_fingerprint
+            not supplied_fingerprint
             or not hmac.compare_digest(pending_fingerprint, supplied_fingerprint)
         ):
             raise HTTPException(
                 status_code=409,
                 detail="Approval does not match the pending step fingerprint.",
             )
-        if pending_args_digest:
-            supplied_args_digest = req.decision.args_digest
-            if (
-                not supplied_args_digest
-                or not hmac.compare_digest(pending_args_digest, supplied_args_digest)
-            ):
-                raise HTTPException(
-                    status_code=409,
-                    detail="Approval does not match the pending tool arguments.",
-                )
-        if pending_turn_id:
-            supplied_turn_id = req.decision.turn_id
-            if (
-                not supplied_turn_id
-                or not hmac.compare_digest(pending_turn_id, supplied_turn_id)
-            ):
-                raise HTTPException(
-                    status_code=409,
-                    detail="Approval does not match the pending conversation turn.",
-                )
+    elif is_strict_env(settings):
+        raise HTTPException(
+            status_code=409,
+            detail="Approval does not match the pending step fingerprint.",
+        )
+    if pending_args_digest:
+        supplied_args_digest = req.decision.args_digest
+        if (
+            not supplied_args_digest
+            or not hmac.compare_digest(pending_args_digest, supplied_args_digest)
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="Approval does not match the pending tool arguments.",
+            )
+    if pending_turn_id:
+        supplied_turn_id = req.decision.turn_id
+        if (
+            not supplied_turn_id
+            or not hmac.compare_digest(pending_turn_id, supplied_turn_id)
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="Approval does not match the pending conversation turn.",
+            )
 
     logger.info(
         f"Resuming thread '{thread_id}' with decision: approved={req.decision.approved} by {approver_id}"
     )
 
+    # Server-verified bindings, not client-supplied values, travel to the
+    # worker. ``hitl_node`` compares every field again before acting.
     resume_payload: dict[str, object] = {
         "approved": req.decision.approved,
         "reason": req.decision.reason,
         "modified_input": req.decision.modified_input,
         "approver_id": approver_id,
-        "fingerprint": req.decision.fingerprint,
-        "args_digest": req.decision.args_digest,
-        "turn_id": req.decision.turn_id,
+        "step_id": pending_step_id or req.step_id,
+        "fingerprint": pending_fingerprint or req.decision.fingerprint,
+        "args_digest": pending_args_digest,
+        "turn_id": pending_turn_id or req.decision.turn_id,
     }
 
-    # Production/staging HTTP handlers only authorize and enqueue. The worker
-    # owns the checkpoint lease, execution slot, and graph resume.
-    if not test_runtime:
+    # Only a distributed queue guarantees that a separate worker consumes the
+    # job. Local/single-process deployments have no worker pool, so the HTTP
+    # handler must execute inline after acquiring the checkpoint lease.
+    if queue.uses_distributed_backend():
         try:
             await asyncio.to_thread(
                 record_audit_event,
@@ -208,7 +214,7 @@ async def resume_hitl_endpoint(
                 risk_level="high",
                 details={"owner_id": owner_id, "tenant_id": tenant_id, "queued": True},
             )
-            job_id, _ = await get_chat_queue().enqueue_approval_resume(
+            job_id, _ = await queue.enqueue_approval_resume(
                 thread_id=thread_id,
                 checkpoint_thread_id=checkpoint_thread_id,
                 owner_id=owner_id,
@@ -252,6 +258,8 @@ async def resume_hitl_endpoint(
             owner_id=owner_id,
             user_roles=tuple(str(r) for r in (current_user.get("roles") or ())),
             tenant_id=tenant_id,
+            client_id=str(current_user.get("client_id") or "unattributed"),
+            department=str(current_user.get("department") or "public"),
         )
     )
     chat_slot: Any | None = None
@@ -276,6 +284,7 @@ async def resume_hitl_endpoint(
 
         # Resume LangGraph by passing Command(resume=...)
         resumed_state = await graph.ainvoke(Command(resume=resume_payload), config=config)
+        await asyncio.to_thread(delete_pending_approval, tenant_id, thread_id)
         action_status: Literal["resumed", "aborted"] = (
             "resumed" if req.decision.approved else "aborted"
         )

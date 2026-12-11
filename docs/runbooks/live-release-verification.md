@@ -44,6 +44,7 @@ Trigger `.github/workflows/live-e2e.yml`:
 environment: staging
 base_url: https://api.staging.example.com
 run_load: false
+run_load_1000: false
 run_chaos: false
 ```
 
@@ -98,6 +99,31 @@ evidence; a screenshot of a dashboard is not a substitute.
 If the soak fails, do not retry until green without recording the cause. Fix
 the bottleneck or file a waiver with the measured numbers and the remediation
 owner.
+
+## 4.1. 1000-session load profile
+
+Set `run_load_1000: true` to run the scale profile after E2E:
+
+```bash
+python scripts/load_test_1000_sessions.py \
+  --mode http --sessions 1000 --concurrency 1000 \
+  --base-url "$E2E_BASE_URL" --token "$E2E_BEARER_TOKEN" \
+  --evidence evidence/load/load-1000.json
+```
+
+The `load-1000` job fails closed on the same `0.1%` error, `2500 ms` P95 and
+`4500 ms` P99 thresholds and uploads `load-1000-evidence-<sha>`. The same script
+can be reproduced without infrastructure:
+
+```bash
+python scripts/load_test_1000_sessions.py --sessions 1000 --concurrency 1000
+```
+
+That local profile drives the real FastAPI app, admission queue, JWT validation
+and response path with a fake graph; it records `slo_profile=local-concurrency`
+and enforces 100% completion plus a 30 s P99 deadlock guard. Local latency is
+not evidence for the deployed SLO because one process cannot match the
+multi-pod capacity.
 
 ## 5. Chaos drill
 
@@ -169,6 +195,7 @@ Retain all of the following for the source commit being signed:
 - `evidence/prr/latest.json` from the same workflow run;
 - `evidence/e2e/live-stack.json`;
 - `evidence/load/soak_stats.csv` (and the Locust HTML report if produced);
+- `evidence/load/load-1000.json` from the 1000-session profile;
 - `evidence/chaos/chaos-drill.json`;
 - PITR restore drill output with RPO/RTO;
 - `setup_github_governance.py --verify-only` output.

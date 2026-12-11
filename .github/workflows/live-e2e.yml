@@ -16,6 +16,10 @@ on:
         description: "Run the 100-user / 5-minute soak after E2E"
         type: boolean
         default: false
+      run_load_1000:
+        description: "Run the 1000-session release load profile after E2E"
+        type: boolean
+        default: false
       run_chaos:
         description: "Run the Chaos Mesh drill after E2E (requires a cluster runner)"
         type: boolean
@@ -112,6 +116,52 @@ jobs:
         with:
           name: load-soak-evidence-${{ github.sha }}
           path: evidence/load/
+          if-no-files-found: warn
+          retention-days: 90
+
+  load-1000:
+    name: 1000-session release load profile
+    needs: [live-e2e]
+    if: ${{ inputs.run_load_1000 }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: ${{ inputs.environment }}
+    env:
+      E2E_BEARER_TOKEN: ${{ secrets.E2E_BEARER_TOKEN }}
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install uv Package Manager
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install Locked Dependencies
+        run: uv sync --frozen --extra dev
+
+      - name: Run 1000-session Load Profile (fail-closed SLO gate)
+        run: |
+          mkdir -p evidence/load
+          uv run --no-sync python scripts/load_test_1000_sessions.py \
+            --mode http \
+            --sessions 1000 \
+            --concurrency 1000 \
+            --base-url "${{ inputs.base_url }}" \
+            --token "${E2E_BEARER_TOKEN}" \
+            --evidence evidence/load/load-1000.json
+
+      - name: Upload 1000-session Load Evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: load-1000-evidence-${{ github.sha }}
+          path: evidence/load/load-1000.json
           if-no-files-found: warn
           retention-days: 90
 

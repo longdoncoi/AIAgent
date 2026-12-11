@@ -6,9 +6,10 @@ import uvicorn
 
 from src.agentic.a2a.cards import CODING_AGENT_CARD
 from src.agentic.a2a.executor import create_a2a_server
+from src.agentic.a2a.server import DeferredGraph
 from src.agentic.agents.coding.graph import get_coding_graph
 
-graph = get_coding_graph()
+graph = DeferredGraph(get_coding_graph)
 app = create_a2a_server(card=CODING_AGENT_CARD, graph=graph)
 
 

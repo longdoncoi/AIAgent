@@ -76,8 +76,21 @@ def _judge_fallback(
 
 
 def _reset_failed_steps(state: AgentState) -> tuple[list[Step], set[str]] | None:
-    """Return a plan with failed steps reset to pending, plus the reset step IDs."""
-    failed_ids = {s.id for s in state.plan.steps if s.status == "failed"} if state.plan else set()
+    """Return a plan with retryable failed steps reset to pending, plus their IDs.
+
+    A failure caused by a human rejection is not retryable: resetting it to
+    pending would re-run the exact action the supervisor just refused.
+    """
+    rejected = set(state.rejected_step_ids)
+    failed_ids = (
+        {
+            s.id
+            for s in state.plan.steps
+            if s.status == "failed" and s.id not in rejected
+        }
+        if state.plan
+        else set()
+    )
     if not failed_ids or state.plan is None:
         return None
     reset_steps = [
@@ -162,7 +175,10 @@ async def reflector_node(state: AgentState) -> dict[str, Any]:
         rag_outputs = [
             s.output or ""
             for s in state.plan.steps
-            if s.agent == "rag" and s.output and NO_CONTEXT_MARKER not in s.output
+            if s.agent == "rag"
+            and s.status == "completed"
+            and s.output
+            and NO_CONTEXT_MARKER not in s.output
         ]
         if rag_outputs and not all(validate_citations(o) for o in rag_outputs):
             notes.append("REPLAN_REQUIRED: RAG output is missing valid structured citations.")
@@ -226,6 +242,11 @@ async def reflector_node(state: AgentState) -> dict[str, Any]:
                         for sid, record in state.approved_tool_calls.items()
                         if sid not in failed_ids
                     }
+                    delta["approved_tool_results"] = {
+                        sid: record
+                        for sid, record in state.approved_tool_results.items()
+                        if sid not in failed_ids
+                    }
                     delta["approval_granted"] = None
                     delta["reflection_action"] = "retry"
                     notes.append(
@@ -244,6 +265,7 @@ async def reflector_node(state: AgentState) -> dict[str, Any]:
                     delta["approved_step_fingerprints"] = {}
                     delta["approved_tool_call_digests"] = {}
                     delta["approved_tool_calls"] = {}
+                    delta["approved_tool_results"] = {}
                     delta["approval_granted"] = None
                     delta["reflection_action"] = "replan"
             else:
@@ -256,6 +278,7 @@ async def reflector_node(state: AgentState) -> dict[str, Any]:
                 delta["approved_step_fingerprints"] = {}
                 delta["approved_tool_call_digests"] = {}
                 delta["approved_tool_calls"] = {}
+                delta["approved_tool_results"] = {}
                 delta["approval_granted"] = None
                 delta["reflection_action"] = "replan"
         elif needs_revision:

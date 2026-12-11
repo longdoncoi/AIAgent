@@ -176,6 +176,12 @@ COST_ALLOCATION_TOTAL = Counter(
     ["client_id", "department", "env"],
 )
 
+COST_BILLING_TOTAL = Counter(
+    "agent_cost_billing_total",
+    "Estimated token cost attributed to the verified billing identity",
+    ["client_id", "department", "env"],
+)
+
 APPROVAL_GRANTS_TOTAL = Counter(
     "agent_approval_grants_total",
     "Signed HITL approval grants issued, verified or rejected",

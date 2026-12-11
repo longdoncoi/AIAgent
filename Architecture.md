@@ -167,7 +167,7 @@ agentic-platform/
 │   │   └── coding/                # CodingAgent: Sinh code & sandbox test (Port 9102)
 │   │
 │   ├── a2a/                       # Giao thức Official A2A SDK (`a2a-sdk` JSON-RPC 2.0)
-│   │   ├── client.py              # A2A JSON-RPC 2.0 Client (`A2ACardResolver`, `ClientFactory`, HTTP Connection Pooling)
+│   │   ├── client.py              # A2A JSON-RPC 2.0 client chính (HTTP pooling) + helper SDK discovery/interop (`A2ACardResolver`, `ClientFactory`)
 │   │   ├── executor.py            # `A2AAgentExecutor`, `DefaultRequestHandler`, `A2AStarletteApplication`, `RedisTaskStore` (+ `/a2a/tasks` compat)
 │   │   ├── cards.py               # `a2a.types.AgentCard` / `AgentSkill` & discovery routes (`/.well-known/agent-card.json`, `/.well-known/agent.json`)
 │   │   └── identity.py            # Ký & xác thực envelope Ed25519 (`_identity`) cho ngữ cảnh phân quyền A2A
@@ -226,7 +226,7 @@ agentic-platform/
 │   └── run_eval.py                # Script chạy `--mode smoke` hoặc `--mode release` trong CI/CD
 │
 ├── migrations/                    # Quản lý tiến hóa cơ sở dữ liệu (Alembic)
-│   ├── versions/                  # Các file migration phiên bản (001..004_audit_logs_seq_and_checkpoints.py)
+│   ├── versions/                  # Các file migration phiên bản (001..005_rag_audit_query_indexes.py)
 │   ├── env.py                     # Cấu hình môi trường kết nối Alembic (ưu tiên POSTGRES_MIGRATION_URI)
 │   └── script.py.mako             # Template sinh mã migration tự động
 ├── alembic.ini                    # Cấu hình kết nối cơ sở dữ liệu cho Alembic
@@ -245,7 +245,7 @@ agentic-platform/
 │   ├── e2e/                       # Kiểm thử luồng toàn vẹn: REST chat, SSE, luồng duyệt HITL
 │   └── load/locustfile.py         # Kiểm thử tải đồng thời cao (Stress & Concurrency)
 │
-├── scripts/                       # ingest.py, seed_eval.py, migrate_db.py, verify_audit_chain.py, restore_drill.py, generate_prr_evidence.py
+├── scripts/                       # ingest.py, load_test_1000_sessions.py, run_chaos_drill.py, seed_eval.py, migrate_db.py, verify_audit_chain.py
 ├── deploy/                        # Triển khai hạ tầng Production
 │   ├── docker/                    # Dockerfile.api, Dockerfile.agent, Dockerfile.mcp, compose
 │   ├── serving/                   # vllm.sh, llamacpp-chat.sh (--jinja), llamacpp-embed.sh (--embedding)
@@ -352,7 +352,7 @@ Quy trình xử lý một yêu cầu hội thoại hoàn chỉnh qua 12 bước 
 Hệ thống sử dụng kiến trúc định tuyến hai lớp:
 
 1. **Lớp Gateway Ngoài (LiteLLM Proxy - Port 4000, OpenAI-compatible HTTP Gateway)**:
-   Client (`src/agentic/llm/gateway.py`) khởi tạo `langchain_openai.ChatOpenAI` (`_PromptCachedChatOpenAI`) trỏ `base_url` tới endpoint OpenAI-compatible của LiteLLM Proxy (`/v1`) — **không** import hay dùng `litellm` Python SDK. Proxy phân giải alias (`reasoning-llm`, `fast-llm`, `coding-llm`) sang endpoint cụ thể với thuật toán cân bằng tải `least-busy` và cấu hình retry tự động. Khi LiteLLM Proxy tự fallback phía server sang model dự phòng (`llama-chat-backup` / `llama-server`), `TokenMetricsCallbackHandler` tự phát hiện tên model trả về để tăng `agent_model_proxy_fallback_total`, kích hoạt alert `ModelCircuitBreakerTripped` và cập nhật bộ ngắt mạch cục bộ.
+   Client (`src/agentic/llm/gateway.py`) khởi tạo `langchain_openai.ChatOpenAI` (`_PromptCachedChatOpenAI`) trỏ `base_url` tới endpoint OpenAI-compatible của LiteLLM Proxy (`/v1`) — **không** import hay dùng `litellm` Python SDK. Proxy phân giải alias (`reasoning-llm`, `fast-llm`, `coding-llm`, `guardrail-llm`) sang endpoint cụ thể với thuật toán cân bằng tải `least-busy` và cấu hình retry tự động. `guardrail-llm` có ngân sách riêng để semantic judge không tranh quota với chat ở đỉnh tải. Khi LiteLLM Proxy tự fallback phía server sang model dự phòng (`llama-chat-backup` / `llama-server`), `TokenMetricsCallbackHandler` tự phát hiện tên model trả về để tăng `agent_model_proxy_fallback_total`, kích hoạt alert `ModelCircuitBreakerTripped` và cập nhật bộ ngắt mạch cục bộ.
 2. **Lớp Bảo Vệ Cục Bộ (ModelCircuitBreaker tại `src/agentic/llm/gateway.py`)**:
    Theo dõi tỷ lệ lỗi kết nối. Nếu cụm GPU gặp sự cố liên tiếp 3 lần (`failure_threshold = 3`), Circuit Breaker tự động chuyển trạng thái `OPEN` và bẻ hướng toàn bộ traffic sang cụm CPU qua LiteLLM alias dự phòng (`llama-chat-backup` trỏ tới `llama.cpp` port 8080) trong thời gian chờ phục hồi (recovery window).
 
@@ -487,21 +487,52 @@ Hệ thống phân định ranh giới mạng nghiêm ngặt theo bảng cổng 
 | **llama-server (Embed)** | `8081` | OpenAI API | Cụm CPU sinh vector embedding (`BAAI/bge-m3`) |
 | **PostgreSQL Database** | `5432` | TCP | `AsyncConnectionPool` checkpoint store, LTM (`pg_advisory_xact_lock` + hash-chained `audit_logs` với `chain_seq` bất biến) |
 | **Qdrant Vector DB** | `6333` | HTTP / gRPC | Vector database lưu trữ dense index cho RAG (cô lập theo `tenant_id` từ JWT, backup qua `agentic-qdrant-backup` trên PVC `agentic-qdrant-backups`) |
-| **Redis Cache (`REDIS_URL`) & State (`REDIS_STATE_URL`)** | `6379` | TCP | Tách `redis-cache` (`allkeys-lru`: L2 cache, rate limit) và `redis-state` (`noeviction`: `RedisSaver`, nonces, thread ownership, JTI revocation) |
+| **Redis Cache (`REDIS_URL`) & State (`REDIS_STATE_URL`)** | `6379` | TCP | Tách `redis-cache` (`allkeys-lru`: L2 cache, rate limit, RAG docstore mirror, invalidation event log) và `redis-state` (`noeviction`: `RedisSaver`, pending approvals, nonces, thread ownership, JTI revocation) |
 | **Neo4j Graph Database (optional, production default: disabled)** | `7474` / `7687` | HTTP / Bolt | Backend KG tùy chọn; production hiện dùng đường NetworkX/Qdrant đã kiểm định |
 | **Temporal Server & Worker Probes** | `7233` / `9105` | gRPC / HTTP | Engine điều phối workflow dài hạn (Worker expose `/healthz` & `/readyz` trên `:9105`) |
 
 ## Runtime contract updates (2026-12)
 
-- Strict RAG startup warms the neural reranker before readiness; ingestion
-  manifest and docstore state use the shared `redis-state` volume with a
-  distributed lock, tenant/file-path Qdrant deletion filters, and provenance-
-  aware KG source removal.
+- Strict RAG startup warms the neural reranker before readiness; the durable
+  ingestion manifest and lock use `redis-state`, while the rebuildable
+  docstore mirror uses the evictable `redis-cache` instance. Ingestion applies
+  tenant/file-path Qdrant deletion filters and provenance-aware KG source
+  removal.
 - A2A execution uses tenant/owner/thread/turn-scoped idempotency with a shared
   lock; approval call grants bind the approved argument digest and consume a
   deterministic one-shot execution tuple. HITL approvals are persisted and
   production resumes are queued to workers rather than executed by HTTP.
+  The main dispatch path uses the SDK message types over pooled HTTP JSON-RPC;
+  `A2AClient.fetch_agent_card()` / `create_sdk_client()` remain the explicit
+  SDK discovery/interop helpers for integrations and conformance tests.
+- `RedisSaver` stores each `(channel, version)` blob once in a per-thread hash
+  and only inlines versions changed by the current checkpoint, so durable
+  checkpoint payloads no longer grow ~O(n²) with thread length. Production
+  deployments set `USE_POSTGRES_CHECKPOINT=true` as the primary checkpointer.
 - All mutable runtime data resolves through `Settings.data_root`; prompt and
   RAG cache invalidation is tenant/owner scoped, prior step output is fenced as
   untrusted evidence, and Temporal visibility attributes are typed and
   registered per namespace as documented in the Temporal runbook.
+- `agent_cost_allocation_total` remains cardinality-bounded for dashboards;
+  `agent_cost_billing_total` carries the verified client/department identity
+  for chargeback, because hashed buckets cannot attribute cost to a client.
+- Migration `005_rag_audit_query_indexes.py` adds the LTM trigram/tsvector/JSONB
+  indexes, checkpoint owner expression indexes, and the audit scope/chain
+  expression index used by hot-path queries.
+- The semantic guardrail judge uses the dedicated `guardrail-llm` alias with
+  its own LiteLLM budget, an optional fallback alias, and a bounded circuit
+  breaker. `ENABLE_GUARDRAILS=false` skips both the regex and semantic judges
+  without constructing an LLM client.
+- Sample RAG data is controlled by `ALLOW_SAMPLE_RAG_DATA`; the Settings
+  validator defaults it to true only for non-strict profiles, so staging and
+  production never seed a synthetic corpus based on the environment name.
+- The distributed queue's Lua scripts live in `api/queue_scripts.py` and its
+  claim/renew/pop/ack lifecycle in `api/queue_jobs.py`; the rebuildable
+  docstore mirror helpers live in `rag/docstore.py`, and the checkpointer's
+  blob-hash/hydration helpers in `memory/redis_blob_mixin.py`. Original modules
+  re-export the public names so callers and tests keep one import path.
+- Load evidence is produced by `scripts/load_test_1000_sessions.py`
+  (`local-concurrency` in-process or `deployed-slo` over HTTP). Chaos coverage
+  includes Redis loss (fail-closed rate limiter / local cache degradation),
+  slow-LLM timeout + circuit failover, and worker-crash visibility reclaim, in
+  addition to the Chaos Mesh pod-kill/partition drill.

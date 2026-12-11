@@ -101,6 +101,7 @@ async def test_supervisor_hitl_interrupt_and_resume(monkeypatch: pytest.MonkeyPa
 
         # Resume with approved decision. External LLM/A2A services are stubbed
         # so the HITL resume path itself is what gets exercised.
+        interrupt_value = snapshot.tasks[0].interrupts[0].value
         with (
             patch(
                 "src.agentic.orchestrator.nodes.dispatch.get_a2a_client",
@@ -116,7 +117,14 @@ async def test_supervisor_hitl_interrupt_and_resume(monkeypatch: pytest.MonkeyPa
             ),
         ):
             resumed_state = await graph.ainvoke(
-                Command(resume={"approved": True}),
+                Command(
+                    resume={
+                        "approved": True,
+                        "step_id": interrupt_value["step_id"],
+                        "fingerprint": interrupt_value["fingerprint"],
+                        "turn_id": interrupt_value.get("turn_id", ""),
+                    }
+                ),
                 config=config,
             )
         assert resumed_state.get("final_answer") is not None

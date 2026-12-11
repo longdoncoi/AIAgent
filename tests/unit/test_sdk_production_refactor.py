@@ -25,7 +25,7 @@ from langchain_core.messages import AIMessage, AIMessageChunk
 from mcp.server.mcpserver.exceptions import ResourceError
 from starlette.applications import Starlette
 from temporalio import workflow as temporal_workflow
-from temporalio.exceptions import ActivityError, ApplicationError
+from temporalio.exceptions import ApplicationError
 
 from src.agentic.a2a.cards import (
     CHAT_AGENT_CARD,
@@ -402,13 +402,9 @@ async def test_a2a_sdk_hitl_input_required_auth_and_error_states() -> None:
 # ---------------------------------------------------------------------------
 def test_temporal_workflow_definitions_register_signals_and_queries() -> None:
     agent_defn = temporal_workflow._Definition.must_from_class(AgentExecutionWorkflow)
-    assert {"submit_approval", "pause", "resume", "cancel_execution"}.issubset(
-        agent_defn.signals.keys()
-    )
-    assert {"get_status", "get_results", "get_pending_approval"}.issubset(
-        agent_defn.queries.keys()
-    )
-    assert {"approve_and_continue", "append_step"}.issubset(agent_defn.updates.keys())
+    assert {"pause", "resume", "cancel_execution"}.issubset(agent_defn.signals.keys())
+    assert {"get_status", "get_results"}.issubset(agent_defn.queries.keys())
+    assert "append_step" in agent_defn.updates
 
     rag_defn = temporal_workflow._Definition.must_from_class(RagIngestionWorkflow)
     assert {"pause", "resume", "cancel_ingestion"}.issubset(rag_defn.signals.keys())
@@ -422,31 +418,18 @@ def test_temporal_workflow_definitions_register_signals_and_queries() -> None:
 
 
 @pytest.mark.asyncio
-async def test_temporal_agent_workflow_signals_queries_and_hitl_gate() -> None:
+async def test_temporal_agent_workflow_signals_queries_and_failure_handling() -> None:
     wf = AgentExecutionWorkflow()
     assert wf.get_status()["status"] == "pending"
     assert wf.get_results() == []
-    assert wf.get_pending_approval() is None
 
-    # 1. Pause / resume / submit_approval flow in simulated Temporal workflow runtime.
     async def fake_wait_condition(predicate) -> None:
-        if wf.get_pending_approval() is not None and not predicate():
-            pending = wf.get_pending_approval()
-            assert pending is not None
-            await wf.submit_approval(
-                {
-                    "approved": True,
-                    "step_id": pending["step_id"],
-                    "modified_input": "approved-cmd",
-                    "approval_token": "tok-approved",
-                }
-            )
-        elif wf.get_status()["paused"] and not predicate():
+        if wf.get_status()["paused"] and not predicate():
             await wf.resume()
         assert predicate()
 
     async def fake_execute_activity(fn, args, **_kwargs):
-        return f"ran:{args[2]}:{args[3].get('approval_token', '')}"
+        return f"ran:{args[2]}"
 
     with (
         patch("temporalio.workflow.in_workflow", return_value=True),
@@ -456,151 +439,45 @@ async def test_temporal_agent_workflow_signals_queries_and_hitl_gate() -> None:
         await wf.pause()
         assert wf.get_status()["paused"] is True
         outputs = await wf.run(
-            [
-                {
-                    "id": "s1",
-                    "agent": "coding",
-                    "instruction": "original-cmd",
-                    "metadata": {},
-                    "require_approval_signal": True,
-                }
-            ]
+            [{"id": "s1", "agent": "coding", "instruction": "original-cmd", "metadata": {}}]
         )
 
-    assert outputs == ["ran:approved-cmd:tok-approved"]
+    assert outputs == ["ran:original-cmd"]
     assert wf.get_status()["status"] == "completed"
     assert wf.get_results() == outputs
-    assert wf.get_pending_approval() is None
 
-    # 2. Activity raising ToolCallApprovalRequired triggers wait_condition and retries after approval.
-    wf2 = AgentExecutionWorkflow()
-    attempts = 0
+    # A tool-approval requirement must surface to the LangGraph dispatcher; the
+    # workflow never parks on a signal that has no producer.
+    wf_fail = AgentExecutionWorkflow()
 
-    async def fake_activity_then_succeed(fn, args, **_kwargs):
-        nonlocal attempts
-        attempts += 1
-        if attempts == 1:
-            app_err = ApplicationError(
-                json.dumps(
-                    {
-                        "type": "tool_call_approval_required",
-                        "tool_name": "code_exec_bash",
-                        "arguments": {"command": "pytest"},
-                        "args_digest": "dig-1",
-                    }
-                ),
-                type="ToolCallApprovalRequired",
-                non_retryable=True,
-            )
-            raise ActivityError(
-                "activity failed",
-                scheduled_event_id=1,
-                started_event_id=2,
-                identity="worker",
-                activity_type="execute_plan_step",
-                activity_id="1",
-                retry_state=None,
-            ) from app_err
-        return f"approved-exec:{args[3].get('approved_tool_call', {}).get('tool_name')}"
-
-    async def fake_wait_tool_approval(predicate) -> None:
-        pending = wf2.get_pending_approval()
-        assert pending is not None
-        assert pending["tool_name"] == "code_exec_bash"
-        await wf2.submit_approval(
-            {
-                "approved": True,
-                "step_id": pending["step_id"],
-                "approved_tool_call": {"tool_name": "code_exec_bash", "arguments": {"command": "pytest"}},
-            }
-        )
-
-    with (
-        patch("temporalio.workflow.in_workflow", return_value=True),
-        patch("temporalio.workflow.wait_condition", side_effect=fake_wait_tool_approval),
-        patch("temporalio.workflow.execute_activity", side_effect=fake_activity_then_succeed),
-    ):
-        out2 = await wf2.run(
-            [
+    async def failing_activity(fn, args, **_kwargs):
+        raise ApplicationError(
+            json.dumps(
                 {
-                    "id": "s2",
-                    "agent": "coding",
-                    "instruction": "run pytest",
-                    "metadata": {},
-                    "wait_for_approval_signal": True,
+                    "type": "tool_call_approval_required",
+                    "tool_name": "code_exec_bash",
+                    "arguments": {"command": "pytest"},
+                    "args_digest": "dig-1",
                 }
-            ]
+            ),
+            type="ToolCallApprovalRequired",
+            non_retryable=True,
         )
-    assert out2 == ["approved-exec:code_exec_bash"]
-
-    # 3. Rejection and cancellation signals raise non-retryable ApplicationError.
-    wf_reject = AgentExecutionWorkflow()
-
-    async def fake_wait_reject(predicate) -> None:
-        pending = wf_reject.get_pending_approval()
-        assert pending is not None
-        await wf_reject.submit_approval(
-            {
-                "approved": False,
-                "step_id": pending["step_id"],
-                "reason": "Denied by security",
-            }
-        )
-        assert predicate()
 
     with (
-        patch("temporalio.workflow.in_workflow", return_value=True),
-        patch("temporalio.workflow.wait_condition", side_effect=fake_wait_reject),
-        pytest.raises(ApplicationError, match="Denied by security"),
+        patch("temporalio.workflow.execute_activity", side_effect=failing_activity),
+        pytest.raises(ApplicationError, match="tool_call_approval_required"),
     ):
-        await wf_reject.run(
-            [{"id": "s3", "agent": "coding", "instruction": "rm", "require_approval_signal": True}]
+        await wf_fail.run(
+            [{"id": "s2", "agent": "coding", "instruction": "run pytest", "metadata": {}}]
         )
-    assert wf_reject.get_status()["status"] == "rejected"
+    assert wf_fail.get_status()["status"] == "failed"
 
     wf_cancel = AgentExecutionWorkflow()
     await wf_cancel.cancel_execution("Operator aborted")
     with pytest.raises(ApplicationError, match="Operator aborted"):
         await wf_cancel.run([{"id": "s4", "agent": "chat", "instruction": "hi"}])
     assert wf_cancel.get_status()["status"] == "cancelled"
-
-
-@pytest.mark.asyncio
-async def test_temporal_approval_signal_is_bound_to_pending_step() -> None:
-    wf = AgentExecutionWorkflow()
-
-    # A signal arriving before any step is pending must not be buffered.
-    await wf.submit_approval({"approved": True, "step_id": "s1"})
-    assert wf._approval_decision is None
-
-    # A signal for another step must not authorize the currently pending step.
-    wf._pending_approval = {"step_id": "s1"}
-    await wf.submit_approval({"approved": True, "step_id": "s2"})
-    assert wf._approval_decision is None
-
-    # A signal without a step binding is rejected too.
-    await wf.submit_approval({"approved": True})
-    assert wf._approval_decision is None
-
-    await wf.submit_approval({"approved": True, "step_id": "s1"})
-    assert wf._approval_decision == {"approved": True, "step_id": "s1"}
-
-    # The update path applies the same binding rule.
-    with pytest.raises(ValueError, match="does not match pending step"):
-        wf.validate_approve_and_continue({"approved": True, "step_id": "s2"})
-
-
-@pytest.mark.asyncio
-async def test_temporal_await_approval_fails_closed_without_bound_decision() -> None:
-    wf = AgentExecutionWorkflow()
-    wf._approval_decision = {"approved": True}  # Legacy/unbound payload.
-
-    with pytest.raises(ApplicationError, match="No step-bound approval"):
-        await wf._await_approval(
-            "s1", "coding", "rm -rf", {}, {"type": "step_approval_required"}
-        )
-    assert wf.get_status()["status"] == "failed"
-    assert wf.get_pending_approval() is None
 
 
 @pytest.mark.asyncio
@@ -658,15 +535,8 @@ async def test_temporal_rag_workflows_signals_and_queries() -> None:
 
 @pytest.mark.asyncio
 async def test_temporal_workflow_update_handlers_and_validators() -> None:
-    # 1. AgentExecutionWorkflow @workflow.update: approve_and_continue + append_step + validators
+    # 1. AgentExecutionWorkflow @workflow.update: append_step + validator
     wf = AgentExecutionWorkflow()
-    await wf.submit_approval({})  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="not awaiting approval"):
-        await wf.approve_and_continue({"approved": True})
-    with pytest.raises(ValueError, match="not awaiting approval"):
-        wf.validate_approve_and_continue({"approved": True})
-    with pytest.raises(ValueError, match="containing 'approved'"):
-        wf.validate_approve_and_continue({})
     with pytest.raises(ValueError, match="missing required field"):
         wf.validate_append_step({"id": "s2", "agent": "chat"})
 
@@ -692,18 +562,6 @@ async def test_temporal_workflow_update_handlers_and_validators() -> None:
     assert await _run_with_dynamic_append() == ["out:s1", "out:s2"]
     with pytest.raises(ValueError, match="terminal workflow"):
         wf.validate_append_step({"id": "s3", "agent": "chat", "instruction": "late"})
-
-    # approve_and_continue validator + update during waiting_approval
-    wf_wait = AgentExecutionWorkflow()
-    wf_wait._status = "waiting_approval"
-    wf_wait._pending_approval = {"step_id": "step-x"}
-    with pytest.raises(ValueError, match="must include the pending 'step_id'"):
-        wf_wait.validate_approve_and_continue({"approved": True})
-    with pytest.raises(ValueError, match="does not match pending step"):
-        wf_wait.validate_approve_and_continue({"approved": True, "step_id": "other"})
-    wf_wait.validate_approve_and_continue({"approved": True, "step_id": "step-x"})
-    upd = await wf_wait.approve_and_continue({"approved": True, "step_id": "step-x"})
-    assert upd == {"accepted": True, "step_id": "step-x", "approved": True}
 
     # 2. RagIngestionWorkflow @workflow.update: update_ingestion_paths + validator
     rag_wf = RagIngestionWorkflow()
@@ -748,52 +606,25 @@ def test_admin_temporal_signal_and_query_endpoints() -> None:
         assert q_resp.json()["result"]["status"] == "waiting_approval"
         mock_handle.query.assert_awaited_once_with("get_status")
 
-        s_resp = client.post(
-            "/api/v1/admin/workflows/wf-123/signal",
-            json={
-                "signal_name": "submit_approval",
-                "payload": {"approved": True, "step_id": "s1"},
-            },
-            headers=headers,
-        )
-        assert s_resp.status_code == 200
-        assert s_resp.json()["signal"] == "submit_approval"
-        approval_signal = mock_handle.signal.await_args.args[1]
-        assert approval_signal["approved"] is True
-        assert approval_signal["step_id"] == "s1"
-        assert approval_signal["approver_id"] == "test_admin"
-        assert approval_signal["tenant_id"]
-
-        # Approval without a step binding must fail fast instead of being ignored downstream.
-        missing_step = client.post(
-            "/api/v1/admin/workflows/wf-123/signal",
-            json={"signal_name": "submit_approval", "payload": {"approved": True}},
-            headers=headers,
-        )
-        assert missing_step.status_code == 422
-
         u_resp = client.post(
             "/api/v1/admin/workflows/wf-123/update",
             json={
-                "update_name": "approve_and_continue",
-                "payload": {"approved": True, "step_id": "s1"},
+                "update_name": "append_step",
+                "payload": {"id": "s2", "agent": "chat", "instruction": "follow up"},
             },
             headers=headers,
         )
         assert u_resp.status_code == 200
-        assert u_resp.json()["update"] == "approve_and_continue"
+        assert u_resp.json()["update"] == "append_step"
         assert u_resp.json()["result"]["accepted"] is True
-        approval_update = mock_handle.execute_update.await_args.args[1]
-        assert approval_update["approved"] is True
-        assert approval_update["step_id"] == "s1"
-        assert approval_update["approver_id"] == "test_admin"
-
-        missing_update_step = client.post(
-            "/api/v1/admin/workflows/wf-123/update",
-            json={"update_name": "approve_and_continue", "payload": {"approved": True}},
-            headers=headers,
-        )
-        assert missing_update_step.status_code == 422
+        update_name, update_payload = mock_handle.execute_update.await_args.args
+        assert update_name == "append_step"
+        assert update_payload["id"] == "s2"
+        assert update_payload["instruction"] == "follow up"
+        # The payload is pinned to the verified workflow/caller identity so a
+        # caller cannot route the appended step into another tenant namespace.
+        assert update_payload["metadata"]["tenant_id"] == "public"
+        assert update_payload["metadata"]["owner_id"] == "test_admin"
 
         p_resp = client.post(
             "/api/v1/admin/workflows/wf-123/signal",
@@ -1098,7 +929,14 @@ def test_mcp_v2_official_symbols_stateless_wiring_and_sse_compatibility() -> Non
     mcp_double = SimpleNamespace(streamable_http_app=streamable_factory)
     with patch("uvicorn.run") as mock_uvicorn:
         run_mcp_server(mcp_double, transport="streamable-http", port=9002)
-    streamable_factory.assert_called_once_with(stateless_http=True, json_response=True)
+    streamable_factory.assert_called_once()
+    factory_kwargs = streamable_factory.call_args.kwargs
+    assert factory_kwargs["stateless_http"] is True
+    assert factory_kwargs["json_response"] is True
+    assert factory_kwargs["host"] == "0.0.0.0"
+    transport_security = factory_kwargs["transport_security"]
+    assert transport_security.enable_dns_rebinding_protection is True
+    assert f"localhost:{9002}" in transport_security.allowed_hosts
     wrapped_app = mock_uvicorn.call_args.args[0]
     assert isinstance(wrapped_app, MCPServiceAuthMiddleware)
     assert wrapped_app.app is built_app

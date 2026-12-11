@@ -13,12 +13,30 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-from llama_index.core import Document, StorageContext, VectorStoreIndex
+from llama_index.core import (
+    Document,
+    StorageContext,
+    VectorStoreIndex,
+    load_index_from_storage,
+)
 from llama_index.core.node_parser import HierarchicalNodeParser, get_leaf_nodes
 from llama_index.core.schema import BaseNode
 from llama_index.core.storage.docstore import SimpleDocumentStore
 
 from src.agentic.core.config import get_settings
+from src.agentic.rag.docstore import delete_docstore_nodes_from_redis
+from src.agentic.rag.local_store import (
+    atomic_persist_storage_context as _atomic_persist_storage_context,
+)
+from src.agentic.rag.local_store import (
+    load_local_storage_context,
+    local_vector_store,
+    prune_index_nodes,
+    prune_index_struct,
+)
+from src.agentic.rag.local_store import (
+    prune_docstore_nodes as _prune_docstore_nodes,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -40,22 +58,68 @@ def _ingestion_lock(persist_dir: Path) -> Iterator[None]:
     redis_client: Any | None = None
     redis_lock_key = ""
     redis_lock_token = uuid.uuid4().hex
+    heartbeat_stop = threading.Event()
+    heartbeat_thread: threading.Thread | None = None
+    lock_ttl = int(settings.rag_ingestion_lock_ttl_seconds)
     try:
         from src.agentic.core.redis import get_redis_client
 
-        redis_client = get_redis_client(settings.redis_state_url or settings.redis_url)
+        redis_client = (
+            get_redis_client(settings.redis_state_url)
+            if settings.redis_state_url
+            else None
+        )
         digest = hashlib.sha256(str(persist_dir.resolve()).encode()).hexdigest()[:24]
         redis_lock_key = f"agentic:rag:ingestion:lock:{digest}"
-        if redis_client is not None and settings.environment != "test":
-            deadline = time.monotonic() + 60.0
+        if redis_client is not None:
+            lock_timeout = float(settings.rag_ingestion_lock_timeout_seconds)
+            deadline = time.monotonic() + lock_timeout
             while time.monotonic() < deadline:
-                if redis_client.set(redis_lock_key, redis_lock_token, nx=True, ex=120):
+                if redis_client.set(redis_lock_key, redis_lock_token, nx=True, ex=lock_ttl):
                     break
                 time.sleep(0.1)
             else:
                 raise TimeoutError("Timed out acquiring the shared RAG ingestion lock")
         elif settings.is_strict_environment:
             raise RuntimeError("Strict RAG ingestion requires state Redis locking")
+        if redis_client is not None and redis_lock_key:
+            # The lock TTL is deliberately short so a dead pod cannot block
+            # ingestion forever. A heartbeat keeps a long re-embedding run
+            # from losing the lock mid-write.
+            lock_client: Any = redis_client
+            heartbeat_script = (
+                "if redis.call('get', KEYS[1]) == ARGV[1] "
+                "then return redis.call('pexpire', KEYS[1], ARGV[2]) else return 0 end"
+            )
+            heartbeat_interval = max(1.0, lock_ttl / 3.0)
+
+            def _renew_ingestion_lock() -> None:
+                while not heartbeat_stop.wait(heartbeat_interval):
+                    try:
+                        renewed = lock_client.eval(
+                            heartbeat_script,
+                            1,
+                            redis_lock_key,
+                            redis_lock_token,
+                            lock_ttl * 1000,
+                        )
+                    except Exception:
+                        logger.warning(
+                            "RAG ingestion lock heartbeat failed", exc_info=True
+                        )
+                        continue
+                    if not renewed:
+                        logger.warning(
+                            "RAG ingestion lock was lost; stopping heartbeat."
+                        )
+                        return
+
+            heartbeat_thread = threading.Thread(
+                target=_renew_ingestion_lock,
+                name="rag-ingestion-lock-heartbeat",
+                daemon=True,
+            )
+            heartbeat_thread.start()
     except Exception:
         if settings.is_strict_environment:
             raise
@@ -81,6 +145,9 @@ def _ingestion_lock(persist_dir: Path) -> Iterator[None]:
                 finally:
                     fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
     finally:
+        heartbeat_stop.set()
+        if heartbeat_thread is not None:
+            heartbeat_thread.join(timeout=5.0)
         if redis_client is not None and redis_lock_key:
             release_script = (
                 "if redis.call('get', KEYS[1]) == ARGV[1] "
@@ -110,12 +177,11 @@ def _sample_data_allowed() -> bool:
     """Whether fabricating sample documents is permitted in this environment.
 
     Production/staging never get synthetic knowledge: an empty corpus must
-    fail loudly instead of silently seeding a hardcoded policy document.
+    fail loudly instead of silently seeding a hardcoded policy document. The
+    flag is resolved by ``Settings`` (default true only for non-strict
+    profiles), so this function has no environment-specific branch.
     """
-    settings = get_settings()
-    environment = str(getattr(settings, "environment", "development")).lower()
-    explicit_flag = bool(getattr(settings, "allow_sample_rag_data", False))
-    return environment in {"development", "test"} or explicit_flag
+    return bool(getattr(get_settings(), "allow_sample_rag_data", False))
 
 
 def _trusted_tenant_id(explicit_tenant_id: str | None = None) -> str:
@@ -259,11 +325,11 @@ def _load_manifest(persist_dir: Path) -> dict[str, Any]:
     redis_key = "agentic:rag:manifest:v1:" + hashlib.sha256(
         str(persist_dir.resolve()).encode("utf-8")
     ).hexdigest()[:24]
-    if settings.environment != "test":
+    if settings.redis_state_url:
         try:
             from src.agentic.core.redis import get_redis_client
 
-            client = get_redis_client(settings.redis_state_url or settings.redis_url)
+            client = get_redis_client(settings.redis_state_url)
             raw = client.get(redis_key) if client is not None else None
             if raw:
                 data = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else str(raw))
@@ -288,121 +354,30 @@ def _load_manifest(persist_dir: Path) -> dict[str, Any]:
     return {"version": 1, "sources": {}}
 
 
-def _sync_docstore_to_redis(storage_context: StorageContext, persist_dir: Path) -> None:
-    """Publish the authoritative docstore mirror used by stateless pods."""
-    settings = get_settings()
-    if settings.environment == "test":
-        return
-    try:
-        from src.agentic.core.redis import get_redis_client
-
-        redis_url = settings.redis_state_url or settings.redis_url
-        if not redis_url:
-            if settings.is_strict_environment:
-                raise RuntimeError("Strict RAG docstore requires state Redis")
-            return
-        client = get_redis_client(redis_url)
-        if client is None:
-            if settings.is_strict_environment:
-                raise RuntimeError("Strict RAG docstore requires state Redis")
-            return
-        docstore = getattr(storage_context, "docstore", None)
-        docs = getattr(docstore, "docs", None)
-        if not isinstance(docs, dict):
-            return
-        redis_key = _docstore_redis_key(persist_dir)
-        mapping = {
-            str(nid): json.dumps(
-                {
-                    "text": getattr(node, "text", ""),
-                    "metadata": getattr(node, "metadata", {}) or {},
-                },
-                ensure_ascii=False,
-                default=str,
-            )
-            for nid, node in docs.items()
-        }
-        existing_raw: dict[Any, Any] = {}
-        hgetall = getattr(client, "hgetall", None)
-        if callable(hgetall):
-            existing_raw = hgetall(redis_key) or {}
-        existing_ids = {
-            key.decode("utf-8") if isinstance(key, bytes) else str(key)
-            for key in existing_raw
-        }
-        stale_ids = existing_ids - set(mapping)
-        hdel = getattr(client, "hdel", None)
-        if stale_ids and callable(hdel):
-            hdel(redis_key, *sorted(stale_ids))
-        if mapping:
-            client.hset(redis_key, mapping=mapping)
-        elif hasattr(client, "delete"):
-            client.delete(redis_key)
-    except Exception as exc:
-        if settings.is_strict_environment:
-            raise
-        logger.debug("Shared Redis docstore sync skipped: %s", exc)
-
-
-def _docstore_redis_key(persist_dir: Path) -> str:
-    digest = hashlib.sha256(str(persist_dir.resolve()).encode()).hexdigest()[:16]
-    return f"agentic:rag:docstore:v1:{digest}"
-
-
 def _delete_docstore_nodes_from_redis(persist_dir: Path, point_ids: list[str]) -> None:
     """Remove deleted nodes from the shared docstore when this pod lacks files."""
-    settings = get_settings()
-    if settings.environment == "test" or not point_ids:
-        return
-    try:
-        from src.agentic.core.redis import get_redis_client
-
-        client = get_redis_client(settings.redis_state_url or settings.redis_url)
-        if client is None:
-            if settings.is_strict_environment:
-                raise RuntimeError("Strict RAG docstore requires state Redis")
-            return
-        client.hdel(_docstore_redis_key(persist_dir), *sorted(set(point_ids)))
-    except Exception:
-        if settings.is_strict_environment:
-            raise
-        logger.debug("Shared Redis docstore deletion skipped", exc_info=True)
-
-
-def _atomic_persist_storage_context(storage_context: StorageContext, persist_dir: Path) -> None:
-    """Persist LlamaIndex docstore/index files atomically via a staging directory."""
-    import tempfile
-
-    persist_dir.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=str(persist_dir.parent), prefix=".index_staging_") as tmp:
-        staging_dir = Path(tmp)
-        storage_context.persist(persist_dir=str(staging_dir))
-        for item in staging_dir.iterdir():
-            if item.is_file():
-                target = persist_dir / item.name
-                tmp_target = persist_dir / f".{item.name}.tmp"
-                tmp_target.write_bytes(item.read_bytes())
-                tmp_target.replace(target)
-    _sync_docstore_to_redis(storage_context, persist_dir)
+    delete_docstore_nodes_from_redis(persist_dir, point_ids, get_settings())
 
 
 def _save_manifest(persist_dir: Path, manifest: dict[str, Any]) -> None:
     """Persist the source-file -> point-ID manifest atomically."""
     settings = get_settings()
-    if settings.environment != "test":
+    if settings.redis_state_url:
         try:
             from src.agentic.core.redis import get_redis_client
 
-            client = get_redis_client(settings.redis_state_url or settings.redis_url)
+            client = get_redis_client(settings.redis_state_url)
             key = "agentic:rag:manifest:v1:" + hashlib.sha256(
                 str(persist_dir.resolve()).encode("utf-8")
             ).hexdigest()[:24]
             if client is None:
                 raise RuntimeError("state Redis unavailable")
+            # The manifest is authoritative provenance: expiring it while
+            # vectors survive turns every source into an orphan that can no
+            # longer be re-ingested or deleted. Persist it without a TTL.
             client.set(
                 key,
                 json.dumps(manifest, ensure_ascii=False, sort_keys=True),
-                ex=max(3600, int(settings.chat_async_job_ttl_seconds)),
             )
         except Exception:
             if settings.is_strict_environment:
@@ -440,6 +415,15 @@ def _content_hash(
     return hashlib.sha256(f"{scope}\x00{text}".encode()).hexdigest()
 
 
+def _document_source_key(metadata: Any) -> str:
+    """Canonical provenance key shared by vectors, docstore, manifest, and KG."""
+    if not isinstance(metadata, dict):
+        return "unknown"
+    return str(
+        metadata.get("file_path") or metadata.get("file_name") or "unknown"
+    )
+
+
 def _delete_point_ids(vector_store: Any | None, point_ids: list[str]) -> None:
     """Delete stale Qdrant points by ID; no-op when no store is configured."""
     if vector_store is None or not point_ids:
@@ -464,11 +448,26 @@ def _delete_source_by_payload_filter(
         collection = getattr(vector_store, "_collection_name", None)
         if client is None or not collection:
             return
+        path_condition = models.FieldCondition(
+            key="file_path", match=models.MatchValue(value=file_path)
+        )
+        # A basename alias is only safe when the caller itself requested a bare
+        # filename. Expanding a full path to its basename would delete every
+        # same-named file in other directories of the same tenant.
+        should: list[models.Condition] = [path_condition]
+        if Path(file_path).name == file_path:
+            should.append(
+                models.FieldCondition(
+                    key="file_name", match=models.MatchValue(value=file_path)
+                )
+            )
         payload_filter = models.Filter(
             must=[
-                models.FieldCondition(key="tenant_id", match=models.MatchValue(value=tenant_id)),
-                models.FieldCondition(key="file_path", match=models.MatchValue(value=file_path)),
-            ]
+                models.FieldCondition(
+                    key="tenant_id", match=models.MatchValue(value=tenant_id)
+                ),
+            ],
+            should=should,
         )
         client.delete(
             collection_name=collection,
@@ -477,43 +476,6 @@ def _delete_source_by_payload_filter(
         )
     except Exception as exc:
         logger.warning("Could not delete Qdrant points by tenant/source filter: %s", exc)
-
-
-def _prune_docstore_nodes(docstore: SimpleDocumentStore, stale_ids: list[str]) -> int:
-    """Remove deleted or superseded node IDs (and orphaned parents) from docstore."""
-    if not stale_ids:
-        return 0
-    docs = getattr(docstore, "docs", None)
-    if not isinstance(docs, dict):
-        return 0
-
-    stale_set = {str(nid) for nid in stale_ids if nid}
-    removed = 0
-    for nid in list(stale_set):
-        if nid in docs:
-            try:
-                docstore.delete_document(nid, raise_error=False)
-            except Exception:
-                docs.pop(nid, None)
-            removed += 1
-
-    # Prune parent/intermediate nodes whose child references are no longer in docstore.
-    for pid, node in list(docs.items()):
-        child_rels = getattr(node, "child_nodes", None) or []
-        if not child_rels:
-            continue
-        child_ids = [
-            str(getattr(rel, "node_id", ""))
-            for rel in child_rels
-            if getattr(rel, "node_id", None)
-        ]
-        if child_ids and all(cid not in docs for cid in child_ids):
-            try:
-                docstore.delete_document(pid, raise_error=False)
-            except Exception:
-                docs.pop(pid, None)
-            removed += 1
-    return removed
 
 
 def delete_source(
@@ -541,28 +503,58 @@ def _delete_source_locked(
 ) -> int:
     """Unlocked implementation; callers must hold :func:`_ingestion_lock`."""
     manifest = _load_manifest(persist_dir)
-    point_ids = [str(pid) for pid in manifest.get("sources", {}).pop(source_key, [])]
-    manifest.get("source_hashes", {}).pop(source_key, None)
+    sources = manifest.get("sources", {})
+    source_hashes = manifest.get("source_hashes", {})
+    # Historical manifests recorded bare file names while callers pass the
+    # full path. Only that direction is aliased: expanding a requested full
+    # path to its basename would delete same-named files from sibling dirs.
+    requested = str(source_key)
+    base_name = Path(requested).name
+    if base_name == requested:
+        aliases = [
+            key
+            for key in sources
+            if key == requested or Path(str(key)).name == base_name == str(key)
+        ]
+    else:
+        aliases = [key for key in sources if key == requested]
+    if requested not in aliases:
+        aliases.append(requested)
+    removed_sources = [key for key in aliases if key in sources]
+    point_ids: list[str] = []
+    for key in removed_sources:
+        point_ids.extend(str(pid) for pid in sources.pop(key, []))
+        source_hashes.pop(key, None)
     store = vector_store
     if store is None:
         from src.agentic.rag.retriever import get_qdrant_vector_store
 
         store = get_qdrant_vector_store()
+    local_context: StorageContext | None = None
+    if store is None and point_ids:
+        local_context = load_local_storage_context(persist_dir)
+        store = local_vector_store(local_context)
     _delete_point_ids(store, point_ids)
     if tenant_id:
         _delete_source_by_payload_filter(
             store,
             tenant_id=tenant_id.strip().lower(),
-            file_path=str(source_key),
+            file_path=requested,
         )
 
     docstore_path = persist_dir / "docstore.json"
-    if point_ids and docstore_path.exists():
+    if point_ids and (local_context is not None or docstore_path.exists()):
         try:
-            docstore = SimpleDocumentStore.from_persist_dir(persist_dir=str(persist_dir))
-            if _prune_docstore_nodes(docstore, point_ids) > 0:
-                storage_ctx = StorageContext.from_defaults(docstore=docstore)
-                _atomic_persist_storage_context(storage_ctx, persist_dir)
+            if local_context is None:
+                docstore = SimpleDocumentStore.from_persist_dir(
+                    persist_dir=str(persist_dir)
+                )
+                local_context = load_local_storage_context(
+                    persist_dir, docstore=docstore
+                )
+            _prune_docstore_nodes(local_context.docstore, point_ids)
+            prune_index_nodes(local_context, point_ids)
+            _atomic_persist_storage_context(local_context, persist_dir)
         except Exception as exc:
             logger.warning("Could not prune docstore during delete_source: %s", exc)
     _delete_docstore_nodes_from_redis(persist_dir, point_ids)
@@ -571,7 +563,9 @@ def _delete_source_locked(
     try:
         from src.agentic.rag.kg import get_knowledge_graph_store
 
-        get_knowledge_graph_store().delete_source(source_key, tenant_id=tenant_id)
+        kg = get_knowledge_graph_store()
+        for key in removed_sources or [requested]:
+            kg.delete_source(key, tenant_id=tenant_id)
     except Exception as exc:
         logger.debug("Knowledge graph source cleanup skipped: %s", exc)
     return len(point_ids)
@@ -667,11 +661,19 @@ def _ingest_single_document_locked(
     from src.agentic.rag.embedding import configure_embedding_model
     from src.agentic.rag.retriever import get_qdrant_vector_store
 
+    settings = get_settings()
     qdrant_store = get_qdrant_vector_store()
+    if settings.enable_qdrant and qdrant_store is None:
+        # Persisting an in-memory StorageContext here would silently drop every
+        # dense vector for this delta while claiming the ingestion succeeded.
+        raise RuntimeError(
+            "Qdrant is enabled but the vector store is unavailable; refusing to "
+            "ingest without dense vectors."
+        )
     storage_context = (
         StorageContext.from_defaults(docstore=docstore, vector_store=qdrant_store)
         if qdrant_store is not None
-        else StorageContext.from_defaults(docstore=docstore)
+        else load_local_storage_context(persist_dir, docstore=docstore)
     )
     configure_embedding_model()
 
@@ -682,16 +684,63 @@ def _ingest_single_document_locked(
     sources[source_key] = sorted(new_ids)
     manifest.setdefault("source_hashes", {})[source_key] = content_hash
     _prune_docstore_nodes(docstore, stale_ids)
-    _ = VectorStoreIndex(
-        leaf_nodes,
-        storage_context=storage_context,
-        insert_batch_size=get_settings().ingestion_batch_size,
-    )
-    _atomic_persist_storage_context(storage_context, persist_dir)
-    # Write the replacement vectors/docstore first; only then remove stale
-    # points. This keeps a re-ingest queryable if deletion fails transiently.
-    _delete_point_ids(qdrant_store, stale_ids)
+    if qdrant_store is not None:
+        index = VectorStoreIndex(
+            leaf_nodes,
+            storage_context=storage_context,
+            insert_batch_size=get_settings().ingestion_batch_size,
+        )
+        index_struct = getattr(index, "index_struct", None)
+        if prune_index_struct(index_struct, stale_ids):
+            storage_context.index_store.add_index_struct(index_struct)
+        _atomic_persist_storage_context(storage_context, persist_dir)
+        # Write the replacement vectors/docstore first; only then remove stale
+        # remote points. This keeps a re-ingest queryable if deletion fails
+        # transiently.
+        _delete_point_ids(qdrant_store, stale_ids)
+    else:
+        # Reuse the persisted local index instead of persisting a fresh vector
+        # store that contains only this delta document.
+        try:
+            index = load_index_from_storage(storage_context)
+        except Exception:
+            index = VectorStoreIndex(
+                leaf_nodes,
+                storage_context=storage_context,
+                insert_batch_size=get_settings().ingestion_batch_size,
+            )
+        else:
+            index.insert_nodes(leaf_nodes)
+        index_struct = getattr(index, "index_struct", None)
+        if prune_index_struct(index_struct, stale_ids):
+            storage_context.index_store.add_index_struct(index_struct)
+        # The local vector store is part of the persisted files, so stale
+        # vectors must be removed before the atomic persist (unlike Qdrant,
+        # where the remote delete happens after the docstore is durable).
+        _delete_point_ids(local_vector_store(storage_context), stale_ids)
+        _atomic_persist_storage_context(storage_context, persist_dir)
     _save_manifest(persist_dir, manifest)
+
+    if get_settings().enable_knowledge_graph:
+        try:
+            from src.agentic.rag.kg import get_knowledge_graph_store
+
+            kg = get_knowledge_graph_store()
+            # Remove triples that the edited document no longer supports before
+            # adding the new ones, otherwise stale facts survive the CDC update.
+            kg.delete_source(source_key, tenant_id=effective_tenant)
+            kg.index_text(
+                text,
+                source_doc=source_key,
+                metadata={
+                    "tenant_id": doc.metadata.get("tenant_id"),
+                    "department": doc.metadata.get("department"),
+                    "allowed_roles": doc.metadata.get("allowed_roles"),
+                    "acl": doc.metadata.get("acl"),
+                },
+            )
+        except Exception as exc:
+            logger.debug("Knowledge graph CDC indexing skipped: %s", exc)
     return len(leaf_nodes)
 
 
@@ -819,14 +868,10 @@ def _ingest_documents_locked(
     source_hashes = manifest.setdefault("source_hashes", {})
     new_ids_by_source: dict[str, set[str]] = {}
     for node in leaf_nodes:
-        source_key = str(
-            node.metadata.get("file_path") or node.metadata.get("file_name") or "unknown"
-        )
+        source_key = _document_source_key(node.metadata)
         new_ids_by_source.setdefault(source_key, set()).add(str(node.id_))
     for document in documents:
-        source_key = str(
-            document.metadata.get("file_path") or document.metadata.get("file_name") or "unknown"
-        )
+        source_key = _document_source_key(document.metadata)
         source_hashes[source_key] = _content_hash(
             document.text,
             tenant_id=effective_tenant,
@@ -865,7 +910,7 @@ def _ingest_documents_locked(
 
             kg_store = get_knowledge_graph_store()
             for source_key in removed_sources:
-                kg_store.delete_source(source_key)
+                kg_store.delete_source(source_key, tenant_id=effective_tenant)
         except Exception as exc:
             logger.debug("Knowledge graph stale-source cleanup skipped: %s", exc)
 
@@ -890,12 +935,15 @@ def _ingest_documents_locked(
             kg = get_knowledge_graph_store()
             total_triples = 0
             for doc in documents:
-                file_name = (
-                    doc.metadata.get("file_name", "doc") if hasattr(doc, "metadata") else "doc"
+                source_key = _document_source_key(
+                    doc.metadata if hasattr(doc, "metadata") else {}
                 )
+                # A re-ingested source may have dropped facts; clear its old
+                # provenance before adding the current triples.
+                kg.delete_source(source_key, tenant_id=effective_tenant)
                 total_triples += kg.index_text(
                     doc.text,
-                    source_doc=file_name,
+                    source_doc=source_key,
                     metadata={
                         "tenant_id": doc.metadata.get("tenant_id"),
                         "department": doc.metadata.get("department"),

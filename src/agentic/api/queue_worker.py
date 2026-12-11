@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
+import inspect
 import logging
+import time
 import uuid
 from collections.abc import Callable, Mapping
 from contextlib import suppress
@@ -22,6 +25,11 @@ from src.agentic.api.queue import (
     QueueTimeoutError,
 )
 from src.agentic.core.config import get_settings
+from src.agentic.core.deadline import (
+    ExecutionDeadlineExceeded,
+    ExecutionLeaseLost,
+    run_with_deadline,
+)
 from src.agentic.core.execution_context import (
     ToolExecutionContext,
     reset_tool_execution_context,
@@ -121,6 +129,125 @@ class ChatAsyncWorkerPool:
             )
             CHAT_ASYNC_WORKERS_ALIVE.set(remaining)
 
+    async def _verify_resume_bindings(
+        self,
+        graph: _GraphProto,
+        config: dict[str, object],
+        record: Mapping[str, object],
+    ) -> None:
+        """Re-read the checkpoint under lease and verify the approval binding.
+
+        The HTTP handler already checked these values, but the queued job may
+        have been written by an older pod, replayed, or delayed while a new
+        interrupt replaced the pending step. Nothing may resume unless the
+        live checkpoint still matches the server-bound decision.
+        """
+        candidate = graph.aget_state(config)
+        snapshot = (
+            await candidate if inspect.isawaitable(candidate) else graph.get_state(config)
+        )
+        if not getattr(snapshot, "next", None):
+            raise RuntimeError(
+                "Approval resume rejected: thread is no longer interrupted."
+            )
+        tasks = getattr(snapshot, "tasks", None) or ()
+        interrupts = getattr(tasks[0], "interrupts", None) if tasks else None
+        if not interrupts:
+            raise RuntimeError(
+                "Approval resume rejected: checkpoint has no pending interrupt."
+            )
+        value = getattr(interrupts[0], "value", None)
+        if not isinstance(value, Mapping):
+            raise RuntimeError(
+                "Approval resume rejected: interrupt payload is not an approval."
+            )
+        payload = cast(Mapping[str, object], record.get("resume_payload") or {})
+        checks = (
+            (
+                "step_id",
+                str(record.get("step_id") or payload.get("step_id") or ""),
+                str(value.get("step_id") or ""),
+            ),
+            (
+                "fingerprint",
+                str(payload.get("fingerprint") or ""),
+                str(value.get("fingerprint") or ""),
+            ),
+            (
+                "args_digest",
+                str(payload.get("args_digest") or ""),
+                str(value.get("args_digest") or ""),
+            ),
+            (
+                "turn_id",
+                str(payload.get("turn_id") or ""),
+                str(value.get("turn_id") or ""),
+            ),
+        )
+        for field, expected, actual in checks:
+            if field in {"step_id", "fingerprint"} and not expected:
+                raise RuntimeError(
+                    f"Approval resume rejected: missing server-bound {field}."
+                )
+            if not hmac.compare_digest(expected, actual):
+                raise RuntimeError(
+                    f"Approval resume rejected: {field} no longer matches the "
+                    "pending checkpoint."
+                )
+
+    async def _retry_transient_resume(
+        self, record: dict[str, object], job_id: str, exc: Exception
+    ) -> bool:
+        """Requeue a HITL resume that hit a transient lease/queue condition."""
+        settings = get_settings()
+        raw_attempts = record.get("resume_attempts")
+        attempts = (
+            int(raw_attempts) if isinstance(raw_attempts, (int, float, str)) else 0
+        )
+        max_retries = int(
+            getattr(settings, "approval_resume_max_retries", 3)
+        )
+        if attempts >= max_retries:
+            return False
+        requeue = getattr(self._queue, "requeue_job", None)
+        if not callable(requeue):
+            return False
+        delay = float(
+            getattr(settings, "approval_resume_retry_base_seconds", 2.0)
+        ) * (2**attempts)
+        try:
+            await requeue(job_id, delay_seconds=min(delay, 300.0))
+        except Exception:
+            logger.warning(
+                "Could not requeue approval resume job %s; failing it instead.",
+                job_id,
+                exc_info=True,
+            )
+            return False
+        record["resume_attempts"] = attempts + 1
+        record["status"] = "queued"
+        record["error"] = str(exc)
+        record["updated_at"] = time.time()
+        await self._queue._save_job_record(job_id, record)
+        logger.info(
+            "Requeued approval resume job %s after transient error (attempt %s/%s): %s",
+            job_id,
+            attempts + 1,
+            max_retries,
+            exc,
+        )
+        return True
+
+    async def _release_approval_dedupe(
+        self, record: Mapping[str, object], job_id: str
+    ) -> None:
+        token = str(record.get("approval_dedupe_token") or "")
+        release = getattr(self._queue, "release_approval_dedupe", None)
+        if not token or not callable(release):
+            return
+        with suppress(Exception):
+            await release(token, job_id)
+
     async def _process_job(self, job_id: str) -> None:
         worker_id = uuid.uuid4().hex
         claim_job = getattr(self._queue, "claim_job", None)
@@ -151,13 +278,16 @@ class ChatAsyncWorkerPool:
         registry = get_thread_registry()
         lease_token = ""
         lease_heartbeat: asyncio.Task[None] | None = None
+        # Set by the heartbeat when renewal proves another worker owns the
+        # thread; the graph run below is aborted instead of publishing a result.
+        lease_lost = asyncio.Event()
         slot_ticket: QueueTicket | None = None
         allocation_token = None
         try:
             slot_ticket = await self._queue.acquire_slot()
             lease_token = await registry.acquire_lease(thread_id, owner_id, tenant_id)
             lease_heartbeat = registry.start_lease_heartbeat(
-                thread_id, lease_token, tenant_id
+                thread_id, lease_token, tenant_id, lost_event=lease_lost
             )
             record["status"] = "running"
             record["queue_position"] = 0
@@ -177,6 +307,7 @@ class ChatAsyncWorkerPool:
                 "recursion_limit": settings.graph_recursion_limit,
             }
             if record.get("job_type") == "approval_resume":
+                await self._verify_resume_bindings(graph, config, record)
                 raw_roles = user_info.get("roles")
                 roles = raw_roles if isinstance(raw_roles, (list, tuple)) else ()
                 exec_ctx = ToolExecutionContext(
@@ -185,16 +316,26 @@ class ChatAsyncWorkerPool:
                     owner_id=owner_id,
                     tenant_id=tenant_id,
                     user_roles=tuple(str(role) for role in roles),
+                    client_id=str(user_info.get("client_id") or "unattributed"),
+                    department=str(user_info.get("department") or "public"),
                 )
                 allocation_token = set_tool_execution_context(exec_ctx)
                 with retry_budget_scope():
-                    final_state = await graph.ainvoke(
-                        Command(
-                            resume=dict(
-                                cast(Mapping[str, object], record.get("resume_payload") or {})
-                            )
+                    final_state = await run_with_deadline(
+                        graph.ainvoke(
+                            Command(
+                                resume=dict(
+                                    cast(
+                                        Mapping[str, object],
+                                        record.get("resume_payload") or {},
+                                    )
+                                )
+                            ),
+                            config=config,
                         ),
-                        config=config,
+                        timeout=float(settings.graph_execution_timeout_seconds),
+                        lease_lost=lease_lost,
+                        label=f"approval resume for job {job_id}",
                     )
             else:
                 initial_input, exec_ctx = build_turn_execution_payload(
@@ -207,7 +348,12 @@ class ChatAsyncWorkerPool:
                 )
                 allocation_token = set_tool_execution_context(exec_ctx)
                 with retry_budget_scope():
-                    final_state = await graph.ainvoke(initial_input, config=config)
+                    final_state = await run_with_deadline(
+                        graph.ainvoke(initial_input, config=config),
+                        timeout=float(settings.graph_execution_timeout_seconds),
+                        lease_lost=lease_lost,
+                        label=f"chat job {job_id}",
+                    )
             candidate = graph.aget_state(config)
             state_snapshot = (
                 await candidate if asyncio.iscoroutine(candidate) else graph.get_state(config)
@@ -228,15 +374,41 @@ class ChatAsyncWorkerPool:
             record["result"] = response.model_dump()
             record["error"] = None
             await self._queue._save_job_record(job_id, record)
+        except ExecutionLeaseLost:
+            logger.warning(
+                "Chat job %s aborted because its thread lease was taken over.", job_id
+            )
+            record["status"] = "failed"
+            record["error"] = (
+                "Thread ownership was lost during execution; the result was discarded."
+            )
+            await self._queue._save_job_record(job_id, record)
+            if record.get("job_type") == "approval_resume":
+                await self._release_approval_dedupe(record, job_id)
+        except ExecutionDeadlineExceeded as exc:
+            logger.error("Chat job %s exceeded its deadline: %s", job_id, exc)
+            record["status"] = "failed"
+            record["error"] = "Agent execution timed out."
+            await self._queue._save_job_record(job_id, record)
+            if record.get("job_type") == "approval_resume":
+                await self._release_approval_dedupe(record, job_id)
         except (ThreadBusyError, ThreadRegistryUnavailable, QueueFullError, QueueTimeoutError) as exc:
+            if record.get("job_type") == "approval_resume" and await self._retry_transient_resume(
+                record, job_id, exc
+            ):
+                return
             record["status"] = "failed"
             record["error"] = str(exc)
             await self._queue._save_job_record(job_id, record)
+            if record.get("job_type") == "approval_resume":
+                await self._release_approval_dedupe(record, job_id)
         except Exception as exc:
             logger.error("Async chat job %s failed: %s", job_id, exc, exc_info=True)
             record["status"] = "failed"
             record["error"] = "Agent execution failed."
             await self._queue._save_job_record(job_id, record)
+            if record.get("job_type") == "approval_resume":
+                await self._release_approval_dedupe(record, job_id)
         finally:
             with suppress(Exception):
                 await self._queue.ack_job(job_id)

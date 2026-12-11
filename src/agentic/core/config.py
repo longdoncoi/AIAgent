@@ -8,11 +8,11 @@ from contextlib import suppress
 from functools import lru_cache
 from ipaddress import ip_address
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import urlparse
 
 from pydantic import Field, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 Environment = Literal["development", "test", "staging", "production"]
 ServiceRole = Literal["all", "api", "agent", "mcp", "maintenance"]
@@ -76,12 +76,29 @@ class Settings(BaseSettings):
     a2a_retry_backoff_base_seconds: float = 0.5
     a2a_retry_backoff_max_seconds: float = 4.0
     a2a_max_concurrent_requests: int = 100
+    # Per-step streaming deadline. A single hardcoded value forced every
+    # deployment to the same budget; long-running coding steps need a knob.
+    a2a_call_timeout_seconds: float = Field(default=60.0, gt=0.0, le=1800.0)
+    # Coding steps can legitimately spend the full sandbox execution budget
+    # (60s+) inside one step. Per-agent overrides avoid a single global
+    # deadline that cuts long-running code execution off mid-flight.
+    a2a_step_timeout_overrides: dict[str, float] = Field(
+        default_factory=lambda: {"coding": 300.0}
+    )
 
     # MCP Tool Servers
     mcp_code_exec_url: str = "http://localhost:9001/mcp"
     mcp_repo_url: str = "http://localhost:9002/mcp"
     mcp_web_search_url: str = "http://localhost:9003/mcp"
     mcp_transport: Literal["sse", "streamable-http"] = "streamable-http"
+    # Short-lived managers (unit/integration harnesses) must keep the AnyIO
+    # cancel scope in the task that opened it. Production managers use the
+    # pooled session lifecycle and are closed by the application lifespan.
+    mcp_ephemeral_sessions: bool = False
+    # Extra Host headers accepted by the MCP DNS-rebinding guard. Service URLs
+    # below are always included automatically; set MCP_ALLOWED_HOSTS as a
+    # comma-separated list for additional ingress/service names.
+    mcp_allowed_hosts: Annotated[list[str], NoDecode] = Field(default_factory=list)
 
     # Storage & Checkpointing
     postgres_uri: str = "postgresql://postgres:postgres@localhost:5432/agentic_db"
@@ -139,10 +156,21 @@ class Settings(BaseSettings):
     chat_max_concurrent_executions: int = Field(default=100, ge=1, le=2000)
     chat_max_queue_depth: int = Field(default=1000, ge=1, le=50000)
     chat_queue_wait_timeout_seconds: float = Field(default=60.0, gt=0.0, le=600.0)
+    # A HITL resume can collide with another worker holding the thread lease or
+    # with a momentarily full queue. Retry those transient conditions instead
+    # of failing the approval permanently.
+    approval_resume_max_retries: int = Field(default=3, ge=0, le=10)
+    approval_resume_retry_base_seconds: float = Field(default=2.0, gt=0.0, le=60.0)
     chat_queue_heartbeat_interval_seconds: float = Field(default=2.0, ge=0.1, le=30.0)
     chat_async_job_ttl_seconds: int = Field(default=3600, ge=60, le=86400 * 7)
     chat_async_worker_concurrency: int = Field(default=20, ge=1, le=500)
     pg_checkpointer_pool_max_size: int = Field(default=50, ge=2, le=500)
+    # Harnesses that create a checkpointer per test need a client bound to the
+    # current event loop; production keeps the shared async pool.
+    checkpoint_async_force_new: bool = False
+    # Hermetic harnesses run migrations against an ephemeral local database
+    # that may not answer a TCP probe; production keeps verification enabled.
+    migration_skip_reachability_check: bool = False
     redis_pool_max_connections: int = Field(default=300, ge=10, le=5000)
     llm_http_max_connections: int = Field(default=400, ge=10, le=5000)
 
@@ -166,6 +194,14 @@ class Settings(BaseSettings):
     mcp_allowed_callers: list[str] = Field(
         default_factory=lambda: ["supervisor", "chat-agent", "rag-agent", "coding-agent", "temporal-worker"]
     )
+    # Per-service tenant binding for the MCP trust boundary. When configured,
+    # a caller may only assert tenants listed for its authenticated service
+    # identity; the header alone is never trusted.
+    mcp_service_tenants: dict[str, list[str]] = Field(default_factory=dict)
+    # Optional explicit service->agent mapping. When unset, a service identity
+    # such as ``coding-agent``/``coding_agent`` is normalized to the matching
+    # entry in ``policies.yaml`` ``agent_allowlist`` and enforced server-side.
+    mcp_service_agents: dict[str, str] = Field(default_factory=dict)
     require_tool_call_approval: bool = False
     web_search_api_url: str | None = None
     web_search_api_key: str | None = None
@@ -176,6 +212,12 @@ class Settings(BaseSettings):
     approval_public_key: str | None = None
     approval_key_id: str | None = None
     approval_previous_public_keys: dict[str, str] = Field(default_factory=dict)
+    # Narrowly scoped key for delegated workers (Temporal maintenance) that
+    # must sign a fresh envelope on every retry. Never accepted as an approval
+    # grant; verifiers trust it only for A2A transport identity.
+    delegated_worker_private_key: str | None = None
+    delegated_worker_public_key: str | None = None
+    delegated_worker_key_id: str | None = None
     # Must exceed the longest normal sub-agent/Temporal activity timeout (180s).
     approval_grant_ttl_seconds: int = 300
     jwt_audience: str = "agentic-api"
@@ -211,6 +253,10 @@ class Settings(BaseSettings):
     rag_min_keep_threshold: float = Field(default=0.02, ge=0.0, le=1.0)
     rag_cache_ttl_seconds: int = 3600
     ingestion_batch_size: int = Field(default=64, ge=1, le=1024)
+    # Cross-pod ingestion lock acquisition and TTL are deployment-dependent:
+    # a large re-embedding job needs a longer lease than a small corpus.
+    rag_ingestion_lock_timeout_seconds: float = Field(default=60.0, gt=0.0, le=3600.0)
+    rag_ingestion_lock_ttl_seconds: int = Field(default=120, ge=30, le=86_400)
     enable_prompt_cache: bool = True
     prompt_cache_ttl_seconds: int = 3600
     enable_kv_cache_prefix_optimization: bool = True
@@ -225,8 +271,15 @@ class Settings(BaseSettings):
     # large-corpus retrieval path; BM25 is a bounded lexical accelerator.
     rag_bm25_max_nodes: int = Field(default=10_000, ge=100, le=1_000_000)
     rag_bm25_max_tenant_cache_entries: int = Field(default=8, ge=1, le=128)
+    # Bound the stateless Qdrant scroll used as a lexical fallback. Without a
+    # cap, a payloadless collection could scan every point on each query.
+    rag_lexical_scan_max_points: int = Field(default=10_000, ge=500, le=1_000_000)
     # Hard ceiling for generation; also used by the token quota estimator.
     max_output_tokens: int = 4096
+    # Explicit provider timeouts/retries replace environment-based heuristics:
+    # tests set short values in their fixture, operators tune production.
+    llm_request_timeout_seconds: float = Field(default=60.0, gt=0.0, le=600.0)
+    llm_max_retries: int = Field(default=2, ge=0, le=10)
     # Embedding service is a required dependency in production.
     require_embedding_service: bool = False
     require_neural_reranker: bool = False
@@ -252,12 +305,28 @@ class Settings(BaseSettings):
         48  # Sliding window chars to prevent sliced PII/secrets across SSE chunks
     )
     max_execution_timeout_seconds: int = 60
-    # Semantic safety is fail-closed but must not hold the first token hostage
-    # to a slow judge. Strict deployments can raise this when their gateway
-    # SLO requires a longer decision window.
-    semantic_guardrail_timeout_seconds: float = Field(default=1.0, ge=0.1, le=10.0)
+    # Wall-clock budget for one full supervisor graph run (planner + all steps).
+    # Individual tool calls are bounded by ``max_execution_timeout_seconds``;
+    # this bound stops a stalled provider call from pinning a worker slot and
+    # the thread lease forever.
+    graph_execution_timeout_seconds: int = Field(default=600, ge=10, le=3600)
+    # Semantic safety is fail-closed, so the judge timeout must stay above
+    # normal gateway latency or strict environments reject healthy requests.
+    semantic_guardrail_timeout_seconds: float = Field(default=8.0, ge=0.1, le=10.0)
     semantic_guardrail_cache_ttl_seconds: int = Field(default=60, ge=0, le=3600)
     semantic_guardrail_cache_max_entries: int = Field(default=2048, ge=64, le=100_000)
+    # Dedicated LiteLLM alias so the judge has its own token budget/quota and
+    # does not compete with the user-facing fast model at peak load.
+    semantic_guardrail_model_alias: str = "guardrail-llm"
+    # Optional secondary judge alias used when the primary alias is failing.
+    semantic_guardrail_fallback_alias: str | None = None
+    # Open the judge circuit after this many consecutive failures and skip the
+    # LLM for the cooldown; this prevents one dead alias from adding its full
+    # timeout to every request in the pod.
+    semantic_guardrail_failure_threshold: int = Field(default=3, ge=1, le=100)
+    semantic_guardrail_circuit_cooldown_seconds: float = Field(
+        default=30.0, ge=1.0, le=600.0
+    )
     # LangGraph supersteps per request. A 12-step sequential plan can consume
     # ~2 supersteps per step (HITL + dispatch), so the LangGraph default of 25
     # raises GraphRecursionError before MAX_PLAN_STEPS is exhausted.
@@ -309,7 +378,20 @@ class Settings(BaseSettings):
             return value.strip().lower()
         return value
 
-    @field_validator("approval_private_key", "approval_public_key")
+    @field_validator("mcp_allowed_hosts", mode="before")
+    @classmethod
+    def split_mcp_allowed_hosts(cls, value: object) -> object:
+        """Accept comma-separated MCP_ALLOWED_HOSTS values from the environment."""
+        if isinstance(value, str):
+            return [item.strip() for item in value.split(",") if item.strip()]
+        return value
+
+    @field_validator(
+        "approval_private_key",
+        "approval_public_key",
+        "delegated_worker_private_key",
+        "delegated_worker_public_key",
+    )
     @classmethod
     def validate_approval_key_encoding(cls, value: str | None) -> str | None:
         """Reject malformed Ed25519 material during process startup."""
@@ -411,102 +493,32 @@ class Settings(BaseSettings):
         """Return the deprecated local-only seed used by development tests."""
         if self.approval_signing_key:
             return self.approval_signing_key
-        if self.environment == "test":
-            # Test workers construct independent Settings objects. Keep their
-            # local-only compatibility key stable without making production
-            # approval material deterministic.
-            return "agentic-approval-test-seed-v1"
-        material = f"agentic-approval-dev-only\x00{self.jwt_secret_key}"
+        if not self.is_strict_environment:
+            # Local development and test workers construct independent
+            # Settings objects. Keep their local-only compatibility key stable
+            # without making production approval material deterministic.
+            return "agentic-approval-dev-seed-v1"
+        material = f"agentic-approval-prod-only\x00{self.jwt_secret_key}"
         return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
     @model_validator(mode="after")
     def validate_production_inviolables(self) -> "Settings":
         """Enforces zero-trust production and staging security invariants."""
+        # Sample RAG data is a local-development convenience, not an
+        # environment-name check. Operators can still override it explicitly.
+        if (
+            "allow_sample_rag_data" not in self.model_fields_set
+            and not self.is_strict_environment
+        ):
+            self.allow_sample_rag_data = True
         # Fail-closed: Never auto-enable host code execution even in development
         if self.is_strict_environment:
-            self.allow_host_code_execution = False
-            self.allow_local_agent_fallback = False
-            self.debug = False
-            self.enable_redis_rate_limit = True
-            self.enable_redis_cache = True
-            self.enable_tracing = True
-            self.require_embedding_service = True
-            self.require_neural_reranker = True
-            self.require_model_gateway_ready = True
-            self.require_tool_call_approval = True
-            self.allow_sample_rag_data = False
-            # Safety and revocation controls are not operator-optional in
-            # strict environments: leave them enabled even if a config file
-            # (or environment variable) turned them off.
-            self.enable_guardrails = True
-            self.pii_redaction_enabled = True
-            self.jwt_revocation_check = True
-            # Host Docker is not a trusted isolation boundary; strict
-            # environments must use the Kubernetes sandbox (or fail closed).
-            self.enable_docker_sandbox = False
-            insecure_keys = [
-                "agentic-secret-key-change-in-production-2026",
-                "secret",
-                "changeme",
-                "default",
-            ]
+            _apply_strict_defaults(self)
+            _validate_strict_secrets(self)
             api_roles = {"all", "api"}
             authenticated_roles = {"all", "api", "agent", "mcp"}
             model_roles = {"all", "api", "agent"}
             database_roles = {"all", "api", "maintenance"}
-
-            if self.service_role in api_roles and self.jwt_secret_key in insecure_keys:
-                raise ValueError(
-                    "Production Inviolable Violated: jwt_secret_key cannot be the default insecure placeholder in production."
-                )
-            insecure_s2s = [
-                "agentic-internal-s2s-token-2026",
-                "secret",
-                "changeme",
-                "default",
-            ]
-            if (
-                self.service_role in authenticated_roles
-                and self.s2s_internal_token in insecure_s2s
-            ):
-                raise ValueError(
-                    "Production Inviolable Violated: s2s_internal_token cannot be the default insecure placeholder in production."
-                )
-            if self.service_role in authenticated_roles and not self.require_authentication:
-                raise ValueError(
-                    "Production Inviolable Violated: require_authentication must be True in production environment."
-                )
-            if (
-                self.service_role in api_roles
-                and not self.use_postgres_checkpoint
-                and not self.use_redis_checkpoint
-            ):
-                raise ValueError(
-                    "Production Inviolable Violated: use_postgres_checkpoint must be True (or use_redis_checkpoint must be True) in production to prevent state loss across replicas."
-                )
-            if self.allow_legacy_unsigned_checkpoints:
-                raise ValueError(
-                    "Production Inviolable Violated: unsigned legacy checkpoints are forbidden."
-                )
-            if self.allow_host_code_execution:
-                raise ValueError(
-                    "Production Inviolable Violated: host code execution is forbidden."
-                )
-            if self.allow_local_agent_fallback:
-                raise ValueError(
-                    "Production Inviolable Violated: local A2A fallback must be disabled."
-                )
-            if (
-                self.fast_heuristic_planner
-                or os.environ.get("FAST_HEURISTIC_PLANNER", "").strip().lower() == "true"
-            ):
-                raise ValueError(
-                    "Production Inviolable Violated: fast_heuristic_planner is forbidden in production."
-                )
-            if self.service_role in {"all", "api", "agent"} and not self.use_remote_mcp:
-                raise ValueError(
-                    "Production Inviolable Violated: MCP tools must use remote protocol servers."
-                )
             if self.service_role in api_roles:
                 if not self.allowed_origins:
                     raise ValueError(
@@ -578,6 +590,12 @@ class Settings(BaseSettings):
                 self.jwt_algorithm = jwt_algorithm
                 self.jwt_allowed_algorithms = sorted(allowed_jwt_algorithms)
             if self.service_role in {"all", "api", "maintenance"}:
+                insecure_keys = {
+                    "agentic-secret-key-change-in-production-2026",
+                    "secret",
+                    "changeme",
+                    "default",
+                }
                 if (
                     not self.checkpoint_hmac_secret
                     or self.checkpoint_hmac_secret in insecure_keys
@@ -603,6 +621,30 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "Production Inviolable Violated: approval_public_key must be explicitly configured for verifier workloads."
                 )
+            if (
+                self.delegated_worker_private_key
+                and self.service_role not in {"maintenance"}
+            ):
+                raise ValueError(
+                    "Production Inviolable Violated: delegated_worker_private_key is "
+                    "restricted to the maintenance/Temporal worker role."
+                )
+            if (
+                self.use_temporal_dispatch
+                and self.service_role == "maintenance"
+                and not self.delegated_worker_private_key
+            ):
+                raise ValueError(
+                    "Production Inviolable Violated: Temporal dispatch requires a "
+                    "delegated_worker_private_key so retries can be re-signed."
+                )
+            if self.service_role in {"agent", "mcp"} and not (
+                self.delegated_worker_public_key or self.approval_public_key
+            ):
+                raise ValueError(
+                    "Production Inviolable Violated: delegated_worker_public_key "
+                    "must be configured for verifier workloads using Temporal dispatch."
+                )
             if self.service_role in authenticated_roles:
                 allowed_callers = {str(item).strip().lower() for item in self.mcp_allowed_callers if str(item).strip()}
                 configured_services = {str(item).strip().lower() for item in self.s2s_service_tokens}
@@ -610,6 +652,35 @@ class Settings(BaseSettings):
                     raise ValueError(
                         "Production Inviolable Violated: MCP callers must be explicitly allowlisted."
                     )
+                if self.service_role == "mcp" and self.mcp_allowed_callers and not self.mcp_service_tenants:
+                    raise ValueError(
+                        "Production Inviolable Violated: MCP tenant isolation requires "
+                        "mcp_service_tenants so a caller cannot assert an arbitrary tenant."
+                    )
+                if self.mcp_service_tenants:
+                    bound_services = {
+                        str(service).strip().lower()
+                        for service in self.mcp_service_tenants
+                        if str(service).strip()
+                    }
+                    unbound = (configured_services & allowed_callers) - bound_services
+                    if unbound:
+                        raise ValueError(
+                            "Production Inviolable Violated: every MCP caller service "
+                            "must declare its allowed tenants in mcp_service_tenants."
+                        )
+                    for service, tenants in self.mcp_service_tenants.items():
+                        if not str(service).strip() or not tenants:
+                            raise ValueError(
+                                "Production Inviolable Violated: mcp_service_tenants "
+                                "entries require a service name and at least one tenant."
+                            )
+                        for tenant in tenants:
+                            if not str(tenant).strip() or " " in str(tenant).strip():
+                                raise ValueError(
+                                    "Production Inviolable Violated: mcp_service_tenants "
+                                    "contains an invalid tenant identifier."
+                                )
             if (
                 self.enable_qdrant
                 and self.service_role in {"all", "api", "agent"}
@@ -763,7 +834,7 @@ class Settings(BaseSettings):
 
 
 
-def is_strict_env(settings: Any) -> bool:
+def is_strict_env(settings: object) -> bool:
     """Safely determine whether strict security invariants apply (production or staging)."""
     env = getattr(settings, "environment", None)
     if env in ("production", "staging"):
@@ -771,6 +842,96 @@ def is_strict_env(settings: Any) -> bool:
     return getattr(settings, "is_production", False) is True or (
         getattr(settings, "is_strict_environment", False) is True
     )
+
+
+def _apply_strict_defaults(settings: "Settings") -> None:
+    """Force fail-closed safety defaults for staging and production."""
+    settings.allow_host_code_execution = False
+    settings.allow_local_agent_fallback = False
+    settings.debug = False
+    settings.enable_redis_rate_limit = True
+    settings.enable_redis_cache = True
+    settings.enable_tracing = True
+    settings.require_embedding_service = True
+    settings.require_neural_reranker = True
+    settings.require_model_gateway_ready = True
+    settings.require_tool_call_approval = True
+    settings.allow_sample_rag_data = False
+    # Safety and revocation controls are not operator-optional in
+    # strict environments: leave them enabled even if a config file
+    # (or environment variable) turned them off.
+    settings.enable_guardrails = True
+    settings.pii_redaction_enabled = True
+    settings.jwt_revocation_check = True
+    settings.enable_test_auth_tokens = False
+    # Host Docker is not a trusted isolation boundary; strict
+    # environments must use the Kubernetes sandbox (or fail closed).
+    settings.enable_docker_sandbox = False
+
+
+def _validate_strict_secrets(settings: "Settings") -> None:
+    """Reject insecure secrets and unsafe deployment switches in strict envs."""
+    insecure_keys = [
+        "agentic-secret-key-change-in-production-2026",
+        "secret",
+        "changeme",
+        "default",
+    ]
+    api_roles = {"all", "api"}
+    authenticated_roles = {"all", "api", "agent", "mcp"}
+
+    if settings.service_role in api_roles and settings.jwt_secret_key in insecure_keys:
+        raise ValueError(
+            "Production Inviolable Violated: jwt_secret_key cannot be the default insecure placeholder in production."
+        )
+    insecure_s2s = [
+        "agentic-internal-s2s-token-2026",
+        "secret",
+        "changeme",
+        "default",
+    ]
+    if (
+        settings.service_role in authenticated_roles
+        and settings.s2s_internal_token in insecure_s2s
+    ):
+        raise ValueError(
+            "Production Inviolable Violated: s2s_internal_token cannot be the default insecure placeholder in production."
+        )
+    if settings.service_role in authenticated_roles and not settings.require_authentication:
+        raise ValueError(
+            "Production Inviolable Violated: require_authentication must be True in production environment."
+        )
+    if (
+        settings.service_role in api_roles
+        and not settings.use_postgres_checkpoint
+        and not settings.use_redis_checkpoint
+    ):
+        raise ValueError(
+            "Production Inviolable Violated: use_postgres_checkpoint must be True (or use_redis_checkpoint must be True) in production to prevent state loss across replicas."
+        )
+    if settings.allow_legacy_unsigned_checkpoints:
+        raise ValueError(
+            "Production Inviolable Violated: unsigned legacy checkpoints are forbidden."
+        )
+    if settings.allow_host_code_execution:
+        raise ValueError(
+            "Production Inviolable Violated: host code execution is forbidden."
+        )
+    if settings.allow_local_agent_fallback:
+        raise ValueError(
+            "Production Inviolable Violated: local A2A fallback must be disabled."
+        )
+    if (
+        settings.fast_heuristic_planner
+        or os.environ.get("FAST_HEURISTIC_PLANNER", "").strip().lower() == "true"
+    ):
+        raise ValueError(
+            "Production Inviolable Violated: fast_heuristic_planner is forbidden in production."
+        )
+    if settings.service_role in {"all", "api", "agent"} and not settings.use_remote_mcp:
+        raise ValueError(
+            "Production Inviolable Violated: MCP tools must use remote protocol servers."
+        )
 
 
 @lru_cache

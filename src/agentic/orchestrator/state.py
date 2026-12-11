@@ -51,9 +51,7 @@ class Step(BaseModel):
     input_query: str = Field(..., description="Instruction prompt for the sub-agent")
     # NOTE: "running" is an internal, transient status used by dispatch while a
     # step is in flight. It is never a valid final/DTO status — use
-    # ``public_status`` when emitting StepResult to the API layer (the API
-    # currently passes ``status`` through directly and needs a coordinated fix
-    # in api/routes/chat.py or core/schemas.py; see review hand-off notes).
+    # ``public_status`` when emitting StepResult to the API layer.
     status: Literal["pending", "running", "completed", "failed", "interrupted"] = Field(
         default="pending"
     )
@@ -142,8 +140,17 @@ class AgentState(BaseModel):
     approved_step_ids: list[str] = Field(default_factory=list)
     approved_step_fingerprints: dict[str, str] = Field(default_factory=dict)
     pending_tool_approval: dict[str, Any] | None = None
+    # Fan-out can surface several exact-call approval requests in one dispatch
+    # pass; none may be silently discarded when only the first is acted on.
+    pending_tool_approvals: list[dict[str, Any]] = Field(default_factory=list)
     approved_tool_call_digests: dict[str, list[str]] = Field(default_factory=dict)
     approved_tool_calls: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    # Completed approved tool calls (with outputs) for steps that require
+    # multiple sequential approvals, so earlier tool results survive HITL.
+    approved_tool_results: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    # Human rejections are terminal for the current plan revision: a reflector
+    # retry must never reset a rejected step to pending and re-ask for approval.
+    rejected_step_ids: list[str] = Field(default_factory=list)
     final_answer: str | None = None
     last_turn_human_message_id: str | None = None
     thread_id: str | None = None
@@ -176,8 +183,11 @@ def build_turn_input(
         "approved_step_ids": [],
         "approved_step_fingerprints": {},
         "pending_tool_approval": None,
+        "pending_tool_approvals": [],
         "approved_tool_call_digests": {},
         "approved_tool_calls": {},
+        "approved_tool_results": {},
+        "rejected_step_ids": [],
         "final_answer": None,
         "last_turn_human_message_id": turn_id,
         "thread_id": thread_id,

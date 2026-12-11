@@ -28,6 +28,7 @@ Before opening GA traffic, staging benchmarks via `tests/load/locustfile.py`
 must sustain:
 
 - Release load gate: `100` concurrent users at `spawn-rate=10` for `>= 5m`
+- Scale gate: `1000` concurrent sessions via `scripts/load_test_1000_sessions.py --mode http` (same P95/P99 thresholds); a single-process local run records `slo_profile=local-concurrency` and only enforces zero errors plus a 30 s deadlock guard.
 - Soak gate: `>= 50` concurrent users at `spawn-rate=5` for `>= 15m`
 - Error rate: `< 0.1%`; P95 `< 2.5s`; P99 `< 4.5s`. The Locust quitting hook enforces these limits and exits non-zero on breach.
 - Operational alert threshold remains `< 2.0%` (`HighAPIErrorRate`); it is not a release acceptance threshold.

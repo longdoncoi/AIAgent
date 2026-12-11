@@ -2,10 +2,9 @@
 
 import asyncio
 import logging
-import re
-from collections.abc import AsyncIterator, Iterator, Sequence
+import threading
+from collections.abc import AsyncIterator, Iterable, Iterator, Sequence
 from typing import Any
-from unittest.mock import DEFAULT
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import (
@@ -17,6 +16,7 @@ from langgraph.checkpoint.base import (
 )
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.checkpoint.serde.base import SerializerProtocol
+from redis.exceptions import RedisError
 
 from src.agentic.core.config import get_settings, is_strict_env
 from src.agentic.core.crypto import derive_hmac_subkey
@@ -29,22 +29,21 @@ from src.agentic.memory.checkpoint_codec import (
     verify_and_deserialize,
 )
 from src.agentic.memory.checkpoint_maintenance import purge_empty_local_threads
+from src.agentic.memory.redis_blob_mixin import RedisBlobMixin
 from src.agentic.memory.redis_clients import init_redis_clients
+from src.agentic.memory.redis_keys import escape_glob as _escape_glob
 from src.agentic.observability.metrics import CHECKPOINT_PERSIST_ERRORS_TOTAL
 
 logger = logging.getLogger(__name__)
 
-        # MemorySaver's in-process dicts are capped; Redis is the durable source.
+# MemorySaver's in-process dicts are capped; Redis is the durable source.
 _MAX_LOCAL_THREADS = 512
 _MAX_LOCAL_CHECKPOINTS_PER_THREAD = 256
 
-# Glob metacharacters supplied by callers cannot widen a SCAN pattern.
-_GLOB_SPECIAL = re.compile(r"([*?\[\]{}])")
-
-
-def _escape_glob(value: str) -> str:
-    """Escape Redis glob metacharacters in a tenant scope component."""
-    return _GLOB_SPECIAL.sub(r"\\\1", value)
+# Best-effort persistence/cleanup must not crash a request, but a programming
+# error should surface. Redis transport errors, serializer errors, and
+# test-double RuntimeErrors cover the expected failure modes.
+_BEST_EFFORT_ERRORS = (RedisError, OSError, RuntimeError, ValueError, TypeError)
 
 
 def _snapshot_channel_blobs(
@@ -55,10 +54,14 @@ def _snapshot_channel_blobs(
     new_versions: ChannelVersions,
     checkpoint: Checkpoint | None,
 ) -> dict[tuple[str, str | int | float], tuple[str, bytes]]:
-    """Snapshot every channel version; cold replicas rebuild values from blobs."""
-    versions = (
-        dict(checkpoint["channel_versions"]) if checkpoint is not None else dict(new_versions)
-    )
+    """Snapshot only channel versions written by this checkpoint.
+
+    Unchanged versions already live in the per-thread Redis blob hash and in
+    every replica's local mirror. Embedding the full channel history in every
+    checkpoint payload made a long thread's durable state grow ~O(n²); the
+    hash stores each ``(channel, version)`` blob exactly once.
+    """
+    versions = dict(new_versions)
     values = dict(checkpoint["channel_values"]) if checkpoint is not None else {}
     blobs: dict[tuple[str, str | int | float], tuple[str, bytes]] = {}
     for key, version in versions.items():
@@ -69,14 +72,14 @@ def _snapshot_channel_blobs(
         if key in values:
             try:
                 blobs[(key, version)] = serde.dumps_typed(values[key])
-            except Exception:
+            except _BEST_EFFORT_ERRORS:
                 logger.debug("Could not snapshot channel %s", key, exc_info=True)
         else:
             blobs[(key, version)] = ("empty", b"")
     return blobs
 
 
-class RedisSaver(MemorySaver):
+class RedisSaver(RedisBlobMixin, MemorySaver):
     """Distributed Redis Checkpointer with multi-tier memory caching, async I/O, and HMAC verification.
 
     Persists LangGraph checkpoints *and* pending writes (interrupt/resume state)
@@ -92,6 +95,10 @@ class RedisSaver(MemorySaver):
         tenant_scope: str | None = None,
     ) -> None:
         super().__init__()
+        # MemorySaver's mirror dicts are not synchronized. Async checkpoint
+        # lanes and cold-replica hydration run from different threads, so all
+        # direct mirror mutations share this re-entrant lock.
+        self._mirror_lock = threading.RLock()
         self.settings = get_settings()
         self.tenant_scope = str(tenant_scope or "default").strip() or "default"
         self.redis_url = redis_url if redis_url is not None else (
@@ -137,9 +144,6 @@ class RedisSaver(MemorySaver):
             f"{thread_id}:{checkpoint_ns}:{checkpoint_id}"
         )
 
-    def _thread_index_key(self, thread_id: str, checkpoint_ns: str) -> str:
-        return f"{self.key_prefix}:index:{self._namespace()}:{thread_id}:{checkpoint_ns}"
-
     @staticmethod
     def _record_persist_error(
         operation: str, exc: BaseException, backend: str, thread_id: str, checkpoint_id: str
@@ -157,22 +161,22 @@ class RedisSaver(MemorySaver):
         )
 
     @staticmethod
-    def _coerce_payload_bytes(payload: Any) -> bytes | None:
+    def _coerce_payload_bytes(payload: object) -> bytes | None:
         return coerce_payload_bytes(payload)
 
-    def _sign_serde(self, obj: Any) -> bytes:
+    def _sign_serde(self, obj: object) -> bytes:
         return sign_serde(self.serde, self._secret_key, obj)
 
-    def _encode_serde_value(self, value: Any) -> Any:
+    def _encode_serde_value(self, value: object) -> Any:
         return encode_serde_value(self.serde, value)
 
-    def _decode_serde_value(self, encoded: Any) -> Any:
+    def _decode_serde_value(self, encoded: object) -> Any:
         return decode_serde_value(self.serde, encoded)
 
-    def _sign_and_serialize(self, obj: Any, use_json: bool = False) -> bytes:
+    def _sign_and_serialize(self, obj: object, use_json: bool = False) -> bytes:
         return sign_and_serialize(self._secret_key, obj, use_json=use_json)
 
-    def _verify_and_deserialize(self, payload: Any) -> Any | None:
+    def _verify_and_deserialize(self, payload: object) -> Any | None:
         """Delegate signature verification to the codec module."""
         return verify_and_deserialize(
             payload,
@@ -192,17 +196,27 @@ class RedisSaver(MemorySaver):
         checkpoint_id: str,
         new_versions: ChannelVersions,
         checkpoint: Checkpoint | None = None,
-    ) -> bytes | None:
-        """Builds the HMAC-SERDE payload for one checkpoint (pickle-free for standard state).
+        *,
+        inline_all: bool = False,
+    ) -> tuple[bytes | None, dict[tuple[str, str | int | float], tuple[str, bytes]]]:
+        """Build the signed payload and the changed blobs for one checkpoint.
 
-        All channel versions are snapshotted via ``_snapshot_channel_blobs`` so a
-        cold replica can resume without losing unchanged channel values.
+        Only versions written by this checkpoint are inlined. The full set of
+        blobs lives once per thread in a Redis hash and is hydrated on read, so
+        a cold replica can still resume without O(n²) checkpoint growth.
+        ``inline_all`` keeps payloads self-contained for clients that cannot
+        persist the blob hash (see ``_supports_blob_hash``).
         """
         saved = self.storage.get(thread_id, {}).get(checkpoint_ns, {}).get(checkpoint_id)
         if saved is None:
-            return None
+            return None, {}
+        versions = (
+            dict(checkpoint["channel_versions"])
+            if inline_all and checkpoint is not None
+            else new_versions
+        )
         blobs = _snapshot_channel_blobs(
-            self.blobs, self.serde, thread_id, checkpoint_ns, new_versions, checkpoint
+            self.blobs, self.serde, thread_id, checkpoint_ns, versions, checkpoint
         )
         payload_obj = {
             "storage_entry": saved,
@@ -212,13 +226,13 @@ class RedisSaver(MemorySaver):
             "writes": self.writes.get((thread_id, checkpoint_ns, checkpoint_id), {}),
         }
         try:
-            return self._sign_serde(payload_obj)
+            return self._sign_serde(payload_obj), blobs
         except Exception as exc:
             if is_strict_env(self.settings):
                 raise RuntimeError(
                     "Strict Redis checkpoints require HMAC-SERDE serialization; refusing pickle fallback."
                 ) from exc
-            return self._sign_and_serialize(payload_obj)
+            return self._sign_and_serialize(payload_obj), blobs
 
     def _writes_payload(
         self, thread_id: str, checkpoint_ns: str, checkpoint_id: str
@@ -235,7 +249,7 @@ class RedisSaver(MemorySaver):
             return self._sign_and_serialize(writes)
 
     @staticmethod
-    def _is_writes_payload(data: Any) -> bool:
+    def _is_writes_payload(data: object) -> bool:
         """Validates the shape of a deserialized pending-write mapping."""
         if not isinstance(data, dict) or not data:
             return False
@@ -253,16 +267,17 @@ class RedisSaver(MemorySaver):
         """Rehydrates checkpoint, blob and pending-write local mirrors from Redis."""
         if not isinstance(data, dict):
             return
-        storage_entry = data.get("storage_entry")
-        if storage_entry is not None:
-            self.storage[thread_id][checkpoint_ns][checkpoint_id] = storage_entry
-        blobs = data.get("blobs")
-        if isinstance(blobs, dict):
-            for (channel, version), blob in blobs.items():
-                self.blobs[(thread_id, checkpoint_ns, channel, version)] = blob
-        writes = data.get("writes")
-        if writes is not None and self._is_writes_payload(writes):
-            self.writes[(thread_id, checkpoint_ns, checkpoint_id)] = writes
+        with self._mirror_lock:
+            storage_entry = data.get("storage_entry")
+            if storage_entry is not None:
+                self.storage[thread_id][checkpoint_ns][checkpoint_id] = storage_entry
+            blobs = data.get("blobs")
+            if isinstance(blobs, dict):
+                for (channel, version), blob in blobs.items():
+                    self.blobs[(thread_id, checkpoint_ns, channel, version)] = blob
+            writes = data.get("writes")
+            if writes is not None and self._is_writes_payload(writes):
+                self.writes[(thread_id, checkpoint_ns, checkpoint_id)] = writes
 
     def _restore_writes(
         self, thread_id: str, checkpoint_ns: str, checkpoint_id: str, data: Any
@@ -270,11 +285,16 @@ class RedisSaver(MemorySaver):
         """Restores pending writes from the dedicated Redis writes key."""
         if not self._is_writes_payload(data):
             return False
-        self.writes[(thread_id, checkpoint_ns, checkpoint_id)] = data
+        with self._mirror_lock:
+            self.writes[(thread_id, checkpoint_ns, checkpoint_id)] = data
         return True
 
     def _enforce_memory_bounds(self) -> None:
         """Evicts oldest local checkpoints/threads; Redis is the durable store."""
+        with self._mirror_lock:
+            self._enforce_memory_bounds_locked()
+
+    def _enforce_memory_bounds_locked(self) -> None:
         for thread_id, namespaces in list(self.storage.items()):
             for checkpoint_ns, checkpoints in list(namespaces.items()):
                 while len(checkpoints) > _MAX_LOCAL_CHECKPOINTS_PER_THREAD:
@@ -290,18 +310,19 @@ class RedisSaver(MemorySaver):
                 del self.blobs[blob_key]
 
     @staticmethod
-    def _supports_pipeline(client: Any) -> bool:
-        """True when ``client`` explicitly defines a callable ``pipeline`` method."""
-        pipeline = getattr(client, "pipeline", None)
-        if not callable(pipeline):
-            return False
-        # A bare MagicMock fabricates a pipeline method even when the test
-        # double only intends to exercise direct Redis commands. Treat that as
-        # unsupported; explicitly configured pipeline doubles still exercise
-        # the atomic path, while real redis-py clients remain unchanged.
-        if type(pipeline).__module__ == "unittest.mock":
-            return getattr(pipeline, "_mock_return_value", DEFAULT) is not DEFAULT
-        return True
+    def _supports_pipeline(client: object) -> bool:
+        """True when ``client`` exposes a callable ``pipeline`` method."""
+        return callable(getattr(client, "pipeline", None))
+
+    @staticmethod
+    def _supports_blob_hash(client: Any) -> bool:
+        """True when the command surface can persist the per-thread blob hash.
+
+        Real redis-py clients (and their pipelines) expose ``hset``. A client
+        that cannot store the hash gets fully self-contained payloads instead,
+        so a checkpoint never references blobs it failed to persist.
+        """
+        return callable(getattr(client, "hset", None))
 
     def put(
         self,
@@ -311,7 +332,8 @@ class RedisSaver(MemorySaver):
         new_versions: ChannelVersions,
     ) -> RunnableConfig:
         """Saves checkpoint to in-memory state and persists signed serialized payload to Redis."""
-        res_config = super().put(config, checkpoint, metadata, new_versions)
+        with self._mirror_lock:
+            res_config = super().put(config, checkpoint, metadata, new_versions)
 
         thread_id = str(config["configurable"]["thread_id"])
         checkpoint_ns = str(config["configurable"].get("checkpoint_ns", ""))
@@ -320,22 +342,36 @@ class RedisSaver(MemorySaver):
         if self._redis_client is not None:
             try:
                 effective_ttl = int(config["configurable"].get("checkpoint_ttl") or self.ttl)
-                payload = self._checkpoint_payload(
-                    thread_id, checkpoint_ns, checkpoint_id, new_versions, checkpoint
+                supports_pipeline = self._supports_pipeline(self._redis_client)
+                pipe = self._redis_client.pipeline() if supports_pipeline else None
+                target = pipe if pipe is not None else self._redis_client
+                payload, blobs = self._checkpoint_payload(
+                    thread_id,
+                    checkpoint_ns,
+                    checkpoint_id,
+                    new_versions,
+                    checkpoint,
+                    inline_all=not self._supports_blob_hash(target),
                 )
                 if payload is not None:
                     r_key = self._redis_key(thread_id, checkpoint_ns, checkpoint_id)
                     idx_key = self._thread_index_key(thread_id, checkpoint_ns)
-                    if self._supports_pipeline(self._redis_client):
-                        pipe = self._redis_client.pipeline()
+                    blob_key = self._blobs_key(thread_id, checkpoint_ns)
+                    if pipe is not None:
                         pipe.set(r_key, payload, ex=effective_ttl)
                         pipe.sadd(idx_key, checkpoint_id)
                         pipe.expire(idx_key, effective_ttl)
+                        self._persist_blobs_sync(
+                            self._redis_client, pipe, blob_key, blobs, effective_ttl
+                        )
                         pipe.execute()
                     else:
                         self._redis_client.set(r_key, payload, ex=effective_ttl)
                         self._redis_client.sadd(idx_key, checkpoint_id)
                         self._redis_client.expire(idx_key, effective_ttl)
+                        self._persist_blobs_sync(
+                            self._redis_client, None, blob_key, blobs, effective_ttl
+                        )
             except Exception as e:
                 self._record_persist_error("put", e, "redis", thread_id, checkpoint_id)
                 if is_strict_env(self.settings):
@@ -358,9 +394,13 @@ class RedisSaver(MemorySaver):
         # which would perform synchronous Redis I/O on the event loop and then
         # duplicate the async write below. Call the base sync implementation in
         # a worker thread solely for its local-memory mutation.
-        res_config = await asyncio.to_thread(
-            MemorySaver.put, self, config, checkpoint, metadata, new_versions
-        )
+        def _local_put() -> RunnableConfig:
+            with self._mirror_lock:
+                return MemorySaver.put(
+                    self, config, checkpoint, metadata, new_versions
+                )
+
+        res_config = await asyncio.to_thread(_local_put)
 
         thread_id = str(config["configurable"]["thread_id"])
         checkpoint_ns = str(config["configurable"].get("checkpoint_ns", ""))
@@ -369,22 +409,38 @@ class RedisSaver(MemorySaver):
         if self._async_redis_client is not None:
             try:
                 effective_ttl = int(config["configurable"].get("checkpoint_ttl") or self.ttl)
-                payload = self._checkpoint_payload(
-                    thread_id, checkpoint_ns, checkpoint_id, new_versions, checkpoint
+                supports_pipeline = self._supports_pipeline(self._async_redis_client)
+                pipe = (
+                    self._async_redis_client.pipeline() if supports_pipeline else None
+                )
+                target = pipe if pipe is not None else self._async_redis_client
+                payload, blobs = self._checkpoint_payload(
+                    thread_id,
+                    checkpoint_ns,
+                    checkpoint_id,
+                    new_versions,
+                    checkpoint,
+                    inline_all=not self._supports_blob_hash(target),
                 )
                 if payload is not None:
                     r_key = self._redis_key(thread_id, checkpoint_ns, checkpoint_id)
                     idx_key = self._thread_index_key(thread_id, checkpoint_ns)
-                    if self._supports_pipeline(self._async_redis_client):
-                        pipe = self._async_redis_client.pipeline()
+                    blob_key = self._blobs_key(thread_id, checkpoint_ns)
+                    if pipe is not None:
                         pipe.set(r_key, payload, ex=effective_ttl)
                         pipe.sadd(idx_key, checkpoint_id)
                         pipe.expire(idx_key, effective_ttl)
+                        await self._persist_blobs_async(
+                            self._async_redis_client, pipe, blob_key, blobs, effective_ttl
+                        )
                         await pipe.execute()
                     else:
                         await self._async_redis_client.set(r_key, payload, ex=effective_ttl)
                         await self._async_redis_client.sadd(idx_key, checkpoint_id)
                         await self._async_redis_client.expire(idx_key, effective_ttl)
+                        await self._persist_blobs_async(
+                            self._async_redis_client, None, blob_key, blobs, effective_ttl
+                        )
             except Exception as e:
                 self._record_persist_error("aput", e, "redis-async", thread_id, checkpoint_id)
                 if is_strict_env(self.settings):
@@ -403,7 +459,8 @@ class RedisSaver(MemorySaver):
         task_path: str = "",
     ) -> None:
         """Persists pending writes (interrupt/resume state) so any pod can resume."""
-        super().put_writes(config, writes, task_id, task_path)
+        with self._mirror_lock:
+            super().put_writes(config, writes, task_id, task_path)
 
         thread_id = str(config["configurable"]["thread_id"])
         checkpoint_ns = str(config["configurable"].get("checkpoint_ns", ""))
@@ -534,7 +591,7 @@ class RedisSaver(MemorySaver):
                         if not self._redis_client.smembers(index_key):
                             self._redis_client.delete(index_key)
                             cleaned += 1
-            except Exception as e:
+            except _BEST_EFFORT_ERRORS as e:
                 logger.warning(f"Error during RedisSaver cleanup_inactive_threads: {e}")
         return cleaned + purge_empty_local_threads(self.storage)
 
@@ -570,12 +627,12 @@ class RedisSaver(MemorySaver):
                             if not await self._async_redis_client.smembers(index_key):
                                 await self._async_redis_client.delete(index_key)
                                 cleaned += 1
-            except Exception as exc:
+            except _BEST_EFFORT_ERRORS as exc:
                 logger.warning("Error during async Redis checkpoint cleanup: %s", exc)
         return cleaned + purge_empty_local_threads(self.storage)
 
     @staticmethod
-    def _latest_checkpoint_id(members: Any) -> str:
+    def _latest_checkpoint_id(members: Iterable[bytes | str]) -> str:
         """Return the lexicographically newest checkpoint ID from Redis SET members."""
         return max(m.decode("utf-8") if isinstance(m, bytes) else str(m) for m in members)
 
@@ -619,6 +676,9 @@ class RedisSaver(MemorySaver):
                     data = self._verify_and_deserialize(raw_payload)
                     if data is not None:
                         self._restore_payload(thread_id, checkpoint_ns, target_id, data)
+                        self._hydrate_blobs_sync(
+                            self._redis_client, thread_id, checkpoint_ns
+                        )
                         writes_payload = self._redis_client.get(
                             self._writes_key(thread_id, checkpoint_ns, target_id)
                         )
@@ -686,6 +746,9 @@ class RedisSaver(MemorySaver):
                     data = self._verify_and_deserialize(raw_payload)
                     if data is not None:
                         self._restore_payload(thread_id, checkpoint_ns, target_id, data)
+                        await self._hydrate_blobs_async(
+                            self._async_redis_client, thread_id, checkpoint_ns
+                        )
                         writes_payload = await self._async_redis_client.get(
                             self._writes_key(thread_id, checkpoint_ns, target_id)
                         )
@@ -715,84 +778,6 @@ class RedisSaver(MemorySaver):
                 )
 
         return await asyncio.to_thread(MemorySaver.get_tuple, self, config)
-
-    def _hydrate_thread_sync(self, thread_id: str, checkpoint_ns: str | None) -> None:
-        """Populate local mirror from Redis before listing checkpoints."""
-        if self._redis_client is None or not thread_id:
-            return
-        try:
-            from src.agentic.core.redis import iter_redis_keys
-
-            ns_keys: list[tuple[str, Any]] = []
-            if checkpoint_ns is not None:
-                ns_keys.append((checkpoint_ns, self._thread_index_key(thread_id, checkpoint_ns)))
-            else:
-                prefix = f"{self.key_prefix}:index:{self._namespace()}:{_escape_glob(thread_id)}:"
-                for raw_key in iter_redis_keys(self._redis_client, f"{prefix}*", count=200):
-                    key_str = raw_key.decode("utf-8") if isinstance(raw_key, bytes) else str(raw_key)
-                    ns_val = key_str[len(prefix):] if key_str.startswith(prefix) else ""
-                    ns_keys.append((ns_val, raw_key))
-
-            for ns_val, idx_key in ns_keys:
-                members = self._redis_client.smembers(idx_key) or ()
-                for raw_id in members:
-                    cid = raw_id.decode("utf-8") if isinstance(raw_id, bytes) else str(raw_id)
-                    if cid in self.storage.get(thread_id, {}).get(ns_val, {}):
-                        continue
-                    raw_payload = self._redis_client.get(self._redis_key(thread_id, ns_val, cid))
-                    if raw_payload:
-                        data = self._verify_and_deserialize(raw_payload)
-                        if data is not None:
-                            self._restore_payload(thread_id, ns_val, cid, data)
-                            writes_payload = self._redis_client.get(
-                                self._writes_key(thread_id, ns_val, cid)
-                            )
-                            if writes_payload:
-                                self._restore_writes(
-                                    thread_id, ns_val, cid, self._verify_and_deserialize(writes_payload)
-                                )
-        except Exception as exc:
-            self._record_persist_error("list", exc, "redis", thread_id, "")
-
-    async def _hydrate_thread_async(self, thread_id: str, checkpoint_ns: str | None) -> None:
-        """Asynchronously populate local mirror from Redis before listing checkpoints."""
-        if self._async_redis_client is None or not thread_id:
-            return
-        try:
-            ns_keys: list[tuple[str, Any]] = []
-            if checkpoint_ns is not None:
-                ns_keys.append((checkpoint_ns, self._thread_index_key(thread_id, checkpoint_ns)))
-            else:
-                prefix = f"{self.key_prefix}:index:{self._namespace()}:{_escape_glob(thread_id)}:"
-                scan_fn = getattr(self._async_redis_client, "scan_iter", None)
-                if callable(scan_fn):
-                    async for raw_key in scan_fn(match=f"{prefix}*", count=200):
-                        key_str = raw_key.decode("utf-8") if isinstance(raw_key, bytes) else str(raw_key)
-                        ns_val = key_str[len(prefix):] if key_str.startswith(prefix) else ""
-                        ns_keys.append((ns_val, raw_key))
-
-            for ns_val, idx_key in ns_keys:
-                members = await self._async_redis_client.smembers(idx_key) or ()
-                for raw_id in members:
-                    cid = raw_id.decode("utf-8") if isinstance(raw_id, bytes) else str(raw_id)
-                    if cid in self.storage.get(thread_id, {}).get(ns_val, {}):
-                        continue
-                    raw_payload = await self._async_redis_client.get(
-                        self._redis_key(thread_id, ns_val, cid)
-                    )
-                    if raw_payload:
-                        data = self._verify_and_deserialize(raw_payload)
-                        if data is not None:
-                            self._restore_payload(thread_id, ns_val, cid, data)
-                            writes_payload = await self._async_redis_client.get(
-                                self._writes_key(thread_id, ns_val, cid)
-                            )
-                            if writes_payload:
-                                self._restore_writes(
-                                    thread_id, ns_val, cid, self._verify_and_deserialize(writes_payload)
-                                )
-        except Exception as exc:
-            self._record_persist_error("alist", exc, "redis-async", thread_id, "")
 
     def list(
         self,
@@ -845,6 +830,7 @@ class RedisSaver(MemorySaver):
                 f"{self.key_prefix}:{self._namespace()}:{esc_tid}:*",
                 f"{self.key_prefix}:writes:{self._namespace()}:{esc_tid}:*",
                 f"{self.key_prefix}:index:{self._namespace()}:{esc_tid}:*",
+                f"{self.key_prefix}:blobs:{self._namespace()}:{esc_tid}:*",
             )
             keys: list[Any] = []
             for pattern in patterns:
@@ -869,6 +855,7 @@ class RedisSaver(MemorySaver):
                 f"{self.key_prefix}:{self._namespace()}:{esc_tid}:*",
                 f"{self.key_prefix}:writes:{self._namespace()}:{esc_tid}:*",
                 f"{self.key_prefix}:index:{self._namespace()}:{esc_tid}:*",
+                f"{self.key_prefix}:blobs:{self._namespace()}:{esc_tid}:*",
             )
             keys: list[Any] = []
             scan_fn = getattr(self._async_redis_client, "scan_iter", None)
@@ -896,7 +883,7 @@ class RedisSaver(MemorySaver):
                 close = getattr(self._redis_client, "close", None)
                 if close is not None:
                     close()
-            except Exception as e:
+            except _BEST_EFFORT_ERRORS as e:
                 logger.debug("Error closing sync RedisSaver client: %s", e)
             finally:
                 self._redis_client = None
@@ -904,7 +891,7 @@ class RedisSaver(MemorySaver):
         if self._async_redis_client is not None:
             try:
                 await self._async_redis_client.aclose()
-            except Exception as e:
+            except _BEST_EFFORT_ERRORS as e:
                 logger.debug("Error closing async RedisSaver client: %s", e)
             finally:
                 self._async_redis_client = None

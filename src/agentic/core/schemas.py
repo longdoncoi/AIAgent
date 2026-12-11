@@ -8,11 +8,30 @@ from pydantic import BaseModel, Field, field_validator
 
 _MAX_REQUEST_METADATA_KEYS = 64
 _MAX_REQUEST_METADATA_BYTES = 16 * 1024
+# The HITL resume path carries the exact approved tool call (including its
+# arguments) inside metadata. That grant-bound field is exempt from the base
+# metadata budget but gets a dedicated cap so generated code/patch arguments
+# do not silently drop a valid approval on size alone.
+_MAX_APPROVED_TOOL_CALL_BYTES = 512 * 1024
 _METADATA_KEY_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,63}$")
 
 
-def validate_request_metadata(value: dict[str, object]) -> dict[str, object]:
-    """Bound request metadata before it can reach checkpoints, prompts, or logs."""
+def _metadata_size(value: object, label: str) -> int:
+    try:
+        return len(json.dumps(value, ensure_ascii=False, default=str).encode("utf-8"))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be JSON serializable") from exc
+
+
+def validate_request_metadata(
+    value: dict[str, object], *, allow_approved_tool_call: bool = False
+) -> dict[str, object]:
+    """Bound request metadata before it can reach checkpoints, prompts, or logs.
+
+    Only the A2A execution path may opt into the dedicated budget for the
+    HITL ``approved_tool_call`` field; user/chat metadata keeps the 16 KiB
+    ceiling for every field.
+    """
     if len(value) > _MAX_REQUEST_METADATA_KEYS:
         raise ValueError(f"metadata cannot contain more than {_MAX_REQUEST_METADATA_KEYS} keys")
     for key in value:
@@ -20,13 +39,25 @@ def validate_request_metadata(value: dict[str, object]) -> dict[str, object]:
             key != "_identity" and not _METADATA_KEY_PATTERN.fullmatch(key)
         ):
             raise ValueError("metadata keys must be short alphanumeric names")
-    try:
-        encoded = json.dumps(value, ensure_ascii=False, default=str).encode("utf-8")
-    except (TypeError, ValueError) as exc:
-        raise ValueError("metadata must be JSON serializable") from exc
-    if len(encoded) > _MAX_REQUEST_METADATA_BYTES:
+    base = (
+        {key: item for key, item in value.items() if key != "approved_tool_call"}
+        if allow_approved_tool_call
+        else value
+    )
+    if _metadata_size(base, "metadata") > _MAX_REQUEST_METADATA_BYTES:
         raise ValueError(
             f"metadata cannot exceed {_MAX_REQUEST_METADATA_BYTES} UTF-8 bytes"
+        )
+    approved = value.get("approved_tool_call")
+    if (
+        allow_approved_tool_call
+        and approved is not None
+        and _metadata_size(approved, "approved_tool_call")
+        > _MAX_APPROVED_TOOL_CALL_BYTES
+    ):
+        raise ValueError(
+            "approved_tool_call cannot exceed "
+            f"{_MAX_APPROVED_TOOL_CALL_BYTES} UTF-8 bytes"
         )
     return value
 

@@ -235,6 +235,7 @@ def test_asymmetric_grant_works_across_least_privilege_workloads() -> None:
         **common,
         service_role="mcp",
         approval_public_key=public_key,
+        mcp_service_tenants={"supervisor": ["public"]},
     )
 
     args = {"command": "pytest -q"}
@@ -399,7 +400,8 @@ async def test_bare_approval_boolean_does_not_skip_interrupt() -> None:
     )
     with patch("src.agentic.orchestrator.nodes.hitl.interrupt") as mocked:
         mocked.return_value = {"approved": True}
-        await hitl_node(state)
+        with pytest.raises(ValueError, match="pending step"):
+            await hitl_node(state)
         mocked.assert_called_once()
 
 

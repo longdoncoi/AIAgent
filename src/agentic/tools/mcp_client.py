@@ -123,7 +123,8 @@ class MCPClientManager:
         self._http_pool_lock = asyncio.Lock()
         self._http2_clients: dict[tuple[int, int], tuple[Any, Any]] = {}
         self._mcp_session_lock = asyncio.Lock()
-        self._mcp_sessions: dict[tuple[object, ...], tuple[AsyncExitStack, Any, asyncio.Lock]] = {}
+        self._mcp_session_creation_locks: dict[tuple[object, ...], asyncio.Lock] = {}
+        self._mcp_sessions: dict[tuple[object, ...], tuple[AsyncExitStack, Any]] = {}
 
     @staticmethod
     def _asyncify(func: Callable[..., str]) -> AsyncTool:
@@ -247,12 +248,22 @@ class MCPClientManager:
         )
         return tuple((name, str(headers.get(name, ""))) for name in names)
 
+    async def _session_creation_lock(self, key: tuple[object, ...]) -> asyncio.Lock:
+        """Return the per-endpoint creation lock (never a global network lock)."""
+        async with self._mcp_session_lock:
+            lock = self._mcp_session_creation_locks.get(key)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._mcp_session_creation_locks[key] = lock
+            return lock
+
     async def aclose(self) -> None:
         """Close pooled MCP transports used by Streamable HTTP and legacy SSE."""
         async with self._mcp_session_lock:
             sessions = list(self._mcp_sessions.values())
             self._mcp_sessions.clear()
-        for stack, _session, _lock in sessions:
+            self._mcp_session_creation_locks.clear()
+        for stack, _session in sessions:
             with contextlib.suppress(Exception):
                 await stack.aclose()
         async with self._http_pool_lock:
@@ -334,7 +345,7 @@ class MCPClientManager:
             # application lifespan. Keep their AnyIO cancel scope in the same
             # task that entered it; production managers retain the pooled
             # session lifecycle below and are closed by application shutdown.
-            if str(getattr(self.settings, "environment", "")).lower() == "test":
+            if getattr(self.settings, "mcp_ephemeral_sessions", False):
                 hdr_token = _MCP_REQUEST_HEADERS.set(req_headers)
                 try:
                     async with streamable_http_client(
@@ -348,26 +359,40 @@ class MCPClientManager:
 
             loop = asyncio.get_running_loop()
             session_key = (id(loop), url)
-            async with self._mcp_session_lock:
-                entry = self._mcp_sessions.get(session_key)
-                if entry is None:
-                    stack = AsyncExitStack()
-                    streams = await stack.enter_async_context(
-                        streamable_http_client(
-                            url, http_client=http_client, terminate_on_close=False
-                        )
-                    )
-                    session = await stack.enter_async_context(
-                        ClientSession(streams[0], streams[1])
-                    )
-                    await session.initialize()
-                    entry = (stack, session, asyncio.Lock())
-                    self._mcp_sessions[session_key] = entry
-            _stack, session, session_lock = entry
+            creation_lock = await self._session_creation_lock(session_key)
+            # Headers must be present for ``initialize()``: strict MCP servers
+            # authenticate every POST, including the session handshake.
             hdr_token = _MCP_REQUEST_HEADERS.set(req_headers)
             try:
-                async with session_lock:
-                    return await operation(session)
+                async with creation_lock:
+                    async with self._mcp_session_lock:
+                        entry = self._mcp_sessions.get(session_key)
+                    if entry is None:
+                        stack = AsyncExitStack()
+                        try:
+                            streams = await stack.enter_async_context(
+                                streamable_http_client(
+                                    url,
+                                    http_client=http_client,
+                                    terminate_on_close=False,
+                                )
+                            )
+                            session = await stack.enter_async_context(
+                                ClientSession(streams[0], streams[1])
+                            )
+                            await session.initialize()
+                        except BaseException:
+                            with contextlib.suppress(Exception):
+                                await stack.aclose()
+                            raise
+                        entry = (stack, session)
+                        async with self._mcp_session_lock:
+                            self._mcp_sessions[session_key] = entry
+                _stack, session = entry
+                # The MCP dispatcher multiplexes concurrent requests by id;
+                # serializing here made every tool call in a pod queue behind
+                # the slowest call to the same server.
+                return await operation(session)
             finally:
                 _MCP_REQUEST_HEADERS.reset(hdr_token)
 
@@ -376,7 +401,7 @@ class MCPClientManager:
         # connection time, unlike Streamable HTTP's per-request hook.
         from mcp.client.sse import sse_client
 
-        if str(getattr(self.settings, "environment", "") or "").lower() == "test":
+        if getattr(self.settings, "mcp_ephemeral_sessions", False):
             async with (
                 sse_client(
                     url,
@@ -391,8 +416,10 @@ class MCPClientManager:
 
         loop = asyncio.get_running_loop()
         sse_session_key = (id(loop), url, self._session_security_key(req_headers))
-        async with self._mcp_session_lock:
-            entry = self._mcp_sessions.get(sse_session_key)
+        creation_lock = await self._session_creation_lock(sse_session_key)
+        async with creation_lock:
+            async with self._mcp_session_lock:
+                entry = self._mcp_sessions.get(sse_session_key)
             if entry is None:
                 stack = AsyncExitStack()
                 try:
@@ -406,14 +433,15 @@ class MCPClientManager:
                     )
                     session = await stack.enter_async_context(ClientSession(*streams))
                     await session.initialize()
-                except Exception:
-                    await stack.aclose()
+                except BaseException:
+                    with contextlib.suppress(Exception):
+                        await stack.aclose()
                     raise
-                entry = (stack, session, asyncio.Lock())
-                self._mcp_sessions[sse_session_key] = entry
-        _stack, session, session_lock = entry
-        async with session_lock:
-            return await operation(session)
+                entry = (stack, session)
+                async with self._mcp_session_lock:
+                    self._mcp_sessions[sse_session_key] = entry
+        _stack, session = entry
+        return await operation(session)
 
     async def _remote_call(
         self,
@@ -431,7 +459,13 @@ class MCPClientManager:
             headers=headers,
             timeout=effective_timeout,
         )
-        if getattr(result, "isError", False):
+        # mcp 2.x renamed the field to ``is_error`` (``isError`` is only the
+        # JSON alias); checking the old attribute silently treated every remote
+        # tool error as success.
+        is_error = bool(
+            getattr(result, "is_error", False) or getattr(result, "isError", False)
+        )
+        if is_error:
             err_parts = [
                 str(item.text)
                 for item in getattr(result, "content", [])

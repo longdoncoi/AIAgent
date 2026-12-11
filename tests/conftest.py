@@ -22,6 +22,11 @@ os.environ["A2A_RETRY_BACKOFF_MAX_SECONDS"] = "0.01"
 os.environ["ALLOW_LOCAL_AGENT_FALLBACK"] = "true"
 os.environ["ALLOW_HOST_CODE_EXECUTION"] = "true"
 os.environ["ENABLE_TEST_AUTH_TOKENS"] = "true"
+os.environ["MCP_EPHEMERAL_SESSIONS"] = "true"
+os.environ["LLM_REQUEST_TIMEOUT_SECONDS"] = "0.5"
+os.environ["LLM_MAX_RETRIES"] = "0"
+os.environ["CHECKPOINT_ASYNC_FORCE_NEW"] = "true"
+os.environ["MIGRATION_SKIP_REACHABILITY_CHECK"] = "true"
 
 from langgraph.checkpoint.memory import MemorySaver
 

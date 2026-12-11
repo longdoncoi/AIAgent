@@ -11,6 +11,7 @@ Covers:
 
 import base64
 import sys
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -389,23 +390,43 @@ async def test_a2a_server_endpoints():
 # 8. API Routes Approvals & Chat Edge Cases
 # ==============================================================================
 @pytest.mark.asyncio
-async def test_approvals_resume_not_interrupted():
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        headers = {"Authorization": "Bearer admin_token"}
-        payload = {
-            "thread_id": "non_interrupted_thread_999",
-            "step_id": "step_1",
-            "decision": {
-                "approved": True,
-                "reason": "Allowed by admin",
-            },
-        }
-        resp = await client.post(
-            "/api/v1/approvals/non_interrupted_thread_999/resume", json=payload, headers=headers
-        )
-        assert resp.status_code == 400
-        assert "not in an interrupted state" in resp.text
+async def test_approvals_resume_not_interrupted(monkeypatch) -> None:
+    from types import SimpleNamespace as _SimpleNamespace
+
+    from src.agentic.api.deps import get_graph
+
+    fake_graph = MagicMock()
+    fake_graph.get_state.return_value = _SimpleNamespace(next=(), tasks=())
+    fake_graph.aget_state = AsyncMock(
+        return_value=_SimpleNamespace(next=(), tasks=())
+    )
+    fake_registry = MagicMock()
+    fake_registry.owner = AsyncMock(return_value="owner-1")
+    fake_registry.checkpoint_thread_id = AsyncMock(return_value="checkpoint-thread-1")
+    monkeypatch.setattr(
+        "src.agentic.api.routes.approvals.get_thread_registry",
+        lambda: fake_registry,
+    )
+    app.dependency_overrides[get_graph] = lambda: fake_graph
+    try:
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            headers = {"Authorization": "Bearer admin_token"}
+            payload = {
+                "thread_id": "non_interrupted_thread_999",
+                "step_id": "step_1",
+                "decision": {
+                    "approved": True,
+                    "reason": "Allowed by admin",
+                },
+            }
+            resp = await client.post(
+                "/api/v1/approvals/non_interrupted_thread_999/resume", json=payload, headers=headers
+            )
+            assert resp.status_code == 400
+            assert "not in an interrupted state" in resp.text
+    finally:
+        app.dependency_overrides.pop(get_graph, None)
 
 
 @pytest.mark.asyncio
@@ -623,8 +644,22 @@ async def test_approvals_resume_success_and_error():
     mock_graph = MagicMock()
     mock_state = MagicMock()
     mock_state.next = ("hitl",)
+    mock_state.tasks = [
+        SimpleNamespace(interrupts=[SimpleNamespace(value={"step_id": "s1"})])
+    ]
     mock_graph.get_state.return_value = mock_state
+    mock_graph.aget_state = AsyncMock(return_value=mock_state)
     mock_graph.ainvoke = AsyncMock(return_value={"messages": []})
+
+    fake_registry = MagicMock()
+    fake_registry.owner = AsyncMock(return_value="u1")
+    fake_registry.checkpoint_thread_id = AsyncMock(return_value="t1")
+    fake_registry.acquire_lease = AsyncMock(return_value="lease-token")
+    fake_registry.release_lease = AsyncMock()
+    fake_queue = MagicMock()
+    fake_queue.uses_distributed_backend.return_value = False
+    fake_queue.acquire_slot = AsyncMock(return_value="slot")
+    fake_queue.release_slot = AsyncMock()
 
     req = ApprovalRequest(
         thread_id="t1",
@@ -633,13 +668,20 @@ async def test_approvals_resume_success_and_error():
     )
     user = {"user_id": "u1", "role": "admin"}
 
-    res = await resume_hitl_endpoint("t1", req, graph=mock_graph, current_user=user)
-    assert res.status == "resumed"
+    with (
+        patch(
+            "src.agentic.api.routes.approvals.get_thread_registry",
+            return_value=fake_registry,
+        ),
+        patch("src.agentic.api.routes.approvals.get_chat_queue", return_value=fake_queue),
+    ):
+        res = await resume_hitl_endpoint("t1", req, graph=mock_graph, current_user=user)
+        assert res.status == "resumed"
 
-    # Test error branch
-    mock_graph.ainvoke.side_effect = RuntimeError("Graph invoke failed")
-    with pytest.raises(HTTPException) as exc_info:
-        await resume_hitl_endpoint("t1", req, graph=mock_graph, current_user=user)
+        # Test error branch
+        mock_graph.ainvoke.side_effect = RuntimeError("Graph invoke failed")
+        with pytest.raises(HTTPException) as exc_info:
+            await resume_hitl_endpoint("t1", req, graph=mock_graph, current_user=user)
     assert exc_info.value.status_code == 500
 
 

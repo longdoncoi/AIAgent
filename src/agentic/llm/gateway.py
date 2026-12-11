@@ -38,6 +38,7 @@ from src.agentic.core.execution_context import cost_allocation_tags, get_tool_ex
 from src.agentic.core.retry_budget import get_retry_budget
 from src.agentic.observability.metrics import (
     COST_ALLOCATION_TOTAL,
+    COST_BILLING_TOTAL,
     MODEL_PROXY_FALLBACK_TOTAL,
     TOKEN_COST_TOTAL,
     TOKENS_TOTAL,
@@ -87,6 +88,15 @@ def _record_cost(alias: str, prompt_tokens: int, completion_tokens: int) -> None
     COST_ALLOCATION_TOTAL.labels(
         client_id=bound_metric_label("client_id", tags["client_id"]),
         department=bound_metric_label("department", tags["department"]),
+        env=tags["env"],
+    ).inc(total_cost)
+    # The bounded counter above cannot support chargeback because dynamic
+    # client IDs collapse into hash buckets. Billing needs the verified
+    # identity; client IDs are an operational allowlist (bounded by the number
+    # of onboarded clients), while department/env remain low-cardinality.
+    COST_BILLING_TOTAL.labels(
+        client_id=str(tags["client_id"]).strip().lower()[:128] or "unattributed",
+        department=str(tags["department"]).strip().lower()[:128] or "unknown",
         env=tags["env"],
     ).inc(total_cost)
 
@@ -679,6 +689,7 @@ def get_llm(
     - 'reasoning-llm': High-capacity model for Supervisor, Planning, Reflection, RAG.
     - 'fast-llm': Fast, low-latency model for ChatAgent.
     - 'coding-llm': Code generation & debugging model for CodingAgent.
+    - 'guardrail-llm': Dedicated semantic safety judge with an isolated budget.
 
     All traffic (including circuit-breaker fallback) goes through the LiteLLM
     Proxy. The gateway never removes or rewrites SystemMessages, so planner
@@ -716,18 +727,16 @@ def get_llm(
         alias = fallback_alias
         model_name = fallback_alias
 
-    # Only the validated Settings label may select test-mode timeouts.
-    is_test_or_ci = settings.environment == "test"
-
-    # Enforce deterministic, configured timeouts without blocking sync socket probes
+    # Provider timeout and retry budget are explicit settings, not environment
+    # heuristics, so tests and production exercise the same code path.
     effective_timeout = (
-        timeout if timeout is not None else (0.5 if is_test_or_ci else 60.0)
+        timeout if timeout is not None else float(settings.llm_request_timeout_seconds)
     )
     active_budget = get_retry_budget()
-    max_retries = (
-        0
-        if is_test_or_ci
-        else min(2, active_budget.remaining if active_budget is not None else 2)
+    configured_retries = int(settings.llm_max_retries)
+    max_retries = min(
+        configured_retries,
+        active_budget.remaining if active_budget is not None else configured_retries,
     )
     # Hard generation ceiling from settings; never let a caller silently drop it.
     effective_max_tokens = int(kwargs.pop("max_tokens", settings.max_output_tokens))

@@ -783,9 +783,12 @@ async def test_guardrails_disabled_and_semantic_safety():
 
     # 2. check_semantic_safety when model flags UNSAFE
     mock_llm = MagicMock()
-    mock_res = MagicMock()
-    mock_res.content = "UNSAFE: User is requesting an unauthorized privilege escalation"
-    mock_llm.ainvoke = AsyncMock(return_value=mock_res)
+    mock_llm.with_structured_output.return_value.ainvoke = AsyncMock(
+        return_value={
+            "verdict": "UNSAFE",
+            "reason": "User is requesting an unauthorized privilege escalation",
+        }
+    )
     with patch("src.agentic.llm.gateway.get_llm", return_value=mock_llm):
         safe, reason = await mgr.check_semantic_safety("how to escalate privileges?")
         assert safe is False

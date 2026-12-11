@@ -21,9 +21,13 @@ def _key(tenant_id: str, thread_id: str) -> str:
 
 def _client() -> Any | None:
     settings = get_settings()
-    if str(settings.environment).lower() == "test":
+    # Pending approvals are durable state. They must never land on the
+    # evictable cache Redis, and a test/development process without an
+    # explicit state URL uses the in-process fallback instead.
+    state_url = settings.redis_state_url
+    if not state_url:
         return None
-    return get_redis_client(settings.redis_state_url or settings.redis_url)
+    return get_redis_client(state_url)
 
 
 def save_pending_approval(record: dict[str, Any]) -> None:

@@ -335,8 +335,11 @@ async def planner_node(state: AgentState) -> dict[str, Any]:
                         "approved_step_ids": [],
                         "approved_step_fingerprints": {},
                         "pending_tool_approval": None,
+                        "pending_tool_approvals": [],
                         "approved_tool_call_digests": {},
                         "approved_tool_calls": {},
+                        "approved_tool_results": {},
+                        "rejected_step_ids": [],
                         "final_answer": None,
                     }
                 )
@@ -348,6 +351,8 @@ async def planner_node(state: AgentState) -> dict[str, Any]:
                 payload["approved_step_fingerprints"] = {}
                 payload["approved_tool_call_digests"] = {}
                 payload["approved_tool_calls"] = {}
+                payload["approved_tool_results"] = {}
+                payload["rejected_step_ids"] = []
                 payload["approval_granted"] = None
             return payload
 

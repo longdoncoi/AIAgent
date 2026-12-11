@@ -68,7 +68,11 @@ class ToolCallApprovalRequired(AgentError):
     """Raised when an approval-gated tool needs exact tool-call argument approval."""
 
     def __init__(
-        self, tool_name: str, arguments: dict[str, typing.Any], args_digest: str
+        self,
+        tool_name: str,
+        arguments: dict[str, typing.Any],
+        args_digest: str,
+        completed_tool_calls: list[dict[str, typing.Any]] | None = None,
     ) -> None:
         super().__init__(
             f"Tool '{tool_name}' requires exact tool-call HITL approval.",
@@ -77,6 +81,9 @@ class ToolCallApprovalRequired(AgentError):
         self.tool_name = tool_name
         self.arguments = arguments
         self.args_digest = args_digest
+        self.completed_tool_calls: list[dict[str, typing.Any]] = list(
+            completed_tool_calls or []
+        )
 
 
 class A2ACommunicationError(AgentError):

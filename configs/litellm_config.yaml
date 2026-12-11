@@ -33,6 +33,16 @@ model_list:
       max_budget: 150.0
       budget_duration: 30d
 
+  # Dedicated semantic-guardrail judge alias. It reuses the fast model backend
+  # but has an isolated budget so guardrail traffic cannot starve chat at peak.
+  - model_name: guardrail-llm
+    litellm_params:
+      model: openai/Qwen/Qwen2.5-14B-Instruct
+      api_base: os.environ/FAST_LLM_API_BASE
+      api_key: sk-llama-dummy
+      max_budget: 20.0
+      budget_duration: 30d
+
   - model_name: coding-llm
     litellm_params:
       model: openai/Qwen/Qwen2.5-Coder-32B-Instruct
@@ -66,3 +76,4 @@ router_settings:
     - reasoning-llm: ["llama-chat-backup"]
     - coding-llm: ["llama-chat-backup"]
     - fast-llm: ["llama-chat-backup"]
+    - guardrail-llm: ["llama-chat-backup"]

@@ -67,7 +67,13 @@ async def test_hitl_node_sanitizes_modified_input(monkeypatch: pytest.MonkeyPatc
     )
     monkeypatch.setattr(
         "src.agentic.orchestrator.nodes.hitl.interrupt",
-        lambda payload: {"approved": True, "modified_input": "DROP\u200b DATABASE users"},
+        lambda payload: {
+            "approved": True,
+            "modified_input": "DROP\u200b DATABASE users",
+            "step_id": payload["step_id"],
+            "fingerprint": payload["fingerprint"],
+            "turn_id": payload["turn_id"],
+        },
     )
     with pytest.raises(GuardrailViolation):
         await hitl_node(state)
@@ -181,10 +187,12 @@ async def test_redis_saver_fails_closed_in_production(monkeypatch: pytest.Monkey
     saver = RedisSaver(redis_url=None)
     monkeypatch.setattr(saver, "settings", SimpleNamespace(environment="production"))
     mock_redis = MagicMock()
+    mock_redis.pipeline = None
     mock_redis.set.side_effect = RuntimeError("redis down")
     saver._redis_client = mock_redis
 
     mock_async = MagicMock()
+    mock_async.pipeline = None
     mock_async.set = AsyncMock(side_effect=RuntimeError("async redis down"))
     saver._async_redis_client = mock_async
 

@@ -456,7 +456,10 @@ async def test_mcp_service_auth_middleware_full_asgi_paths() -> None:
     status, _ = await run_asgi({"type": "http", "path": "/sse", "method": "POST", "headers": []})
     assert status == 401
 
-    auth_headers = [(b"x-internal-service-token", b"s2s-secret-token")]
+    auth_headers = [
+        (b"x-internal-service-token", b"s2s-secret-token"),
+        (b"x-internal-service-name", b"supervisor"),
+    ]
 
     # 3. Low-risk tool passes and body is replayed to downstream ASGI app
     low_body = json.dumps(
@@ -581,7 +584,9 @@ def test_migrations_reachability_lock_and_fail_closed() -> None:
     with patch("socket.create_connection", side_effect=OSError("down")):
         assert _is_db_reachable("postgresql://user:pass@db:5432/app") is False
         with pytest.raises(RuntimeError, match="not reachable"):
-            run_database_migrations("postgresql://user:pass@db:5432/app")
+            run_database_migrations(
+                "postgresql://user:pass@db:5432/app", verify_reachability=True
+            )
 
     mock_conn = MagicMock()
     with patch("psycopg.connect", return_value=mock_conn):

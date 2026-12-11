@@ -65,7 +65,9 @@ def init_redis_clients(redis_url: str, ttl: int) -> tuple[Any | None, Any | None
             async_client = get_async_redis_client(
                 redis_url,
                 decode_responses=False,
-                force_new=getattr(get_settings(), "environment", None) == "test",
+                force_new=bool(
+                    getattr(get_settings(), "checkpoint_async_force_new", False)
+                ),
             )
             if async_client is None:
                 async_client = factory(redis_url, socket_timeout=1.0)

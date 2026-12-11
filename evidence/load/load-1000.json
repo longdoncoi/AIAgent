@@ -1,0 +1,35 @@
+{
+  "schema_version": "1.0",
+  "artifact_type": "load_test",
+  "mode": "inprocess",
+  "slo_profile": "local-concurrency",
+  "commit_sha": "45e714cf89714d2bbfa7578170cae10ca56ed2f3",
+  "timestamp_utc": "2026-12-13T11:03:42.770979+00:00",
+  "sessions_requested": 1000,
+  "concurrency": 1000,
+  "requests": 1000,
+  "errors": [],
+  "error_count": 0,
+  "error_ratio": 0.0,
+  "elapsed_seconds": 6.508258600020781,
+  "throughput_rps": 153.6509320629649,
+  "latency_ms": {
+    "p50": 3918.965099961497,
+    "p95": 4891.186900087632,
+    "p99": 4916.068899910897,
+    "max": 4929.84609992709
+  },
+  "peak_active": 40,
+  "final_queue_stats": {
+    "active": 0,
+    "waiting": 0,
+    "max_concurrent": 100,
+    "max_queue_depth": 2000
+  },
+  "slos": {
+    "max_error_ratio": 0.001,
+    "p99_deadlock_guard_ms": 30000
+  },
+  "failures": [],
+  "passed": true
+}

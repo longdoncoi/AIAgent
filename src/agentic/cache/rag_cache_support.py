@@ -23,6 +23,10 @@ RAG_CACHE_KEY_PREFIX = "rag_cache:"
 RAG_CACHE_INDEX_PREFIX = "rag_cache:index:v1:"
 RAG_INVALIDATION_CHANNEL = "rag_cache:invalidation"
 RAG_INVALIDATION_GENERATION_KEY = "rag_cache:invalidation:generation"
+RAG_INVALIDATION_GLOBAL_KEY = "rag_cache:invalidation:global"
+RAG_INVALIDATION_TENANT_PREFIX = "rag_cache:invalidation:tenant:"
+RAG_INVALIDATION_LOG_KEY = "rag_cache:invalidation:log"
+RAG_INVALIDATION_LOG_LIMIT = 2048
 RAG_INVALIDATION_LATEST_KEY = "rag_cache:invalidation:latest"
 RAG_LOCK_PREFIX = "lock:rag:"
 

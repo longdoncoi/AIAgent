@@ -83,22 +83,27 @@ def _derive_idempotency_key(
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def _find_tenant_id(value: Any) -> str:
-    """Find ``tenant_id`` inside A2A JSON-RPC message metadata."""
+def _find_metadata_field(value: object, field: str) -> str:
+    """Find a scoped metadata field inside A2A JSON-RPC message metadata."""
     if isinstance(value, dict):
         metadata = value.get("metadata")
-        if isinstance(metadata, dict) and metadata.get("tenant_id"):
-            return str(metadata["tenant_id"])
+        if isinstance(metadata, dict) and metadata.get(field):
+            return str(metadata[field])
         for nested in value.values():
-            found = _find_tenant_id(nested)
+            found = _find_metadata_field(nested, field)
             if found:
                 return found
     elif isinstance(value, (list, tuple)):
         for item in value:
-            found = _find_tenant_id(item)
+            found = _find_metadata_field(item, field)
             if found:
                 return found
     return ""
+
+
+def _find_tenant_id(value: object) -> str:
+    """Find ``tenant_id`` inside A2A JSON-RPC message metadata."""
+    return _find_metadata_field(value, "tenant_id")
 
 
 class A2AAuthAndTraceInterceptor(ClientCallInterceptor):
@@ -117,7 +122,12 @@ class A2AAuthAndTraceInterceptor(ClientCallInterceptor):
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         merged_kwargs = dict(http_kwargs)
         headers = dict(merged_kwargs.get("headers") or {})
-        headers.update(self._owner._build_headers(_find_tenant_id(request_payload)))
+        headers.update(
+            self._owner._build_headers(
+                _find_metadata_field(request_payload, "tenant_id"),
+                owner_id=_find_metadata_field(request_payload, "owner_id"),
+            )
+        )
         if context and isinstance(context.state, dict) and context.state.get("idempotency_key"):
             headers["X-Idempotency-Key"] = str(context.state["idempotency_key"])
         merged_kwargs["headers"] = headers
@@ -185,8 +195,10 @@ class A2AClient:
         self._http_client_loop = None
         self._owns_http_client = False
 
-    def _build_headers(self, tenant_id: str | None = None) -> dict[str, str]:
-        """Build outbound headers: service token, tenant, trace context and request id."""
+    def _build_headers(
+        self, tenant_id: str | None = None, *, owner_id: str | None = None
+    ) -> dict[str, str]:
+        """Build outbound headers: service token, tenant, owner, trace context and request id."""
         headers: dict[str, str] = {
             "X-Internal-Service-Token": getattr(self.settings, "s2s_service_tokens", {}).get(
                 getattr(self.settings, "s2s_service_name", "supervisor"),
@@ -198,6 +210,10 @@ class A2AClient:
             clean_tenant = normalize_tenant_id(tenant_id)
             if clean_tenant:
                 headers["X-Tenant-ID"] = clean_tenant
+        if owner_id:
+            owner = str(owner_id).strip()
+            if owner:
+                headers["X-Owner-ID"] = owner
         current_span = trace.get_current_span()
         if current_span.is_recording():
             TraceContextTextMapPropagator().inject(headers)
@@ -230,6 +246,14 @@ class A2AClient:
                 message="A2A request deadline exceeded before the next attempt.",
             )
         return max(0.1, remaining)
+
+    def _retry_backoff(self, attempt: int) -> float:
+        """Jittered exponential backoff shared by unary and streaming retries."""
+        base = float(self.settings.a2a_retry_backoff_base_seconds)
+        ceiling = float(self.settings.a2a_retry_backoff_max_seconds)
+        # ``2.0 **`` keeps the exponent typed as float; ``int.__pow__`` returns
+        # ``Any`` in typeshed because negative exponents produce floats.
+        return min(ceiling, base * (2.0**attempt)) * random.uniform(0.5, 1.0)
 
     def _record_request(self, target_agent: str, status: str) -> None:
         """Increment the A2A request counter exactly once per dispatch."""
@@ -406,7 +430,13 @@ class A2AClient:
     async def fetch_agent_card(
         self, target_agent: str, timeout: float = 10.0
     ) -> AgentCard:
-        """Discover a remote sub-agent's ``AgentCard`` via ``a2a.client.A2ACardResolver``."""
+        """Discover an ``AgentCard`` for SDK integrations and conformance tests.
+
+        The supervisor's hot path dispatches signed requests directly over the
+        pooled HTTP client; this resolver (and ``create_sdk_client`` below) are
+        the explicit interoperability surface for official SDK clients, not an
+        implicit second dispatch path.
+        """
         base_url = self._endpoints.get(target_agent)
         if not base_url:
             raise A2ACommunicationError(
@@ -529,7 +559,8 @@ class A2AClient:
                         )
                         payload_json = rpc_req.model_dump(mode="json", exclude_none=True)
                         headers = self._build_headers(
-                            str(req.metadata.get("tenant_id") or "")
+                            str(req.metadata.get("tenant_id") or ""),
+                            owner_id=str(req.metadata.get("owner_id") or ""),
                         )
                         headers["X-Idempotency-Key"] = idem_key
                         attempt_timeout = self._remaining_timeout(deadline)
@@ -547,10 +578,7 @@ class A2AClient:
                             and attempt < max_attempts - 1
                             and try_consume_retry("a2a")
                         ):
-                            backoff = min(
-                                self.settings.a2a_retry_backoff_max_seconds,
-                                self.settings.a2a_retry_backoff_base_seconds * (2**attempt),
-                            ) * random.uniform(0.5, 1.0)
+                            backoff = self._retry_backoff(attempt)
                             logger.warning(
                                 "A2A call to '%s' returned %s; retrying in %.2fs (attempt %s/%s).",
                                 target_agent,
@@ -573,10 +601,7 @@ class A2AClient:
                         raise
                     except (httpx.TransportError, httpx.TimeoutException) as exc:
                         if attempt < max_attempts - 1:
-                            backoff = min(
-                                self.settings.a2a_retry_backoff_max_seconds,
-                                self.settings.a2a_retry_backoff_base_seconds * (2**attempt),
-                            ) * random.uniform(0.5, 1.0)
+                            backoff = self._retry_backoff(attempt)
                             logger.warning(
                                 "A2A transport error connecting to '%s': %s; retrying in %.2fs (attempt %s/%s).",
                                 target_agent,
@@ -666,7 +691,8 @@ class A2AClient:
                         )
                         payload_json = rpc_req.model_dump(mode="json", exclude_none=True)
                         headers = self._build_headers(
-                            str(req.metadata.get("tenant_id") or "")
+                            str(req.metadata.get("tenant_id") or ""),
+                            owner_id=str(req.metadata.get("owner_id") or ""),
                         )
                         headers["X-Idempotency-Key"] = idem_key
                         attempt_timeout = self._remaining_timeout(deadline)
@@ -731,10 +757,7 @@ class A2AClient:
                                     resp.status_code in {429, 502, 503, 504}
                                     and attempt < max_attempts - 1
                                 ):
-                                    backoff = min(
-                                        self.settings.a2a_retry_backoff_max_seconds,
-                                        self.settings.a2a_retry_backoff_base_seconds * (2**attempt),
-                                    ) * random.uniform(0.5, 1.0)
+                                    backoff = self._retry_backoff(attempt)
                                     logger.warning(
                                         "A2A streaming to '%s' returned %s; retrying in %.2fs (attempt %s/%s).",
                                         target_agent,
@@ -767,10 +790,7 @@ class A2AClient:
                                 ),
                             ) from exc
                         if attempt < max_attempts - 1:
-                            backoff = min(
-                                self.settings.a2a_retry_backoff_max_seconds,
-                                self.settings.a2a_retry_backoff_base_seconds * (2**attempt),
-                            ) * random.uniform(0.5, 1.0)
+                            backoff = self._retry_backoff(attempt)
                             logger.warning(
                                 "A2A streaming transport error for '%s': %s; retrying in %.2fs (attempt %s/%s).",
                                 target_agent,

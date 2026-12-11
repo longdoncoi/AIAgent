@@ -145,10 +145,11 @@ def test_redis_saver_per_thread_ttl_and_cleanup() -> None:
     new_versions = {}
 
     saver.put(config, checkpoint, metadata, new_versions)
-    # Verify set was called with ex=7200
-    mock_redis.set.assert_called()
-    call_args = mock_redis.set.call_args
-    assert call_args[1].get("ex") == 7200 or call_args[0][2] == 7200 or "ex" in call_args[1]
+    # Verify the per-thread TTL reached the pipeline ``set`` command.
+    pipeline_set = mock_redis.pipeline.return_value.set
+    pipeline_set.assert_called()
+    call_args = pipeline_set.call_args
+    assert call_args[1].get("ex") == 7200
 
     # Test cleanup_inactive_threads
     cleaned = saver.cleanup_inactive_threads(max_idle_seconds=86400 * 30)

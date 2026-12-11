@@ -127,6 +127,29 @@ class PolicyManager:
         """Checks if an agent is authorized to use a given tool."""
         return tool_name in self.get_agent_tools(agent_name)
 
+    def find_agent_key(self, service_name: str) -> str | None:
+        """Map an authenticated service identity to an ``agent_allowlist`` key.
+
+        Hyphens and underscores are interchangeable (Kubernetes service names
+        use hyphens; policy keys use underscores), and the optional ``_agent``
+        suffix is ignored. ``None`` means the caller has no agent allowlist
+        (for example the supervisor), so per-agent checks do not apply.
+        """
+        self._reload_if_changed()
+        allowlists = self.policy_data.get("agent_allowlist", {})
+        if not isinstance(allowlists, dict):
+            return None
+        normalized = str(service_name).strip().lower().replace("-", "_")
+        if not normalized:
+            return None
+        for key in allowlists:
+            candidate = str(key).strip().lower().replace("-", "_")
+            if candidate in {normalized, f"{normalized}_agent"}:
+                return str(key)
+            if f"{candidate}_agent" == normalized:
+                return str(key)
+        return None
+
     def agent_requires_approval(self, agent_name: str) -> bool:
         """Conservatively flag agents that can invoke any approval-gated tool."""
         return any(self.is_approval_required(name) for name in self.get_agent_tools(agent_name))

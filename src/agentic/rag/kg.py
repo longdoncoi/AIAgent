@@ -47,6 +47,12 @@ class KnowledgeGraphStore:
         )
         self._lock = threading.RLock()
         self.graph = nx.DiGraph()
+        # Query terms are whitespace-delimited (>= 3 chars). A trigram posting
+        # list keeps ``query_graph`` off the O(N) full-graph scan without
+        # changing substring-match semantics. It is rebuilt lazily after any
+        # graph mutation.
+        self._name_trigrams: dict[str, set[str]] | None = None
+        self._name_index_node_count = -1
         self._neo4j_driver: Any = None
         self._redis = self._init_redis(redis_client)
         self._last_remote_snapshot: str | None = None
@@ -64,13 +70,16 @@ class KnowledgeGraphStore:
         backend = self.settings.rag_kg_persist_backend
         if backend == "local":
             return None
-        # Hermetic unit tests opt into local persistence unless they inject a
-        # Redis double explicitly.
-        if backend == "auto" and self.settings.environment == "test":
+        # Durable KG state belongs on state Redis. Without an explicit state
+        # URL (local development and hermetic unit tests) stay on local disk.
+        state_url = self.settings.redis_state_url
+        if not state_url:
+            if is_strict_env(self.settings):
+                raise RuntimeError(
+                    "RAG knowledge graph persistence requires state Redis in strict environments."
+                )
             return None
-        client = get_redis_client(
-            self.settings.redis_state_url or self.settings.redis_url
-        )
+        client = get_redis_client(state_url)
         if client is None:
             if is_strict_env(self.settings):
                 raise RuntimeError(
@@ -114,6 +123,7 @@ class KnowledgeGraphStore:
             self.persist()
 
     def _decode_into_graph(self, data: dict[str, Any]) -> None:
+        self._name_trigrams = None
         for node_data in data.get("nodes", []):
             self.graph.add_node(node_data["id"], **node_data.get("attrs", {}))
         for edge in data.get("edges", []):
@@ -277,6 +287,7 @@ class KnowledgeGraphStore:
         obj_key = f"{tenant_id}::{obj}" if tenant_id else obj
         # Tenant-qualified node ids prevent cross-organization edge merging.
         with self._lock:
+            self._name_trigrams = None
             for node_key, name in ((sub_key, sub), (obj_key, obj)):
                 existing = dict(self.graph.nodes.get(node_key, {}))
                 sources = set(existing.get("sources") or [])
@@ -324,6 +335,7 @@ class KnowledgeGraphStore:
 
         batch_rows: list[dict[str, Any]] = []
         with self._lock:
+            self._name_trigrams = None
             for t in triples:
                 sub = t.subject.strip()
                 obj = t.object_.strip()
@@ -473,6 +485,52 @@ class KnowledgeGraphStore:
             set(map(str, acl)).intersection(map(str, principals))
         )
 
+    def _trigram_index(self) -> dict[str, set[str]]:
+        """Return the lazily built trigram -> node-id posting list."""
+        node_count = self.graph.number_of_nodes()
+        if (
+            self._name_trigrams is not None
+            and self._name_index_node_count == node_count
+        ):
+            return self._name_trigrams
+        index: dict[str, set[str]] = {}
+        for node, attrs in self.graph.nodes(data=True):
+            name = str(attrs.get("name") or node).lower()
+            for trigram in {name[i : i + 3] for i in range(max(0, len(name) - 2))}:
+                index.setdefault(trigram, set()).add(node)
+        self._name_trigrams = index
+        self._name_index_node_count = node_count
+        return index
+
+    def _candidate_nodes(self, query_terms: list[str]) -> set[str]:
+        """Intersect trigram postings; fall back only for very short terms."""
+        index = self._trigram_index()
+        candidates: set[str] | None = None
+        for term in query_terms:
+            if len(term) < 3:
+                term_candidates = set(self.graph.nodes)
+            else:
+                term_candidates = set()
+                for trigram in {term[i : i + 3] for i in range(len(term) - 2)}:
+                    hits = index.get(trigram)
+                    if not hits:
+                        term_candidates.clear()
+                        break
+                    if term_candidates:
+                        term_candidates.intersection_update(hits)
+                    else:
+                        term_candidates = set(hits)
+            if not term_candidates:
+                return set()
+            candidates = (
+                term_candidates
+                if candidates is None
+                else candidates.intersection(term_candidates)
+            )
+            if not candidates:
+                return set()
+        return candidates or set()
+
     def query_graph(
         self, query: str, top_k: int = 5, filters: dict[str, Any] | None = None
     ) -> list[NodeWithScore]:
@@ -482,7 +540,7 @@ class KnowledgeGraphStore:
         results: list[NodeWithScore] = []
 
         with self._lock:
-            for node in self.graph.nodes:
+            for node in self._candidate_nodes(query_terms):
                 attrs = dict(self.graph.nodes[node])
                 if filters and not self._permitted(attrs, filters):
                     continue
@@ -540,20 +598,32 @@ class KnowledgeGraphStore:
     def delete_source(self, source_key: str, *, tenant_id: str | None = None) -> int:
         """Delete graph nodes attributed to one document source.
 
-        ``index_text`` records the document's file name (not necessarily its
-        absolute path), so both forms are matched. Shared entity nodes are
-        removed with their incident edges; the next full ingestion can
-        recreate entities that are still referenced by remaining documents.
+        ``index_text`` may have recorded either a bare file name or a full
+        path, so every alias matching the requested path's basename is
+        removed. Shared entity nodes are removed with their incident edges;
+        the next full ingestion can recreate entities that are still
+        referenced by remaining documents.
         """
         source = str(source_key)
+        source_base = Path(source).name
         normalized_tenant = str(tenant_id or "").strip().lower() or None
+
+        def _matches(value: str) -> bool:
+            return value == source or Path(value).name == source_base
+
         with self._lock:
+            self._name_trigrams = None
+            removed_sources: set[str] = set()
             removed_edges = 0
             for left, right, attrs in list(self.graph.edges(data=True)):
                 attrs_tenant = str(attrs.get("tenant_id") or "").strip().lower()
                 sources = {str(value) for value in (attrs.get("sources") or [])}
-                if (normalized_tenant is None or attrs_tenant == normalized_tenant) and source in sources:
-                    remaining = sorted(sources - {source})
+                if normalized_tenant is not None and attrs_tenant != normalized_tenant:
+                    continue
+                matching = {value for value in sources if _matches(value)}
+                if matching:
+                    removed_sources.update(matching)
+                    remaining = sorted(sources - matching)
                     if remaining:
                         self.graph.edges[left, right]["sources"] = remaining
                     else:
@@ -563,11 +633,12 @@ class KnowledgeGraphStore:
             for node, attrs in self.graph.nodes(data=True):
                 attrs_tenant = str(attrs.get("tenant_id") or "").strip().lower()
                 sources = {str(value) for value in (attrs.get("sources") or [])}
-                if (
-                    (normalized_tenant is None or attrs_tenant == normalized_tenant)
-                    and source in sources
-                ):
-                    remaining = sorted(sources - {source})
+                if normalized_tenant is not None and attrs_tenant != normalized_tenant:
+                    continue
+                matching = {value for value in sources if _matches(value)}
+                if matching:
+                    removed_sources.update(matching)
+                    remaining = sorted(sources - matching)
                     if remaining:
                         self.graph.nodes[node]["sources"] = remaining
                     elif self.graph.degree(node) == 0:
@@ -576,9 +647,10 @@ class KnowledgeGraphStore:
             if self._neo4j_driver is not None:
                 with self._neo4j_driver.session() as session:
                     session.run(
-                        "MATCH ()-[r:RELATION]->() WHERE r.source = $source AND "
+                        "MATCH ()-[r:RELATION]->() "
+                        "WHERE r.source IN $sources AND "
                         "($tenant_id IS NULL OR r.tenant_id = $tenant_id) DELETE r",
-                        source=source,
+                        sources=sorted(removed_sources or {source}),
                         tenant_id=normalized_tenant,
                     )
             self.persist()
@@ -587,6 +659,7 @@ class KnowledgeGraphStore:
     def delete_tenant(self, tenant_id: str) -> int:
         """Delete all local and Neo4j graph data for one tenant."""
         with self._lock:
+            self._name_trigrams = None
             doomed = [
                 node
                 for node, attrs in self.graph.nodes(data=True)

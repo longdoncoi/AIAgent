@@ -13,6 +13,7 @@ from starlette.applications import Starlette
 
 from src.agentic.a2a.cards import RAG_AGENT_CARD
 from src.agentic.a2a.executor import create_a2a_server
+from src.agentic.a2a.server import DeferredGraph
 from src.agentic.agents.rag.graph import get_rag_graph
 from src.agentic.cache.rag_invalidation import poll_rag_invalidation as _poll_rag_invalidation
 from src.agentic.core.config import get_settings
@@ -78,7 +79,7 @@ async def _rag_readiness() -> tuple[bool, dict[str, str]]:
     return ok, checks
 
 
-graph = get_rag_graph()
+graph = DeferredGraph(get_rag_graph)
 app = create_a2a_server(
     card=RAG_AGENT_CARD,
     graph=graph,

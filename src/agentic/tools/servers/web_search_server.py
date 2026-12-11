@@ -67,6 +67,7 @@ async def search_web_core(query: str, max_results: int = 5) -> str:
     from src.agentic.core.config import get_settings, is_strict_env
 
     settings = get_settings()
+    strict_env = is_strict_env(settings)
     last_error: str = "no parseable results returned"
     if settings.web_search_api_url:
         try:
@@ -97,6 +98,15 @@ async def search_web_core(query: str, max_results: int = 5) -> str:
         except _SEARCH_ERRORS as exc:
             last_error = str(exc)
 
+    if strict_env:
+        # Production/staging must never scrape an unauthenticated third-party
+        # endpoint or fabricate results; a configured structured API is the
+        # only accepted provider.
+        raise RuntimeError(
+            "Live web search unavailable in production: "
+            f"{last_error if settings.web_search_api_url else 'WEB_SEARCH_API_URL is not configured'}"
+        )
+
     try:
         url = "https://html.duckduckgo.com/html/"
         headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
@@ -118,9 +128,6 @@ async def search_web_core(query: str, max_results: int = 5) -> str:
                 last_error = f"HTTP {resp.status_code}"
     except _SEARCH_ERRORS as exc:
         last_error = str(exc)
-
-    if is_strict_env(get_settings()):
-        raise RuntimeError(f"Live web search unavailable in production: {last_error}")
 
     # Clean fallback response for non-production / offline test environments only.
     return _wrap_untrusted_web_results(
@@ -154,7 +161,7 @@ def get_web_search_status_core() -> str:
         "server": "web_search_server",
         "structured_api_configured": bool(settings.web_search_api_url),
         "strict_mode": is_strict_env(settings),
-        "fallback_provider": "duckduckgo_html",
+        "fallback_provider": None if is_strict_env(settings) else "duckduckgo_html",
         "max_results_limit": 10,
     }
     return json.dumps(payload, indent=2, sort_keys=True)

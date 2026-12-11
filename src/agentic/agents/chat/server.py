@@ -6,9 +6,10 @@ import uvicorn
 
 from src.agentic.a2a.cards import CHAT_AGENT_CARD
 from src.agentic.a2a.executor import create_a2a_server
+from src.agentic.a2a.server import DeferredGraph
 from src.agentic.agents.chat.graph import get_chat_graph
 
-graph = get_chat_graph()
+graph = DeferredGraph(get_chat_graph)
 app = create_a2a_server(card=CHAT_AGENT_CARD, graph=graph)
 
 

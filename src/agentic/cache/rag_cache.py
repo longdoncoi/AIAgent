@@ -38,19 +38,12 @@ from src.agentic.cache.rag_cache_support import (
     RAG_LOCK_PREFIX,
     as_text,
     cache_index_keys,
-    compute_similarity,
-    domain_threshold,
-    entity_tokens,
-    generate_text_vector,
     hash_key,
-    is_sensitive_domain,
     is_value_key,
-    maybe_redact,
-    quantifier_tokens,
     redact_payload,
-    resolve_default_embed_fn,
     source_matches,
 )
+from src.agentic.cache.rag_cache_utils import RAGCacheUtilsMixin
 from src.agentic.cache.rag_invalidation import RAGInvalidationManager
 from src.agentic.cache.rag_redis_backend import RAGRedisBackend, RedisClient
 from src.agentic.cache.semantic_index import append_entry, find_best_match, purge_expired
@@ -73,7 +66,7 @@ __all__ = [
 ]
 
 
-class RAGCache:
+class RAGCache(RAGCacheUtilsMixin):
     """Thread-safe Multi-Tier TTL/LRU Cache for RAG retrieval results.
 
     Tier 1 (L1): Local in-memory LRU cache for ultra-fast pod-local hit.
@@ -93,6 +86,11 @@ class RAGCache:
         self.max_entries = max_entries
         self.default_ttl = default_ttl
         self._cache: OrderedDict[str, tuple[float, str, dict[str, Any]]] = OrderedDict()
+        # Generation pair (global, tenant) captured when the L1 value was
+        # written. An invalidation for another tenant must not evict this pod's
+        # warm entries.
+        self._cache_generations: dict[str, tuple[int, int]] = {}
+        self._generation_state_cache: dict[str, tuple[float, int, int]] = {}
         self._semantic_entries: list[dict[str, Any]] = []
         self._lock = threading.Lock()
         self._inflight_locks: set[str] = set()
@@ -225,6 +223,26 @@ class RAGCache:
                 logger.debug("Could not read RAG invalidation generation: %s", ex)
         return self._invalidation_generation
 
+    def _read_generation_state(
+        self, tenant_id: str | None = None, *, force: bool = False
+    ) -> tuple[int, int]:
+        """Return ``(global, tenant)`` generations, cached briefly for L1 hits.
+
+        A shared Redis read on every L1 hit would erase the latency benefit of
+        the local tier; a short TTL bounds cross-pod staleness to ~1 second
+        while still preventing a stale local copy from being served after an
+        invalidation.
+        """
+        cache_key = str(tenant_id or "").strip().lower()
+        now = time.time()
+        if not force:
+            cached = self._generation_state_cache.get(cache_key)
+            if cached is not None and now - cached[0] < 1.0:
+                return cached[1], cached[2]
+        state = self._invalidation.generation_state(cache_key or None)
+        self._generation_state_cache[cache_key] = (now, state[0], state[1])
+        return state
+
     def get(self, query: str, top_k: int = 5, **kwargs: Any) -> str | None:
         """Retrieves cached result if still valid (checking L1 memory then L2 Redis)."""
         if not self.settings.enable_rag_cache:
@@ -237,16 +255,31 @@ class RAGCache:
         # 1. Check L1 In-Memory Cache
         with self._lock:
             if key in self._cache:
-                expire_at, value, _meta = self._cache[key]
+                expire_at, value, meta = self._cache[key]
                 if now < expire_at:
-                    self._cache.move_to_end(key)
-                    self._hits += 1
-                    RAG_CACHE_HITS_TOTAL.inc()
-                    RAG_CACHE_TIER_HITS_TOTAL.labels(tier="l1").inc()
-                    logger.debug("RAG Cache L1 HIT (key=%s)", key[:8])
-                    return value
+                    required_global, required_tenant = self._read_generation_state(
+                        str(meta.get("tenant_id") or "") or None
+                    )
+                    written_global, written_tenant = self._cache_generations.get(
+                        key, (0, 0)
+                    )
+                    if (
+                        written_global >= required_global
+                        and written_tenant >= required_tenant
+                    ):
+                        self._cache.move_to_end(key)
+                        self._hits += 1
+                        RAG_CACHE_HITS_TOTAL.inc()
+                        RAG_CACHE_TIER_HITS_TOTAL.labels(tier="l1").inc()
+                        logger.debug("RAG Cache L1 HIT (key=%s)", key[:8])
+                        return value
+                    # A remote invalidation advanced this tenant's fence while
+                    # no poll had run yet. Drop the local copy immediately.
+                    del self._cache[key]
+                    self._cache_generations.pop(key, None)
                 else:
                     del self._cache[key]
+                    self._cache_generations.pop(key, None)
         # 2. Check L2 Distributed Redis Cache
         redis_client = self._ensure_cache_redis()
         if redis_client is not None:
@@ -265,21 +298,44 @@ class RAGCache:
                     # freshness check: if a remote invalidation advanced the
                     # generation after this value was written, ignore it even
                     # when its key survived a partial deletion.
-                    cached_generation = payload.get("generation")
-                    if (
-                        isinstance(cached_generation, int)
-                        and cached_generation < self._current_generation()
-                    ):
+                    meta_raw = payload.get("metadata", {})
+                    meta_val = meta_raw if isinstance(meta_raw, dict) else {}
+                    required_global, required_tenant = self._read_generation_state(
+                        str(meta_val.get("tenant_id") or "") or None
+                    )
+                    cached_global = payload.get("global_generation", 0)
+                    cached_tenant = payload.get("tenant_generation", 0)
+                    stale = not (
+                        isinstance(cached_global, int)
+                        and isinstance(cached_tenant, int)
+                        and cached_global >= required_global
+                        and cached_tenant >= required_tenant
+                    )
+                    if not stale:
+                        # Legacy values predate per-tenant fencing; fall back
+                        # to the event-sequence generation for them.
+                        cached_generation = payload.get("generation")
+                        if (
+                            isinstance(cached_generation, int)
+                            and payload.get("global_generation") is None
+                            and payload.get("tenant_generation") is None
+                            and cached_generation < self._current_generation()
+                        ):
+                            stale = True
+                    if stale:
                         redis_client.delete(redis_key)
                     else:
                         result_val = str(payload.get("result", text_data))
-                        meta_raw = payload.get("metadata", {})
-                        meta_val = meta_raw if isinstance(meta_raw, dict) else {}
                         ttl_left = max(60, int(redis_client.ttl(redis_key)))
                         with self._lock:
                             if len(self._cache) >= self.max_entries:
-                                self._cache.popitem(last=False)
+                                evicted, _ = self._cache.popitem(last=False)
+                                self._cache_generations.pop(evicted, None)
                             self._cache[key] = (now + ttl_left, result_val, meta_val)
+                            self._cache_generations[key] = (
+                                int(cached_global),
+                                int(cached_tenant),
+                            )
                         self._hits += 1
                         RAG_CACHE_HITS_TOTAL.inc()
                         RAG_CACHE_TIER_HITS_TOTAL.labels(tier="l2").inc()
@@ -317,14 +373,22 @@ class RAGCache:
         effective_metadata["_scope"] = str(kwargs.get("scope", ""))
 
         effective_result = self._maybe_redact(result)
+        generation_global, generation_tenant = self._read_generation_state(
+            str(effective_metadata.get("tenant_id") or "") or None, force=True
+        )
 
         # 1. Set in L1 In-Memory Cache (same redaction invariant as L2)
         with self._lock:
             if key in self._cache:
                 self._cache.move_to_end(key)
             elif len(self._cache) >= self.max_entries:
-                self._cache.popitem(last=False)
+                evicted, _ = self._cache.popitem(last=False)
+                self._cache_generations.pop(evicted, None)
             self._cache[key] = (expire_at, effective_result, effective_metadata)
+            self._cache_generations[key] = (
+                generation_global,
+                generation_tenant,
+            )
         # 2. Set in L2 Distributed Redis Cache. Never persist raw retrieved
         #    document text or PII into the shared Redis instance.
         redis_client = self._ensure_cache_redis()
@@ -336,6 +400,8 @@ class RAGCache:
                         "result": effective_result,
                         "metadata": effective_metadata,
                         "generation": self._current_generation(),
+                        "global_generation": generation_global,
+                        "tenant_generation": generation_tenant,
                     }
                 )
                 redis_client.set(
@@ -346,40 +412,6 @@ class RAGCache:
                 logger.debug("RAG Cache L2 (Redis) SET (key=%s, TTL=%ss)", key[:8], effective_ttl)
             except Exception as ex:
                 logger.debug("Redis L2 write exception in RAGCache: %s", ex)
-
-    def get_domain_threshold(self, domain: str = "general") -> float:
-        """Retrieve the domain-adaptive cosine similarity threshold."""
-        return domain_threshold(self.settings, domain)
-
-    def _is_sensitive_domain(self, domain: str) -> bool:
-        """Whether a domain has a dedicated high-assurance similarity threshold."""
-        return is_sensitive_domain(self.settings, domain)
-
-    @staticmethod
-    def _compute_similarity(vec1: list[float], vec2: list[float]) -> float:
-        """Delegate cosine similarity to the stateless support module."""
-        return compute_similarity(vec1, vec2)
-
-    def _generate_text_vector(self, text: str, dim: int = 128) -> list[float]:
-        """Delegate lexical vector generation to the stateless support module."""
-        return generate_text_vector(text, dim)
-
-    def _resolve_default_embed_fn(self) -> Any | None:
-        """Delegate embedding-provider discovery to the stateless support module."""
-        return resolve_default_embed_fn()
-
-    def _maybe_redact(self, text: str) -> str:
-        """Delegate citation-safe redaction to the stateless support module."""
-        return maybe_redact(self.settings, text)
-    @staticmethod
-    def _quantifier_tokens(text: str) -> tuple[str, ...]:
-        """Delegate quantifier extraction to the stateless support module."""
-        return quantifier_tokens(text)
-
-    @staticmethod
-    def _entity_tokens(text: str) -> tuple[str, ...]:
-        """Delegate entity extraction to the stateless support module."""
-        return entity_tokens(text)
 
     def _active_embed_fn(self) -> tuple[Any | None, str]:
         """Resolve active embedding callable lazily so late embedder init takes effect."""
@@ -809,6 +841,8 @@ class RAGCache:
         """Flushes all cached entries from L1 and L2 (maintenance use only)."""
         with self._lock:
             self._cache.clear()
+            self._cache_generations.clear()
+            self._generation_state_cache.clear()
             self._semantic_entries.clear()
         redis_client = self._ensure_cache_redis()
         if redis_client is not None:

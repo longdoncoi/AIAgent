@@ -60,7 +60,9 @@ def _is_jti_revoked(jti: str, settings: Settings) -> bool:
     """
     if not jti or not settings.jwt_revocation_check:
         return False
-    if settings.environment == "test" and settings.enable_test_auth_tokens:
+    if settings.enable_test_auth_tokens and not is_strict_env(settings):
+        # Explicit local test tokens are short-lived fixtures, never a
+        # production bypass. Strict environments reject the flag at startup.
         return False
     try:
         from src.agentic.core.redis import get_redis_client
@@ -151,9 +153,7 @@ async def get_graph(request: Request) -> Any:
 async def get_current_user(authorization: str | None = Header(default=None)) -> dict[str, Any]:
     """Authenticates the incoming request token using JWT or secure fallback."""
     settings = get_settings()
-    test_runtime = (
-        settings.environment == "test" and settings.enable_test_auth_tokens
-    )
+    test_runtime = settings.enable_test_auth_tokens and not is_strict_env(settings)
 
     if not authorization:
         if settings.require_authentication or is_strict_env(settings):

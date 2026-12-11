@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import hmac
 import logging
 import threading
 import time
@@ -58,6 +59,32 @@ def _record_pending_delta(delta: int) -> None:
         HITL_PENDING_APPROVALS.dec(abs(delta))
 
 
+def _read_shared_pending_approvals() -> float:
+    """Read the cluster-wide pending count at scrape time.
+
+    Setting the gauge only on the pod that handled the approval left every
+    other pod reporting a stale value until its next HITL event. A scrape-time
+    callback makes all replicas export the same shared counter.
+    """
+    try:
+        from src.agentic.core.config import get_settings
+        from src.agentic.core.redis import get_redis_client
+
+        settings = get_settings()
+        redis_url = settings.redis_state_url or settings.redis_url
+        client = get_redis_client(redis_url) if redis_url else None
+        if client is not None:
+            raw = client.get(_PENDING_REDIS_KEY)
+            if raw is not None:
+                return max(0.0, float(raw))
+    except Exception:
+        logger.debug("Shared HITL pending metric read unavailable", exc_info=True)
+    return max(0.0, float(HITL_PENDING_APPROVALS._value.get()))
+
+
+HITL_PENDING_APPROVALS.set_function(_read_shared_pending_approvals)
+
+
 def _pending_gauge_key(
     thread_id: str | None,
     step_id: str,
@@ -73,6 +100,13 @@ def compute_step_fingerprint(step: Step) -> str:
     """Computes a cryptographic hash of step parameters to bind approval to exact contents."""
     raw = f"{step.id}:{step.agent}:{step.input_query}:{step.risk_level}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _with_rejected_step(state: AgentState, step_id: str) -> list[str]:
+    """Record a human rejection so reflection retries cannot re-approve it."""
+    if step_id in state.rejected_step_ids:
+        return list(state.rejected_step_ids)
+    return [*state.rejected_step_ids, step_id]
 
 
 def compute_idempotency_key(
@@ -111,18 +145,38 @@ async def hitl_node(state: AgentState) -> dict[str, Any]:
     if not ready_steps:
         return {"requires_approval": False}
 
-    # Find first high-risk step among ready steps
-    high_risk_step = next((s for s in ready_steps if s.risk_level == "high"), None)
+    # Fan-out may have produced several exact-call requests. Prefer the
+    # high-risk step that actually owns a recorded request instead of blindly
+    # selecting the first one and dropping the requested tool binding.
+    recorded_pending: list[dict[str, Any]] = [
+        item
+        for item in getattr(state, "pending_tool_approvals", [])
+        if isinstance(item, dict)
+    ]
+    if isinstance(state.pending_tool_approval, dict):
+        recorded_pending.append(state.pending_tool_approval)
+    pending_step_ids = {
+        str(item.get("step_id") or "") for item in recorded_pending
+    }
+    high_risk_candidates = [s for s in ready_steps if s.risk_level == "high"]
+    high_risk_step = next(
+        (s for s in high_risk_candidates if s.id in pending_step_ids),
+        high_risk_candidates[0] if high_risk_candidates else None,
+    )
 
     # If no high-risk step is ready, proceed directly
     if not high_risk_step:
         return {"requires_approval": False}
 
     step_fp = compute_step_fingerprint(high_risk_step)
-    pending_tool = state.pending_tool_approval if (
-        isinstance(state.pending_tool_approval, dict)
-        and state.pending_tool_approval.get("step_id") == high_risk_step.id
-    ) else None
+    pending_tool = next(
+        (
+            item
+            for item in recorded_pending
+            if item.get("step_id") == high_risk_step.id
+        ),
+        None,
+    )
 
     # Check if previously approved with matching cryptographic fingerprint
     # (unless a specific tool-call approval was requested by the sub-agent).
@@ -149,10 +203,14 @@ async def hitl_node(state: AgentState) -> dict[str, Any]:
             for s in state.plan.steps
         ]
         updated_plan = state.plan.model_copy(update={"steps": updated_steps})
+        new_tool_results = dict(getattr(state, "approved_tool_results", {}) or {})
+        new_tool_results.pop(high_risk_step.id, None)
         return {
             "plan": updated_plan,
             "requires_approval": False,
             "approval_granted": False,
+            "approved_tool_results": new_tool_results,
+            "rejected_step_ids": _with_rejected_step(state, high_risk_step.id),
             "pending_approval_step_id": None,
             "current_step_index": state.current_step_index + 1,
         }
@@ -195,9 +253,31 @@ async def hitl_node(state: AgentState) -> dict[str, Any]:
             interrupt_payload["args_digest"] = pending_tool.get("args_digest")
         approval_data = interrupt(interrupt_payload)
 
-        # When resumed, approval_data contains the user's decision
+        # When resumed, approval_data contains the user's decision. Re-verify
+        # every server-bound field against the live interrupt before the
+        # decision can mutate state: a stale or hand-crafted resume payload
+        # must not be able to approve this step or its exact tool call.
+        if not isinstance(approval_data, dict):
+            raise ValueError("HITL resume payload must be an approval object.")
+        bound_step = str(approval_data.get("step_id") or "")
+        if not hmac.compare_digest(bound_step, high_risk_step.id):
+            raise ValueError("HITL resume does not match the pending step.")
+        bound_fingerprint = str(approval_data.get("fingerprint") or "")
+        if not hmac.compare_digest(bound_fingerprint, step_fp):
+            raise ValueError("HITL resume does not match the pending step fingerprint.")
+        bound_turn = str(approval_data.get("turn_id") or "")
+        if not hmac.compare_digest(bound_turn, turn_id):
+            raise ValueError("HITL resume does not match the pending conversation turn.")
+        if pending_tool is not None:
+            expected_digest = str(pending_tool.get("args_digest") or "")
+            bound_digest = str(approval_data.get("args_digest") or "")
+            if not hmac.compare_digest(expected_digest, bound_digest):
+                raise ValueError(
+                    "HITL resume does not match the pending tool arguments."
+                )
         approved = False
         updated_plan = state.plan
+        input_modified = False
         if isinstance(approval_data, dict):
             approved = bool(approval_data.get("approved", False))
             modified_input = approval_data.get("modified_input")
@@ -216,6 +296,7 @@ async def hitl_node(state: AgentState) -> dict[str, Any]:
                 updated_plan = state.plan.model_copy(update={"steps": updated_steps})
                 high_risk_step = next(s for s in updated_steps if s.id == high_risk_step.id)
                 step_fp = compute_step_fingerprint(high_risk_step)
+                input_modified = True
         with _PENDING_APPROVAL_LOCK:
             _PENDING_APPROVAL_KEYS.pop(pending_key, None)
         # The gauge was incremented once when this interrupt was raised;
@@ -255,7 +336,15 @@ async def hitl_node(state: AgentState) -> dict[str, Any]:
             ).strip().lower()
         from src.agentic.memory.approval_store import save_pending_approval
 
-        await asyncio.to_thread(save_pending_approval, pending_record)
+        try:
+            await asyncio.to_thread(save_pending_approval, pending_record)
+        except Exception:
+            # Durable state failed after the gauge was incremented; release
+            # both the local key and the shared count before propagating.
+            with _PENDING_APPROVAL_LOCK:
+                _PENDING_APPROVAL_KEYS.pop(pending_key, None)
+            await asyncio.to_thread(_record_pending_delta, -1)
+            raise
         raise
     except Exception:
         with _PENDING_APPROVAL_LOCK:
@@ -298,20 +387,40 @@ async def hitl_node(state: AgentState) -> dict[str, Any]:
         new_fps = {**state.approved_step_fingerprints, high_risk_step.id: step_fp}
         new_tool_digests = dict(state.approved_tool_call_digests)
         new_tool_calls = dict(state.approved_tool_calls)
+        new_tool_results = dict(getattr(state, "approved_tool_results", {}) or {})
         if pending_tool is not None and pending_tool.get("args_digest"):
-            existing = list(new_tool_digests.get(high_risk_step.id, []))
-            digest = str(pending_tool["args_digest"])
-            if digest not in existing:
-                existing.append(digest)
-            new_tool_digests[high_risk_step.id] = existing
-            new_tool_calls[high_risk_step.id] = {
-                "tool_name": str(pending_tool.get("tool_name") or ""),
-                "arguments": dict(pending_tool.get("arguments") or {}),
-                "args_digest": digest,
-                # Bind the exact-call approval to this revision of the step so
-                # a replanned step that reuses the same id cannot consume it.
-                "step_fingerprint": step_fp,
-            }
+            if input_modified:
+                # The human changed the instruction, so the previously captured
+                # exact tool call is no longer what they approved. Drop it and
+                # let the sub-agent re-plan; a new call must request a fresh
+                # approval with its own args digest.
+                new_tool_digests.pop(high_risk_step.id, None)
+                new_tool_calls.pop(high_risk_step.id, None)
+                new_tool_results.pop(high_risk_step.id, None)
+            else:
+                existing = list(new_tool_digests.get(high_risk_step.id, []))
+                digest = str(pending_tool["args_digest"])
+                if digest not in existing:
+                    existing.append(digest)
+                new_tool_digests[high_risk_step.id] = existing
+                new_tool_calls[high_risk_step.id] = {
+                    "tool_name": str(pending_tool.get("tool_name") or ""),
+                    "arguments": dict(pending_tool.get("arguments") or {}),
+                    "args_digest": digest,
+                    # Bind the exact-call approval to this revision of the step so
+                    # a replanned step that reuses the same id cannot consume it.
+                    "step_fingerprint": step_fp,
+                }
+                completed_calls = pending_tool.get("completed_tool_calls")
+                if isinstance(completed_calls, list) and completed_calls:
+                    new_tool_results[high_risk_step.id] = {
+                        "step_fingerprint": step_fp,
+                        "results": [
+                            dict(item)
+                            for item in completed_calls
+                            if isinstance(item, dict) and item.get("tool_name")
+                        ],
+                    }
         return {
             "plan": updated_plan,
             "requires_approval": False,
@@ -320,7 +429,13 @@ async def hitl_node(state: AgentState) -> dict[str, Any]:
             "approved_step_fingerprints": new_fps,
             "approved_tool_call_digests": new_tool_digests,
             "approved_tool_calls": new_tool_calls,
+            "approved_tool_results": new_tool_results,
             "pending_tool_approval": None,
+            "pending_tool_approvals": [
+                item
+                for item in getattr(state, "pending_tool_approvals", [])
+                if str(item.get("step_id") or "") != high_risk_step.id
+            ],
             "pending_approval_step_id": None,
         }
     else:
@@ -359,6 +474,7 @@ async def hitl_node(state: AgentState) -> dict[str, Any]:
             "plan": updated_plan,
             "requires_approval": False,
             "approval_granted": False,
+            "rejected_step_ids": _with_rejected_step(state, high_risk_step.id),
             "pending_approval_step_id": None,
             "current_step_index": state.current_step_index + 1,
         }

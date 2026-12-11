@@ -29,6 +29,7 @@ from src.agentic.a2a.messages import message_has_tool_calls as _message_has_tool
 from src.agentic.a2a.server import create_a2a_server as create_a2a_server
 from src.agentic.a2a.task_store import RedisTaskStore as RedisTaskStore
 from src.agentic.core.config import get_settings as get_settings
+from src.agentic.core.config import is_strict_env
 from src.agentic.core.errors import A2ACommunicationError, ToolCallApprovalRequired
 from src.agentic.core.execution_context import (
     ToolExecutionContext,
@@ -47,6 +48,11 @@ class _RedisIdempotencyClient(Protocol):
     set: Callable[..., object]
     eval: Callable[..., object]
 
+def _validate_a2a_metadata(value: dict[str, object]) -> dict[str, object]:
+    """Allow the grant-bound approved call its dedicated size budget."""
+    return validate_request_metadata(value, allow_approved_tool_call=True)
+
+
 class A2ATaskPayload(BaseModel):
     instruction: str = Field(..., description="Actionable prompt instruction for the sub-agent")
     context: dict[str, Any] = Field(
@@ -63,7 +69,7 @@ class A2ATaskRequest(BaseModel):
         description="Optional idempotency key to deduplicate retried step executions",
     )
 
-    _validate_metadata = field_validator("metadata")(validate_request_metadata)
+    _validate_metadata = field_validator("metadata")(_validate_a2a_metadata)
 
 class A2ATaskResponse(BaseModel):
     task_id: str
@@ -149,6 +155,21 @@ class A2AAgentExecutor(AgentExecutor):
             lock = asyncio.Lock()
             self._idempotency_locks[key] = lock
         return lock
+
+    def _release_idempotency_lock(self, key: str, lock: asyncio.Lock) -> None:
+        """Drop a lock whose request never produced a cached response.
+
+        Failed and ``approval_required`` executions are intentionally not
+        cached, so they would otherwise retain one lock per attacker-controlled
+        idempotency key. Only remove the lock when nobody is waiting; a queued
+        waiter must keep serialization with the request it is waiting for.
+        """
+        if key in self._idempotency_cache:
+            return
+        if lock.locked() or getattr(lock, "_waiters", None):
+            return
+        if self._idempotency_locks.get(key) is lock:
+            self._idempotency_locks.pop(key, None)
     def _evict_expired_idempotency(self, now: float) -> None:
         expired = [k for k, (exp, _) in self._idempotency_cache.items() if exp <= now]
         for k in expired:
@@ -157,6 +178,10 @@ class A2AAgentExecutor(AgentExecutor):
         while len(self._idempotency_cache) > 1024:
             oldest = next(iter(self._idempotency_cache))
             self._idempotency_cache.pop(oldest, None)
+            # Locks are keyed by the same identifier; evicting the cached
+            # response without its lock leaks one asyncio.Lock per distinct
+            # idempotency key for the lifetime of the process.
+            self._idempotency_locks.pop(oldest, None)
 
     def _execution_context(self, request: A2ATaskRequest) -> ToolExecutionContext:
         """Derive authorization from a signed grant, never from caller booleans."""
@@ -210,7 +235,13 @@ class A2AAgentExecutor(AgentExecutor):
         if self._idempotency_client is not None:
             return self._idempotency_client
         settings = get_settings()
-        if settings.environment == "test":
+        # Shared idempotency requires a Redis backend that the deployment has
+        # explicitly enabled; otherwise the process-local cache is authoritative.
+        if not (
+            settings.enable_redis_cache
+            or settings.enable_redis_rate_limit
+            or settings.use_redis_checkpoint
+        ):
             return None
         target_url = settings.redis_state_url or settings.redis_url
         if not target_url:
@@ -222,6 +253,19 @@ class A2AAgentExecutor(AgentExecutor):
         except Exception:
             return None
 
+    def _shared_idempotency_required(self) -> bool:
+        return is_strict_env(get_settings())
+
+    def _raise_shared_idempotency_unavailable(self, detail: str) -> None:
+        if self._shared_idempotency_required():
+            raise A2ACommunicationError(
+                target_agent=self.card.name,
+                message=(
+                    "Shared A2A idempotency store is unavailable; refusing to "
+                    f"execute without cross-replica deduplication ({detail})."
+                ),
+            )
+
     async def _get_cached_idempotent_response(self, cache_key: str) -> A2ATaskResponse | None:
         import time
         now = time.monotonic()
@@ -230,16 +274,21 @@ class A2AAgentExecutor(AgentExecutor):
         if cached and cached[0] > now:
             return cached[1]
         client = self._shared_idempotency_client()
-        if client is not None:
-            try:
-                raw = await asyncio.to_thread(client.get, f"agentic:a2a:idem:{cache_key}")
-                if raw:
-                    data = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else str(raw))
-                    resp = A2ATaskResponse(**data)
-                    self._idempotency_cache[cache_key] = (now + 300.0, resp)
-                    return resp
-            except Exception as exc:
-                logger.debug("Shared idempotency read skipped: %s", exc)
+        if client is None:
+            # A process-local cache cannot prevent duplicate side effects when
+            # the identical request lands on another replica.
+            self._raise_shared_idempotency_unavailable("no client")
+            return None
+        try:
+            raw = await asyncio.to_thread(client.get, f"agentic:a2a:idem:{cache_key}")
+            if raw:
+                data = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else str(raw))
+                resp = A2ATaskResponse(**data)
+                self._idempotency_cache[cache_key] = (now + 300.0, resp)
+                return resp
+        except Exception as exc:
+            self._raise_shared_idempotency_unavailable(str(exc))
+            logger.debug("Shared idempotency read skipped: %s", exc)
         return None
 
     async def _store_idempotent_response(self, cache_key: str, response: A2ATaskResponse) -> None:
@@ -250,21 +299,26 @@ class A2AAgentExecutor(AgentExecutor):
         now = time.monotonic()
         self._idempotency_cache[cache_key] = (now + 300.0, response)
         client = self._shared_idempotency_client()
-        if client is not None:
-            try:
-                await asyncio.to_thread(
-                    client.set,
-                    f"agentic:a2a:idem:{cache_key}",
-                    response.model_dump_json(),
-                    ex=300,
-                )
-            except Exception as exc:
-                logger.debug("Shared idempotency write skipped: %s", exc)
+        if client is None:
+            self._raise_shared_idempotency_unavailable("no client on write")
+            return
+        try:
+            await asyncio.to_thread(
+                client.set,
+                f"agentic:a2a:idem:{cache_key}",
+                response.model_dump_json(),
+                ex=300,
+            )
+        except Exception as exc:
+            self._raise_shared_idempotency_unavailable(str(exc))
+            logger.debug("Shared idempotency write skipped: %s", exc)
+
     async def _acquire_shared_idempotency_lock(
         self, cache_key: str
     ) -> tuple[_RedisIdempotencyClient | None, str | None]:
         client = self._shared_idempotency_client()
         if client is None:
+            self._raise_shared_idempotency_unavailable("no client on lock")
             return None, None
         typed_client: _RedisIdempotencyClient = client
         lock_key = f"agentic:a2a:idem-lock:{cache_key}"
@@ -401,18 +455,21 @@ class A2AAgentExecutor(AgentExecutor):
             await self._execute_sdk_once(context, event_queue)
             return
         lock = self._get_idempotency_lock(cache_key)
-        async with lock:
-            shared_client, shared_token = await self._acquire_shared_idempotency_lock(cache_key)
-            try:
-                cached_resp = await self._get_cached_idempotent_response(cache_key)
-                if cached_resp is not None:
-                    await self._replay_sdk_response(context, event_queue, cached_resp)
-                    return
-                await self._execute_sdk_once(context, event_queue)
-            finally:
-                await self._release_shared_idempotency_lock(
-                    shared_client, cache_key, shared_token
-                )
+        try:
+            async with lock:
+                shared_client, shared_token = await self._acquire_shared_idempotency_lock(cache_key)
+                try:
+                    cached_resp = await self._get_cached_idempotent_response(cache_key)
+                    if cached_resp is not None:
+                        await self._replay_sdk_response(context, event_queue, cached_resp)
+                        return
+                    await self._execute_sdk_once(context, event_queue)
+                finally:
+                    await self._release_shared_idempotency_lock(
+                        shared_client, cache_key, shared_token
+                    )
+        finally:
+            self._release_idempotency_lock(cache_key, lock)
 
     async def _replay_sdk_response(
         self, context: RequestContext, event_queue: EventQueue, response: A2ATaskResponse
@@ -479,6 +536,9 @@ class A2AAgentExecutor(AgentExecutor):
                             "tool_name": str(ev.get("tool_name") or ""),
                             "arguments": dict(ev.get("arguments") or {}),
                             "args_digest": str(ev.get("args_digest") or ""),
+                            "completed_tool_calls": list(
+                                ev.get("completed_tool_calls") or []
+                            ),
                         }
                         await updater.requires_input(
                             message=updater.new_agent_message(
@@ -574,7 +634,7 @@ class A2AAgentExecutor(AgentExecutor):
                         if cached_resp is not None:
                             return cached_resp
                         await self._verify_execution_envelope(request, cache_key)
-                        response = await self._execute_uncached(request)
+                        response = await self._execute_uncached_as_response(request)
                         await self._store_idempotent_response(cache_key, response)
                         return response
                     finally:
@@ -584,10 +644,39 @@ class A2AAgentExecutor(AgentExecutor):
             finally:
                 # Cancellation or an unexpected storage failure must not retain
                 # one lock per attacker-controlled idempotency key forever.
-                if cache_key not in self._idempotency_cache:
-                    self._idempotency_locks.pop(cache_key, None)
+                self._release_idempotency_lock(cache_key, lock)
         await self._verify_execution_envelope(request, None)
-        return await self._execute_uncached(request)
+        return await self._execute_uncached_as_response(request)
+
+    @staticmethod
+    def _approval_required_response(
+        task_id: str, req_exc: ToolCallApprovalRequired
+    ) -> A2ATaskResponse:
+        return A2ATaskResponse(
+            task_id=task_id,
+            status="failed",
+            output="",
+            error=json.dumps(
+                {
+                    "type": "tool_call_approval_required",
+                    "tool_name": req_exc.tool_name,
+                    "arguments": req_exc.arguments,
+                    "args_digest": req_exc.args_digest,
+                    "completed_tool_calls": list(
+                        getattr(req_exc, "completed_tool_calls", []) or []
+                    ),
+                },
+                default=str,
+            ),
+        )
+
+    async def _execute_uncached_as_response(
+        self, request: A2ATaskRequest
+    ) -> A2ATaskResponse:
+        try:
+            return await self._execute_uncached(request)
+        except ToolCallApprovalRequired as req_exc:
+            return self._approval_required_response(request.task_id, req_exc)
 
     @staticmethod
     def _final_output(result_state: dict[str, Any]) -> str:
@@ -620,40 +709,80 @@ class A2AAgentExecutor(AgentExecutor):
             if isinstance(approved_call, dict) and approved_call.get("tool_name"):
                 tool_name = str(approved_call["tool_name"])
                 arguments = dict(approved_call.get("arguments") or {})
+                raw_prior = request.payload.context.get("prior_tool_results")
+                prior_tool_results: list[dict[str, Any]] = [
+                    dict(item)
+                    for item in (raw_prior if isinstance(raw_prior, list) else [])
+                    if isinstance(item, dict) and item.get("tool_name")
+                ]
                 output = await get_registered_mcp_manager()._invoke(
                     self.card.name, tool_name, **arguments
                 )
                 # The human approved one exact call, not "answer with the tool
-                # output". Re-enter the ReAct loop with the result so the agent
-                # can interpret it, while never asking it to regenerate the
-                # approved command. If continuation fails, return the verified
-                # raw output rather than failing an already-executed action.
+                # output". Re-enter the ReAct loop with any prior approved tool
+                # results from this step plus the new result so the agent can
+                # interpret them without losing earlier outputs.
+                continuation_messages: list[Any] = [await self._safe_message(request)]
+                for prev in prior_tool_results:
+                    prev_call_id = f"approved-{uuid.uuid4().hex[:12]}"
+                    prev_name = str(prev.get("tool_name") or "")
+                    prev_args = dict(prev.get("arguments") or {})
+                    prev_out = str(prev.get("output") or "")
+                    continuation_messages.extend(
+                        [
+                            AIMessage(
+                                content="",
+                                tool_calls=[
+                                    {
+                                        "name": prev_name,
+                                        "args": prev_args,
+                                        "id": prev_call_id,
+                                    }
+                                ],
+                            ),
+                            ToolMessage(
+                                content=prev_out,
+                                tool_call_id=prev_call_id,
+                                name=prev_name,
+                            ),
+                        ]
+                    )
                 call_id = f"approved-{uuid.uuid4().hex[:12]}"
+                continuation_messages.extend(
+                    [
+                        AIMessage(
+                            content="",
+                            tool_calls=[
+                                {
+                                    "name": tool_name,
+                                    "args": arguments,
+                                    "id": call_id,
+                                }
+                            ],
+                        ),
+                        ToolMessage(
+                            content=output,
+                            tool_call_id=call_id,
+                            name=tool_name,
+                        ),
+                    ]
+                )
                 try:
                     result_state = await self.graph.ainvoke(
-                        {
-                            "messages": [
-                                await self._safe_message(request),
-                                AIMessage(
-                                    content="",
-                                    tool_calls=[
-                                        {
-                                            "name": tool_name,
-                                            "args": arguments,
-                                            "id": call_id,
-                                        }
-                                    ],
-                                ),
-                                ToolMessage(
-                                    content=output,
-                                    tool_call_id=call_id,
-                                    name=tool_name,
-                                ),
-                            ]
-                        }
+                        {"messages": continuation_messages}
                     )
                     final_output = self._final_output(dict(result_state))
-                except ToolCallApprovalRequired:
+                except ToolCallApprovalRequired as req_exc:
+                    current_completed = {
+                        "tool_name": tool_name,
+                        "arguments": arguments,
+                        "args_digest": str(approved_call.get("args_digest") or ""),
+                        "output": output,
+                    }
+                    req_exc.completed_tool_calls = [
+                        *prior_tool_results,
+                        current_completed,
+                    ]
                     raise
                 except Exception as exc:
                     logger.warning(
@@ -753,6 +882,9 @@ class A2AAgentExecutor(AgentExecutor):
                     "tool_name": exc.tool_name,
                     "arguments": exc.arguments,
                     "args_digest": exc.args_digest,
+                    "completed_tool_calls": list(
+                        getattr(exc, "completed_tool_calls", []) or []
+                    ),
                 }
                 return
             yield {"event": "start", "task_id": request.task_id, "agent": self.card.name}
@@ -834,6 +966,9 @@ class A2AAgentExecutor(AgentExecutor):
                             "tool_name": str(err_payload.get("tool_name") or ""),
                             "arguments": dict(err_payload.get("arguments") or {}),
                             "args_digest": str(err_payload.get("args_digest") or ""),
+                            "completed_tool_calls": list(
+                                err_payload.get("completed_tool_calls") or []
+                            ),
                         }
                         return
                     yield {

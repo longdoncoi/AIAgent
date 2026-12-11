@@ -140,14 +140,17 @@ def _write_postgres_audit(
                 "SELECT pg_advisory_xact_lock(hashtext('audit_logs_chain:' || %s))",
                 (audit_scope,),
             )
+            # The literal global scope matches the expression index created by
+            # migration 005. A bind parameter here would force a sequential
+            # scan on every audited event.
             cur.execute(
                 """
                 SELECT integrity_hash
                 FROM audit_logs
-                WHERE COALESCE(NULLIF(details->>'tenant_id', ''), %s) = %s
+                WHERE COALESCE(NULLIF(details->>'tenant_id', ''), '__global__') = %s
                 ORDER BY chain_seq DESC, created_at DESC LIMIT 1
                 """,
-                (_AUDIT_GLOBAL_SCOPE, audit_scope),
+                (audit_scope,),
             )
             row = cur.fetchone()
             prev_hash = str(row[0]) if row and row[0] else "GENESIS"
@@ -234,8 +237,12 @@ def _write_sqlite_audit(
                     row = (candidate[1],)
                     break
             prev_hash = str(row[0]) if row and row[0] else "GENESIS"
-            chained_details = {**details, "prev_hash": prev_hash}
-            integrity_hash = compute_audit_integrity_hash(
+            # Use the same chained-HMAC construction as the Postgres writer so
+            # one audit record has identical integrity semantics on every
+            # backend. The previous implementation stored the plain event hash
+            # here, which made cross-backend verification need two algorithms.
+            integrity_version = int(details.get("_integrity_version") or 1)
+            event_hash = compute_audit_integrity_hash(
                 event_id=event_id,
                 event_type=event_type,
                 actor_id=actor_id,
@@ -244,10 +251,16 @@ def _write_sqlite_audit(
                 decision=decision,
                 trace_id=trace_id,
                 risk_level=risk_level,
-                details=chained_details,
+                details=details,
                 created_at=created_at,
                 signing_key=signing_key,
             )
+            integrity_hash = hmac.new(
+                _audit_hmac_key(signing_key, integrity_version=integrity_version),
+                f"{prev_hash}:{event_hash}".encode(),
+                hashlib.sha256,
+            ).hexdigest()
+            chained_details = {**details, "prev_hash": prev_hash}
             details_json = json.dumps(
                 chained_details, ensure_ascii=False, sort_keys=True, default=str
             )
@@ -318,6 +331,8 @@ def verify_audit_chain(
                     f"row[{idx}] id={eid}: prev_hash mismatch (expected={expected_prev}, got={row_prev})"
                 )
             matched = False
+            base_details = {k: v for k, v in details_obj.items() if k != "prev_hash"}
+            integrity_version = int(base_details.get("_integrity_version") or 1)
             for k in keys:
                 candidate = compute_audit_integrity_hash(
                     event_id=str(eid),
@@ -328,11 +343,20 @@ def verify_audit_chain(
                     trace_id=trace_id,
                     decision=dec,
                     risk_level=risk_level,
-                    details=details_obj,
+                    details=base_details,
                     created_at=str(created),
                     signing_key=str(k),
                 )
-                if hmac.compare_digest(candidate, str(stored_hash)):
+                chained = hmac.new(
+                    _audit_hmac_key(str(k), integrity_version=integrity_version),
+                    f"{row_prev}:{candidate}".encode(),
+                    hashlib.sha256,
+                ).hexdigest()
+                # Legacy SQLite rows stored the plain event hash; accept both
+                # forms while every new row uses the chained construction.
+                if hmac.compare_digest(candidate, str(stored_hash)) or hmac.compare_digest(
+                    chained, str(stored_hash)
+                ):
                     matched = True
                     break
             if not matched:

@@ -408,26 +408,35 @@ if is_strict_env(_settings) and _settings.service_role in {"all", "api"}:
     except ValueError as exc:
         raise RuntimeError("Strict API startup requires valid trusted_proxies CIDRs.") from exc
 
-_rate_limiter: SlidingWindowRateLimiter | FailClosedRateLimiter
-try:
-    _rate_limiter = SlidingWindowRateLimiter(
-        limit_per_minute=_settings.rate_limit_per_minute,
-        ip_limit_per_minute=getattr(_settings, "ip_rate_limit_per_minute", _settings.rate_limit_per_minute),
-        token_limit_per_minute=_settings.token_rate_limit_per_minute,
-        redis_url=_settings.redis_url,
-        enable_redis=_settings.enable_redis_rate_limit,
-        enable_token_limit=_settings.enable_token_rate_limit,
-    )
-except RateLimiterUnavailable:
-    # Only reachable if an operator enabled Redis but the service is down.
-    # Degrade to a local limiter with a loud warning rather than crashing at
-    # import; production readiness checks must catch this configuration.
-    if is_strict_env(_settings):
-        logger.critical("Redis rate limiter unavailable at startup; failing closed with auto-recovery")
-        _rate_limiter = FailClosedRateLimiter(settings=_settings)
-    else:
+_rate_limiter: SlidingWindowRateLimiter | FailClosedRateLimiter | None = None
+
+
+def _build_rate_limiter() -> SlidingWindowRateLimiter | FailClosedRateLimiter:
+    """Construct the limiter on first use, never as an import side effect."""
+    try:
+        return SlidingWindowRateLimiter(
+            limit_per_minute=_settings.rate_limit_per_minute,
+            ip_limit_per_minute=getattr(
+                _settings,
+                "ip_rate_limit_per_minute",
+                _settings.rate_limit_per_minute,
+            ),
+            token_limit_per_minute=_settings.token_rate_limit_per_minute,
+            redis_url=_settings.redis_url,
+            enable_redis=_settings.enable_redis_rate_limit,
+            enable_token_limit=_settings.enable_token_rate_limit,
+        )
+    except RateLimiterUnavailable:
+        # Only reachable if an operator enabled Redis but the service is down.
+        # Degrade to a local limiter with a loud warning rather than crashing
+        # module import; production readiness checks catch this configuration.
+        if is_strict_env(_settings):
+            logger.critical(
+                "Redis rate limiter unavailable at startup; failing closed with auto-recovery"
+            )
+            return FailClosedRateLimiter(settings=_settings)
         logger.error("Redis rate limiter unavailable at startup; using in-memory limiter")
-        _rate_limiter = SlidingWindowRateLimiter(
+        return SlidingWindowRateLimiter(
             limit_per_minute=_settings.rate_limit_per_minute,
             ip_limit_per_minute=getattr(
                 _settings, "ip_rate_limit_per_minute", _settings.rate_limit_per_minute
@@ -438,10 +447,19 @@ except RateLimiterUnavailable:
         )
 
 
+def get_rate_limiter() -> SlidingWindowRateLimiter | FailClosedRateLimiter:
+    """Return the process limiter, building it once on first use."""
+    global _rate_limiter
+    if _rate_limiter is None:
+        _rate_limiter = _build_rate_limiter()
+    return _rate_limiter
+
+
 def is_rate_limiter_ready() -> bool:
     """Return whether the configured rate limiter is operational (and attempt recovery)."""
-    if isinstance(_rate_limiter, FailClosedRateLimiter):
-        return _rate_limiter.is_ready()
+    limiter = get_rate_limiter()
+    if isinstance(limiter, FailClosedRateLimiter):
+        return limiter.is_ready()
     return True
 
 _TRUSTED_PROXIES: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = tuple(
@@ -592,16 +610,17 @@ class RequestIDAndMetricsMiddleware:
         try:
             # Preflight and health/metrics endpoints bypass rate limits.
             if request.method != "OPTIONS" and not path.startswith(("/health", "/ready", "/metrics")):
+                rate_limiter = get_rate_limiter()
                 # Cheap unauthenticated IP guard *before* JWT/JWKS parsing. An
                 # attacker cannot force per-request signature/JWKS work unless
                 # the source IP is already within its request budget.
                 ip_key = f"ip:{resolve_client_ip(request)}"
                 try:
-                    if isinstance(_rate_limiter, (SlidingWindowRateLimiter, FailClosedRateLimiter)):
-                        ip_allowed, ip_retry = await _rate_limiter.ais_allowed(ip_key)
+                    if isinstance(rate_limiter, (SlidingWindowRateLimiter, FailClosedRateLimiter)):
+                        ip_allowed, ip_retry = await rate_limiter.ais_allowed(ip_key)
                     else:
                         ip_allowed, ip_retry = await asyncio.to_thread(
-                            _rate_limiter.is_allowed, ip_key
+                            rate_limiter.is_allowed, ip_key
                         )
                 except RateLimiterUnavailable:
                     RATE_LIMIT_REJECTIONS_TOTAL.labels(layer="unavailable").inc()
@@ -632,12 +651,12 @@ class RequestIDAndMetricsMiddleware:
                 if rate_key != ip_key:
                     try:
                         if isinstance(
-                            _rate_limiter, (SlidingWindowRateLimiter, FailClosedRateLimiter)
+                            rate_limiter, (SlidingWindowRateLimiter, FailClosedRateLimiter)
                         ):
-                            allowed, retry_after = await _rate_limiter.ais_allowed(rate_key)
+                            allowed, retry_after = await rate_limiter.ais_allowed(rate_key)
                         else:
                             allowed, retry_after = await asyncio.to_thread(
-                                _rate_limiter.is_allowed, rate_key
+                                rate_limiter.is_allowed, rate_key
                             )
                     except RateLimiterUnavailable:
                         RATE_LIMIT_REJECTIONS_TOTAL.labels(layer="unavailable").inc()
@@ -693,14 +712,14 @@ class RequestIDAndMetricsMiddleware:
                     estimated_tokens += max_output
                     try:
                         if isinstance(
-                            _rate_limiter, (SlidingWindowRateLimiter, FailClosedRateLimiter)
+                            rate_limiter, (SlidingWindowRateLimiter, FailClosedRateLimiter)
                         ):
-                            tok_allowed, tok_retry = await _rate_limiter.ais_token_allowed(
+                            tok_allowed, tok_retry = await rate_limiter.ais_token_allowed(
                                 rate_key, estimated_tokens
                             )
                         else:
                             tok_allowed, tok_retry = await asyncio.to_thread(
-                                _rate_limiter.is_token_allowed, rate_key, estimated_tokens
+                                rate_limiter.is_token_allowed, rate_key, estimated_tokens
                             )
                     except RateLimiterUnavailable:
                         RATE_LIMIT_REJECTIONS_TOTAL.labels(layer="unavailable").inc()
