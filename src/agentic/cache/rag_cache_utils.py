@@ -17,6 +17,7 @@ from src.agentic.cache.rag_cache_support import (
     maybe_redact,
     quantifier_tokens,
     resolve_default_embed_fn,
+    tenant_key_from_entry,
 )
 from src.agentic.core.config import Settings
 
@@ -50,6 +51,11 @@ class RAGCacheUtilsMixin:
     def _maybe_redact(self, text: str) -> str:
         """Delegate citation-safe redaction to the stateless support module."""
         return maybe_redact(self.settings, text)
+
+    @staticmethod
+    def _tenant_key_from_entry(metadata: object, scope: object = None) -> str | None:
+        """Delegate tenant resolution for cache entries to the support module."""
+        return tenant_key_from_entry(metadata, scope)
 
     @staticmethod
     def _quantifier_tokens(text: str) -> tuple[str, ...]:

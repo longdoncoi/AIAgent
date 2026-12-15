@@ -17,8 +17,12 @@ from src.agentic.api.routes.health import router as health_router
 from src.agentic.core.config import get_settings, is_strict_env
 from src.agentic.core.context import REQUEST_ID_VAR
 from src.agentic.core.providers import (
+    register_audit_event_recorder,
     register_chat_job_purger,
+    register_local_agent_graph_provider,
     register_postgres_pool_provider,
+    register_prompt_cache_provider,
+    register_rag_cache_provider,
 )
 from src.agentic.observability.logging import configure_json_logging
 from src.agentic.orchestrator.graph import get_supervisor_graph
@@ -60,6 +64,50 @@ async def _purge_registered_chat_jobs(
 
 
 register_chat_job_purger(_purge_registered_chat_jobs)
+
+
+def _record_registered_audit_event(**kwargs: object) -> str:
+    from src.agentic.safety.audit import record_audit_event
+
+    return record_audit_event(**kwargs)  # type: ignore[arg-type]
+
+
+def _get_registered_rag_cache() -> object:
+    from src.agentic.cache.rag_cache import get_rag_cache
+
+    return get_rag_cache()
+
+
+def _get_registered_prompt_cache() -> object:
+    from src.agentic.cache.prompt_cache import get_prompt_cache
+
+    return get_prompt_cache()
+
+
+def _get_registered_chat_graph() -> object:
+    from src.agentic.agents.chat.graph import get_chat_graph
+
+    return get_chat_graph()
+
+
+def _get_registered_rag_graph() -> object:
+    from src.agentic.agents.rag.graph import get_rag_graph
+
+    return get_rag_graph()
+
+
+def _get_registered_coding_graph() -> object:
+    from src.agentic.agents.coding.graph import get_coding_graph
+
+    return get_coding_graph()
+
+
+register_audit_event_recorder(_record_registered_audit_event)
+register_rag_cache_provider(_get_registered_rag_cache)
+register_prompt_cache_provider(_get_registered_prompt_cache)
+register_local_agent_graph_provider("chat", _get_registered_chat_graph)
+register_local_agent_graph_provider("rag", _get_registered_rag_graph)
+register_local_agent_graph_provider("coding", _get_registered_coding_graph)
 
 
 @asynccontextmanager

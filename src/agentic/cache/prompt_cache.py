@@ -42,6 +42,9 @@ from src.agentic.cache.locking import (
 )
 from src.agentic.cache.redaction import redact_pii
 from src.agentic.core.config import get_settings
+from src.agentic.core.providers import (
+    register_prompt_cache_provider as _register_prompt_cache_provider,
+)
 from src.agentic.core.redaction import redact_credentials
 from src.agentic.observability.metrics import (
     PROMPT_CACHE_HITS_TOTAL,
@@ -496,3 +499,6 @@ def get_prompt_cache() -> PromptCache:
             enable_redis=settings.enable_redis_cache,
         )
     return _prompt_cache_instance
+
+
+_register_prompt_cache_provider(get_prompt_cache)

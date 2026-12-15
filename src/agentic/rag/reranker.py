@@ -26,13 +26,21 @@ from typing import Any, cast
 from llama_index.core.schema import NodeWithScore
 
 from src.agentic.core.config import get_settings
+from src.agentic.core.lexical import lexical_terms
 from src.agentic.observability.metrics import RAG_RERANKER_MODE
 from src.agentic.rag.metrics import RAG_RERANKER_FALLBACK_TOTAL
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_MODEL = "BAAI/bge-reranker-base"
-DEFAULT_MODEL_REVISION = "2cfc18c9415c912f9d8155881c133215df768a70"
+DEFAULT_MODEL = "BAAI/bge-reranker-v2-m3"
+# Pinned commit SHAs guarantee the offline image and runtime load identical
+# weights. Multilingual v2-m3 replaces the English-centric bge-reranker-base
+# default, which ranked Vietnamese two-character words poorly.
+_MODEL_REVISIONS: dict[str, str] = {
+    "BAAI/bge-reranker-base": "2cfc18c9415c912f9d8155881c133215df768a70",
+    "BAAI/bge-reranker-v2-m3": "953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e",
+}
+DEFAULT_MODEL_REVISION = _MODEL_REVISIONS[DEFAULT_MODEL]
 _model_lock = threading.Lock()
 _model_cache: dict[str, Any] = {}
 _heuristic_warned = False
@@ -99,7 +107,12 @@ def _get_cross_encoder(model_name: str) -> Any | None:
             _ensure_python315_dataclasses_compat()
             from sentence_transformers import CrossEncoder
 
-            model: Any = CrossEncoder(model_name, revision=DEFAULT_MODEL_REVISION)
+            revision = _MODEL_REVISIONS.get(model_name)
+            model: object = (
+                CrossEncoder(model_name, revision=revision)
+                if revision is not None
+                else CrossEncoder(model_name)
+            )
             _model_cache[model_name] = model
             _set_reranker_mode("neural")
             logger.info("Loaded neural CrossEncoder model: %s", model_name)
@@ -136,12 +149,16 @@ class CrossEncoderReranker:
 
     def __init__(
         self,
-        model_name: str | None = DEFAULT_MODEL,
+        model_name: str | None = None,
         top_n: int = 3,
         *,
         use_neural: bool = True,
     ) -> None:
-        self.model_name = model_name or DEFAULT_MODEL
+        self.model_name = (
+            model_name
+            or getattr(get_settings(), "rag_reranker_model", None)
+            or DEFAULT_MODEL
+        )
         self.top_n = top_n
         self.use_neural = use_neural
         self.mode = "unknown"
@@ -167,7 +184,7 @@ class CrossEncoderReranker:
 
     def _fallback_score(self, query: str, text: str, base_score: float) -> float:
         """Heuristic TF + position-weighted scoring (BM25-style saturation, no IDF)."""
-        query_terms = [t.lower() for t in query.split() if len(t) > 2]
+        query_terms = lexical_terms(query)
         if not query_terms:
             return base_score
 

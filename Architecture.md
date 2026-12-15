@@ -184,7 +184,7 @@ agentic-platform/
 │   │   ├── retriever.py           # Hybrid search: Qdrant Dense + BM25 Lexical
 │   │   ├── kg.py                  # Quản lý Knowledge Graph Neo4j / NetworkX
 │   │   ├── fusion.py              # Thuật toán Reciprocal Rank Fusion (RRF)
-│   │   ├── reranker.py            # Cross-Encoder (BAAI/bge-reranker-base)
+│   │   ├── reranker.py            # Cross-Encoder (BAAI/bge-reranker-v2-m3, đa ngữ)
 │   │   └── tools.py               # search_policy() bất đồng bộ cho RAGAgent
 │   │
 │   ├── memory/                    # L6 Quản lý Trạng Thái & Bộ Nhớ
@@ -459,8 +459,8 @@ Hệ thống triển khai 3 tầng cache đồng bộ nhằm giảm tải truy v
    - TTL mặc định 3600 giây; tự động giải phóng vùng nhớ theo chính sách LRU khi đạt ngưỡng giới hạn.
 2. **Prompt & Completion Cache (`src/agentic/cache/prompt_cache.py`)**:
    - Kiến trúc Two-Tier: Tier 1 Memory kết hợp Tier 2 Distributed Redis.
-   - Lưu trữ kết quả hoàn thành của các câu hỏi tất định (temperature $\le$ 0.7) dựa trên chuỗi tuần tự hóa (`SHA256(model + temp + messages)`).
-   - Triệt tiêu chi phí suy luận đối với các câu hỏi trùng lặp hoặc các bước ReAct lặp lại giữa các phiên hội thoại.
+   - Lưu trữ kết quả hoàn thành của các câu hỏi tất định (temperature $\le$ 0.7) dựa trên chuỗi tuần tự hóa (`SHA256(alias + temp + messages)`).
+   - Áp dụng cho các call `invoke`/`ainvoke` trả về trọn vẹn một câu trả lời (ví dụ bước tổng hợp finalize). Các vòng ReAct có tool/structured output (planner, reflector, guardrail) truyền thêm invocation kwargs và **bỏ qua** cache để không replay tool-call hoặc JSON schema; streaming đi qua `_stream`/`_astream` nên cũng không dùng cache completion.
 3. **KV-Cache & Prefix Caching Optimizer (`src/agentic/cache/kv_cache.py`)**:
    - Tối ưu hóa bộ nhớ Key-Value của GPU trên vLLM / llama.cpp (Automatic Prefix Caching - APC).
    - **Quy tắc bất biến**: Ghim `SystemMessage` tĩnh lên đầu index 0 (không chứa tham số động như timestamp, UUID).

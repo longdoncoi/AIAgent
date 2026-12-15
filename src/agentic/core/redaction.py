@@ -11,13 +11,22 @@ answers. Phone numbers must either start with an international ``+`` prefix, a
 Vietnamese mobile prefix, or use a separator-based layout.
 """
 
+import math
 import re
+from collections.abc import Callable
 from typing import Final
 
-# Ordered most-specific first so a bearer token is not partially eaten by a
-# generic numeric pattern.
-_BEARER_PATTERN: Final[re.Pattern[str]] = re.compile(
-    r"\b(?:bearer|token)\s+[A-Za-z0-9._\-]{8,}", re.IGNORECASE
+# Bearer/token prefixes are only redacted when the following value actually
+# looks like a credential (JWT, high entropy, or length + characteristic
+# characters). Plain prose such as "token validation" or "bearer
+# authentication" must remain intact.
+_BEARER_OR_TOKEN_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:bearer|token)(?:\s*[:=]\s*|\s+)(?P<secret>[A-Za-z0-9._~+/=\-]{8,})",
+    re.IGNORECASE,
+)
+_JWT_CANDIDATE_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
+    r"\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])"
 )
 _SECRET_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"\bghp_[A-Za-z0-9]{20,}|\bsk-[A-Za-z0-9_\-]{16,}", re.IGNORECASE
@@ -58,6 +67,70 @@ _URL_CREDENTIALS_RE: Final[re.Pattern[str]] = re.compile(
 )
 
 
+def _shannon_entropy(value: str) -> float:
+    if not value:
+        return 0.0
+    counts: dict[str, int] = {}
+    for char in value:
+        counts[char] = counts.get(char, 0) + 1
+    length = len(value)
+    return -sum(
+        (count / length) * math.log2(count / length) for count in counts.values()
+    )
+
+
+def _looks_like_jwt(value: str) -> bool:
+    parts = value.split(".")
+    if len(parts) != 3:
+        return False
+    if any(
+        len(part) < 8 or not re.fullmatch(r"[A-Za-z0-9_-]+", part)
+        for part in parts
+    ):
+        return False
+    return parts[0].startswith("eyJ") or len(parts[1]) >= 16
+
+
+def _looks_like_secret_token(value: str) -> bool:
+    """Distinguish real credentials from ordinary prose after Bearer/token."""
+    if not value:
+        return False
+    if _looks_like_jwt(value):
+        return True
+    if len(value) < 16:
+        return False
+    if value.startswith(("sk-", "ghp_")):
+        return True
+    classes = sum(
+        (
+            any(char.islower() for char in value),
+            any(char.isupper() for char in value),
+            any(char.isdigit() for char in value),
+            any(not char.isalnum() for char in value),
+        )
+    )
+    entropy = _shannon_entropy(value)
+    if classes >= 3 and entropy >= 3.2:
+        return True
+    if classes >= 2 and entropy >= 3.3:
+        return True
+    return classes >= 2 and len(value) >= 20 and entropy >= 3.8
+
+
+def _replace_bearer_candidate(match: re.Match[str]) -> str:
+    secret = match.group("secret")
+    if _looks_like_secret_token(secret):
+        return "[REDACTED_SECRET]"
+    return match.group(0)
+
+
+def _replace_jwt_candidate(match: re.Match[str]) -> str:
+    token = match.group(0)
+    if _looks_like_jwt(token):
+        return "[REDACTED_SECRET]"
+    return token
+
+
 def _luhn_valid(digits: str) -> bool:
     total = 0
     reverse_digits = digits[::-1]
@@ -96,7 +169,8 @@ def _replace_card(match: re.Match[str], full_text: str) -> str:
 
 def mask_pii(text: str) -> str:
     """Mask secrets and common PII without corrupting ordinary numeric data."""
-    redacted = _BEARER_PATTERN.sub("[REDACTED_SECRET]", text)
+    redacted = _BEARER_OR_TOKEN_PATTERN.sub(_replace_bearer_candidate, text)
+    redacted = _JWT_CANDIDATE_PATTERN.sub(_replace_jwt_candidate, redacted)
     redacted = _SECRET_PATTERN.sub("[REDACTED_SECRET]", redacted)
     redacted = _EMAIL_PATTERN.sub("[REDACTED_EMAIL]", redacted)
     redacted = _PHONE_PATTERN.sub("[REDACTED_PHONE]", redacted)
@@ -115,17 +189,28 @@ def pii_match_end(text: str, boundary: int) -> int | None:
     single masked chunk.
     """
     end: int | None = None
-    for pattern in (
-        _BEARER_PATTERN,
-        _SECRET_PATTERN,
-        _EMAIL_PATTERN,
-        _PHONE_PATTERN,
-        _NATIONAL_ID_PATTERN,
-    ):
+
+    def _is_secret_candidate(match: re.Match[str]) -> bool:
+        return _looks_like_secret_token(match.group("secret"))
+
+    def _is_jwt_candidate(match: re.Match[str]) -> bool:
+        return _looks_like_jwt(match.group(0))
+
+    checks: tuple[
+        tuple[re.Pattern[str], Callable[[re.Match[str]], bool] | None], ...
+    ] = (
+        (_BEARER_OR_TOKEN_PATTERN, _is_secret_candidate),
+        (_JWT_CANDIDATE_PATTERN, _is_jwt_candidate),
+        (_SECRET_PATTERN, None),
+        (_EMAIL_PATTERN, None),
+        (_PHONE_PATTERN, None),
+        (_NATIONAL_ID_PATTERN, None),
+    )
+    for pattern, validator in checks:
         for match in pattern.finditer(text):
             if match.start() >= boundary:
                 break
-            if boundary < match.end():
+            if boundary < match.end() and (validator is None or validator(match)):
                 end = match.end() if end is None else max(end, match.end())
                 break
     # Card candidates are only masked after Luhn/issuer/context validation.

@@ -34,7 +34,7 @@ Root: [AGENTS.md](../../AGENTS.md) · Architecture: [Architecture.md](../../Arch
 
 ## 5. Multi-Tier Caching & Concurrency (`src/agentic/cache/`)
 - **RAG Cache (`rag_cache.py`, `redaction.py`)**: L1 LRU + L2 Redis (`redis-cache`, invalidation gen on `redis-state`). Lazy `_active_embed_fn()`; blocks trigram fuzzy matching in `staging`/`production` or `require_embedding_service=True`; checks `_quantifier_tokens` (numbers/dates/versions); shares cache within `tenant_id`/`department`/`user_roles` (downgrades to `private_scope` on `owner_id`-only docs); redacts PII in L1 & L2 while preserving `[CITATIONS]...[/CITATIONS]`. Default TTL `3600s`, bounded by `cache_max_entries`.
-- **Prompt Cache (`prompt_cache.py`)**: L1 + L2 Redis for `temperature <= 0.7` (`SHA256(model + temp + messages)`).
+- **Prompt Cache (`prompt_cache.py`)**: L1 + L2 Redis for `temperature <= 0.7` (`SHA256(alias + temp + messages)`). Used by full-response `invoke`/`ainvoke` calls only; tool/structured-output iterations pass invocation kwargs and bypass it, and token streaming bypasses completion caching.
 - **KV / Prefix Cache (`kv_cache.py`)**: Keep static `SystemMessage` at index 0 (dynamic data in `HumanMessage`); sets `X-Cache-Control: ephemeral` & `anthropic-beta: prompt-caching`.
 - **Networking**: Singleton `httpx.AsyncClient` pool (`max_keepalive_connections=50, max_connections=200, keepalive_expiry=30.0`, graceful `aclose()`); explicit `allowed_origins` (no `*` with `allow_credentials=true` in prod); offload CPU RAG via `asyncio.to_thread()`.
 

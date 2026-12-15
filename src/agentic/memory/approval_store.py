@@ -44,7 +44,7 @@ def save_pending_approval(record: dict[str, Any]) -> None:
             client.set(
                 _key(tenant_id, thread_id),
                 json.dumps(payload, ensure_ascii=False, default=str),
-                ex=max(300, int(settings.chat_async_job_ttl_seconds)),
+                ex=max(300, int(settings.approval_pending_ttl_seconds)),
             )
             return
         except Exception as exc:

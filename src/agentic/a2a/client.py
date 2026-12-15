@@ -11,7 +11,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator
 from functools import lru_cache
-from typing import Any, ClassVar
+from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
@@ -261,24 +261,15 @@ class A2AClient:
             caller="supervisor", target_agent=target_agent, status=status
         ).inc()
 
-    _LOCAL_GRAPH_LOADERS: ClassVar[dict[str, tuple[str, str]]] = {
-        "chat": ("src.agentic.agents.chat.graph", "get_chat_graph"),
-        "rag": ("src.agentic.agents.rag.graph", "get_rag_graph"),
-        "coding": ("src.agentic.agents.coding.graph", "get_coding_graph"),
-    }
-
     def _get_local_graph(self, agent_name: str) -> Any:
         """Lazy-loads sub-agent graph for in-process fallback (synchronous)."""
         norm_name = agent_name.replace("_agent", "")
         if norm_name not in self._local_executors:
-            loader = self._LOCAL_GRAPH_LOADERS.get(norm_name)
-            if loader is not None:
-                import importlib
+            from src.agentic.core.providers import get_registered_local_agent_graph
 
-                module_path, attr_name = loader
-                module = importlib.import_module(module_path)
-                factory = getattr(module, attr_name)
-                self._local_executors[norm_name] = factory()
+            graph = get_registered_local_agent_graph(norm_name)
+            if graph is not None:
+                self._local_executors[norm_name] = graph
         return self._local_executors.get(norm_name)
 
     async def _get_local_graph_async(self, agent_name: str) -> Any:

@@ -134,7 +134,7 @@ class RAGInvalidationManager:
             doomed = [
                 key
                 for key, (_expiry, _result, metadata) in cache._cache.items()
-                if str(metadata.get("tenant_id") or "").strip().lower() == normalized
+                if cache._tenant_key_from_entry(metadata) == normalized
             ]
             for key in doomed:
                 cache._cache.pop(key, None)
@@ -142,7 +142,9 @@ class RAGInvalidationManager:
             semantic_doomed = [
                 idx
                 for idx, entry in enumerate(cache._semantic_entries)
-                if str(entry.get("metadata", {}).get("tenant_id") or "").strip().lower()
+                if cache._tenant_key_from_entry(
+                    entry.get("metadata"), entry.get("scope")
+                )
                 == normalized
             ]
             for idx in reversed(semantic_doomed):
@@ -165,7 +167,13 @@ class RAGInvalidationManager:
                     exact_keys.append(key)
             for idx, entry in enumerate(cache._semantic_entries):
                 entry_metadata = entry.get("metadata", {})
-                if tenant_id and str(entry_metadata.get("tenant_id") or "").strip().lower() != tenant_id:
+                if (
+                    tenant_id
+                    and cache._tenant_key_from_entry(
+                        entry_metadata, entry.get("scope")
+                    )
+                    != tenant_id
+                ):
                     continue
                 if cache._source_matches(
                     norm_source,
@@ -314,7 +322,13 @@ class RAGInvalidationManager:
                 metadata = entry.get("metadata", {})
                 if str(metadata.get("owner_id") or "") != owner_id:
                     continue
-                if normalized_tenant and str(metadata.get("tenant_id") or "").lower() != normalized_tenant:
+                if (
+                    normalized_tenant
+                    and cache._tenant_key_from_entry(
+                        metadata, entry.get("scope")
+                    )
+                    != normalized_tenant
+                ):
                     continue
                 semantic_indexes.append(idx)
         redis_keys: list[object] = []
@@ -409,7 +423,9 @@ class RAGInvalidationManager:
             inv_client.publish(RAG_INVALIDATION_CHANNEL, message)
             # This pod already invalidates its own entries via the caller;
             # recording the generation prevents a redundant self-trigger.
-            cache._invalidation_generation = generation
+            with cache._lock:
+                cache._invalidation_generation = generation
+                cache._generation_state_cache.clear()
             logger.info(
                 "Broadcast RAG invalidation generation=%s doc_id=%s file_path=%s.",
                 generation,
@@ -456,6 +472,30 @@ class RAGInvalidationManager:
                 )
             if not doc_id and not file_path:
                 removed += self._clear_tenant_l1(target_tenant)
+            # Generation state just advanced for this tenant; drop any
+            # semantic entries whose recorded generation is now stale even if
+            # their provenance did not match the source identifiers.
+            required_global, required_tenant = cache._read_generation_state(
+                target_tenant, force=True
+            )
+            with cache._lock:
+                stale_semantic = [
+                    idx
+                    for idx, entry in enumerate(cache._semantic_entries)
+                    if cache._tenant_key_from_entry(
+                        entry.get("metadata"), entry.get("scope")
+                    )
+                    == target_tenant
+                    and (
+                        int(entry.get("tenant_generation", 0) or 0)
+                        < required_tenant
+                        or int(entry.get("global_generation", 0) or 0)
+                        < required_global
+                    )
+                ]
+                for idx in reversed(stale_semantic):
+                    del cache._semantic_entries[idx]
+                removed += len(stale_semantic)
             logger.info(
                 "Applied tenant-scoped remote RAG invalidation generation=%s "
                 "tenant_id=%s doc_id=%s file_path=%s; removed %s entries.",
@@ -536,7 +576,9 @@ class RAGInvalidationManager:
             oldest = int(events[0].get("generation", 0)) if events else generation
             log_covers_gap = bool(advanced) and oldest <= previous + 1
 
-            cache._invalidation_generation = generation
+            with cache._lock:
+                cache._invalidation_generation = generation
+                cache._generation_state_cache.clear()
             if not log_covers_gap:
                 # Either the log is unavailable/empty, or this replica fell
                 # behind the bounded log. Fail safe: invalidate everything

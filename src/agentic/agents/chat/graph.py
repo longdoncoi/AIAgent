@@ -5,6 +5,7 @@ from typing import Any
 
 from src.agentic.agents.base import build_react_graph
 from src.agentic.core.config import get_settings
+from src.agentic.core.providers import register_local_agent_graph_provider
 from src.agentic.llm.gateway import get_llm
 from src.agentic.tools.mcp_client import get_mcp_client_manager
 
@@ -36,3 +37,6 @@ def reset_chat_graph() -> None:
     global _chat_graph_instance
     with _graph_lock:
         _chat_graph_instance = None
+
+
+register_local_agent_graph_provider("chat", lambda: get_chat_graph())

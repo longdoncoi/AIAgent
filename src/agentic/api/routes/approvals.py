@@ -199,6 +199,36 @@ async def resume_hitl_endpoint(
         "turn_id": pending_turn_id or req.decision.turn_id,
     }
 
+    requester_roles_raw = (
+        thread_metadata.get("user_roles")
+        if isinstance(thread_metadata, dict)
+        else None
+    )
+    if requester_roles_raw is None and isinstance(thread_metadata, dict):
+        requester_roles_raw = thread_metadata.get("roles")
+    requester_roles = (
+        tuple(str(r) for r in requester_roles_raw)
+        if isinstance(requester_roles_raw, (list, tuple, set))
+        else ()
+    )
+    requester_client_id = (
+        str(thread_metadata.get("client_id") or "unattributed")
+        if isinstance(thread_metadata, dict)
+        else "unattributed"
+    )
+    requester_department = (
+        str(thread_metadata.get("department") or "public")
+        if isinstance(thread_metadata, dict)
+        else "public"
+    )
+    requester_user: dict[str, object] = {
+        "user_id": owner_id,
+        "tenant_id": tenant_id,
+        "roles": list(requester_roles),
+        "client_id": requester_client_id,
+        "department": requester_department,
+    }
+
     # Only a distributed queue guarantees that a separate worker consumes the
     # job. Local/single-process deployments have no worker pool, so the HTTP
     # handler must execute inline after acquiring the checkpoint lease.
@@ -221,7 +251,7 @@ async def resume_hitl_endpoint(
                 tenant_id=tenant_id,
                 step_id=req.step_id,
                 resume_payload=resume_payload,
-                user=current_user,
+                user=requester_user,
             )
             return ApprovalResponse(
                 thread_id=thread_id,
@@ -256,10 +286,10 @@ async def resume_hitl_endpoint(
             agent_name="supervisor",
             step_id=req.step_id,
             owner_id=owner_id,
-            user_roles=tuple(str(r) for r in (current_user.get("roles") or ())),
+            user_roles=requester_roles,
             tenant_id=tenant_id,
-            client_id=str(current_user.get("client_id") or "unattributed"),
-            department=str(current_user.get("department") or "public"),
+            client_id=requester_client_id,
+            department=requester_department,
         )
     )
     chat_slot: Any | None = None
@@ -284,7 +314,6 @@ async def resume_hitl_endpoint(
 
         # Resume LangGraph by passing Command(resume=...)
         resumed_state = await graph.ainvoke(Command(resume=resume_payload), config=config)
-        await asyncio.to_thread(delete_pending_approval, tenant_id, thread_id)
         action_status: Literal["resumed", "aborted"] = (
             "resumed" if req.decision.approved else "aborted"
         )
@@ -317,6 +346,9 @@ async def resume_hitl_endpoint(
                         iv = getattr(first_interrupts[0], "value", None)
                         if isinstance(iv, dict) and iv.get("step_id") is not None:
                             pending_approval_step = str(iv.get("step_id"))
+
+        if not requires_approval:
+            await asyncio.to_thread(delete_pending_approval, tenant_id, thread_id)
 
         return ApprovalResponse(
             thread_id=thread_id,

@@ -619,7 +619,11 @@ class ChatExecutionQueue(QueueJobMixin):
             )
             return job_id, 0
         roles = user.get("roles")
-        roles_list = list(roles) if isinstance(roles, (list, tuple)) else [str(user.get("role") or "supervisor")]
+        roles_list = (
+            list(roles)
+            if isinstance(roles, (list, tuple))
+            else ([str(user["role"])] if user.get("role") else [])
+        )
         record: dict[str, object] = {
             "job_id": job_id,
             "job_type": "approval_resume",
@@ -631,7 +635,13 @@ class ChatExecutionQueue(QueueJobMixin):
             "resume_payload": resume_payload,
             "approval_dedupe_token": dedupe_token,
             "resume_attempts": 0,
-            "user": {"user_id": str(user.get("user_id") or "supervisor"), "tenant_id": tenant_id, "roles": roles_list},
+            "user": {
+                "user_id": str(user.get("user_id") or owner_id),
+                "tenant_id": tenant_id,
+                "roles": roles_list,
+                "client_id": str(user.get("client_id") or "unattributed"),
+                "department": str(user.get("department") or "public"),
+            },
             "status": "queued",
             "queue_position": waiting_jobs + 1,
             "result": None,

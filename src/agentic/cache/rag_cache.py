@@ -37,7 +37,9 @@ from src.agentic.cache.rag_cache_support import (
     RAG_INVALIDATION_LATEST_KEY,
     RAG_LOCK_PREFIX,
     as_text,
+    attach_result_provenance,
     cache_index_keys,
+    filter_fresh_semantic_entries,
     hash_key,
     is_value_key,
     redact_payload,
@@ -48,6 +50,9 @@ from src.agentic.cache.rag_invalidation import RAGInvalidationManager
 from src.agentic.cache.rag_redis_backend import RAGRedisBackend, RedisClient
 from src.agentic.cache.semantic_index import append_entry, find_best_match, purge_expired
 from src.agentic.core.config import get_settings, is_strict_env
+from src.agentic.core.providers import (
+    register_rag_cache_provider as _register_rag_cache_provider,
+)
 from src.agentic.observability.metrics import (
     RAG_CACHE_HITS_TOTAL,
     RAG_CACHE_MISSES_TOTAL,
@@ -513,6 +518,19 @@ class RAGCache(RAGCacheUtilsMixin):
         with self._lock:
             self._semantic_entries = purge_expired(self._semantic_entries, now)
             entries_snapshot = list(self._semantic_entries)
+        if entries_snapshot:
+            fresh_entries, stale_entry_ids = filter_fresh_semantic_entries(
+                entries_snapshot,
+                lambda tenant: self._read_generation_state(tenant, force=True),
+            )
+            if stale_entry_ids:
+                with self._lock:
+                    self._semantic_entries = [
+                        entry
+                        for entry in self._semantic_entries
+                        if id(entry) not in stale_entry_ids
+                    ]
+            entries_snapshot = fresh_entries
         match = find_best_match(
             entries_snapshot,
             query=query,
@@ -556,12 +574,13 @@ class RAGCache(RAGCacheUtilsMixin):
     ) -> None:
         """Stores query result in both exact match cache and semantic entry list."""
         effective_result = self._maybe_redact(result)
+        effective_metadata = attach_result_provenance(metadata, effective_result)
         self.set(
             query,
             effective_result,
             top_k=top_k,
             ttl=ttl,
-            metadata=metadata,
+            metadata=effective_metadata,
             scope=scope,
             domain=domain,
         )
@@ -575,6 +594,10 @@ class RAGCache(RAGCacheUtilsMixin):
             target_kind = embed_kind or "explicit"
         else:
             target_vec, target_kind = self._get_embedding_with_kind(query)
+        entry_tenant = self._tenant_key_from_entry(effective_metadata, scope)
+        generation_global, generation_tenant = self._read_generation_state(
+            entry_tenant, force=True
+        )
 
         entry = {
             # The semantic index is pod-local but still part of RTBF scope:
@@ -588,8 +611,10 @@ class RAGCache(RAGCacheUtilsMixin):
             "result": effective_result,
             "top_k": top_k,
             "expire_at": expire_at,
-            "metadata": metadata or {},
+            "metadata": effective_metadata,
             "scope": scope,
+            "global_generation": generation_global,
+            "tenant_generation": generation_tenant,
         }
 
         with self._lock:
@@ -898,3 +923,6 @@ def get_rag_cache() -> RAGCache:
             enable_redis=settings.enable_redis_cache,
         )
     return _rag_cache_instance
+
+
+_register_rag_cache_provider(get_rag_cache)

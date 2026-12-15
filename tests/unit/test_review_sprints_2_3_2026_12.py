@@ -301,3 +301,18 @@ def test_architecture_contract_detects_importlib_literal(tmp_path: Path) -> None
     )
     edges = iter_layer_edges(tmp_path)
     assert [(s, t) for s, t, _ in edges] == [("a2a", "agents")]
+
+
+def test_architecture_contract_detects_importlib_variable(tmp_path: Path) -> None:
+    (tmp_path / "a2a").mkdir()
+    (tmp_path / "agents").mkdir()
+    (tmp_path / "a2a" / "sneaky_var.py").write_text(
+        'import importlib\n'
+        'LOADERS = {"rag": "src.agentic.agents.rag.graph"}\n'
+        'def f(name: str):\n'
+        '    mod_path = LOADERS[name]\n'
+        '    return importlib.import_module(mod_path)\n',
+        encoding="utf-8",
+    )
+    edges = iter_layer_edges(tmp_path)
+    assert [(s, t) for s, t, _ in edges] == [("a2a", "agents")]

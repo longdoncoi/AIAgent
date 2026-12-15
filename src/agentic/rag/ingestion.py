@@ -38,12 +38,21 @@ from src.agentic.rag.local_store import (
 from src.agentic.rag.local_store import (
     prune_docstore_nodes as _prune_docstore_nodes,
 )
+from src.agentic.rag.security_metadata import (
+    _store_document_security,
+)
+from src.agentic.rag.security_metadata import (
+    assign_deterministic_node_ids as _assign_deterministic_node_ids,
+)
+from src.agentic.rag.security_metadata import (
+    attach_security_metadata as _attach_security_metadata,
+)
+from src.agentic.rag.security_metadata import (
+    document_source_key as _document_source_key,
+)
 
 logger = logging.getLogger(__name__)
 
-# Dedicated namespace keeps generated IDs stable across processes and ingestion
-# runs. A bare sha256 hex string is NOT a valid Qdrant point ID (uint64/UUID).
-_NODE_ID_NAMESPACE = uuid.UUID("6ba7b810-9dad-11d1-80b4-00c04fd430c8")
 _MANIFEST_NAME = "ingestion_manifest.json"
 # Serializes read-modify-write updates of manifest/docstore state within this
 # process; the OS advisory lock below extends the same guarantee across pods.
@@ -243,61 +252,6 @@ def load_documents_from_dir(
     return docs
 
 
-def _attach_security_metadata(
-    documents: list[Document],
-    tenant_id: str,
-    acl: list[str] | None = None,
-    department: str | None = None,
-    allowed_roles: list[str] | None = None,
-    owner_id: str | None = None,
-) -> None:
-    """Stamp authoritative tenant/ACL/owner metadata onto documents (in place)."""
-    for doc in documents:
-        metadata = dict(getattr(doc, "metadata", {}) or {})
-        doc_tenant = str(metadata.pop("inferred_tenant_id", None) or tenant_id)
-        metadata["tenant_id"] = doc_tenant
-        metadata["acl"] = list(acl) if acl else [doc_tenant]
-        metadata["department"] = str(department or "*").lower()
-        metadata["allowed_roles"] = sorted(set(allowed_roles or ["*"]))
-        if owner_id is not None:
-            metadata["owner_id"] = owner_id
-        doc.metadata = metadata
-
-
-def _assign_deterministic_node_ids(nodes: list[BaseNode], tenant_id: str) -> None:
-    """Assign stable UUIDv5 IDs and rewrite parent/child relationships."""
-    id_map: dict[str, str] = {}
-    for node in nodes:
-        file_key = str(
-            node.metadata.get("file_path") or node.metadata.get("file_name") or ""
-        )
-        node_tenant = str(node.metadata.get("tenant_id") or tenant_id)
-        node_content = " ".join(node.get_content().split())
-        content_digest = hashlib.sha256(node_content.encode("utf-8")).hexdigest()
-        old_id = str(node.id_)
-        new_id = str(
-            uuid.uuid5(
-                _NODE_ID_NAMESPACE,
-                f"{node_tenant}:{file_key}:{content_digest}",
-            )
-        )
-        id_map[old_id] = new_id
-        node.id_ = new_id
-
-    # RelatedNodeInfo.node_id is mutable; repoint every relationship that
-    # referenced an old generated ID so auto-merging still works.
-    for node in nodes:
-        for related_value in node.relationships.values():
-            related_items = (
-                related_value if isinstance(related_value, list) else [related_value]
-            )
-            for related in related_items:
-                related_id = getattr(related, "node_id", None)
-                if related_id is not None and str(related_id) in id_map:
-                    related.node_id = id_map[str(related_id)]
-
-
-
 def deduplicate_leaf_nodes(nodes: list[BaseNode], tenant_id: str) -> list[BaseNode]:
     """Remove duplicate leaf chunks within each node's tenant scope using SHA-256 content hashes."""
     seen_hashes: set[str] = set()
@@ -416,15 +370,6 @@ def _content_hash(
     return hashlib.sha256(f"{scope}\x00{text}".encode()).hexdigest()
 
 
-def _document_source_key(metadata: Any) -> str:
-    """Canonical provenance key shared by vectors, docstore, manifest, and KG."""
-    if not isinstance(metadata, dict):
-        return "unknown"
-    return str(
-        metadata.get("file_path") or metadata.get("file_name") or "unknown"
-    )
-
-
 def _delete_point_ids(vector_store: Any | None, point_ids: list[str]) -> None:
     """Delete stale Qdrant points by ID; no-op when no store is configured."""
     if vector_store is None or not point_ids:
@@ -506,6 +451,7 @@ def _delete_source_locked(
     manifest = _load_manifest(persist_dir)
     sources = manifest.get("sources", {})
     source_hashes = manifest.get("source_hashes", {})
+    document_security = manifest.get("document_security")
     # Historical manifests recorded bare file names while callers pass the
     # full path. Only that direction is aliased: expanding a requested full
     # path to its basename would delete same-named files from sibling dirs.
@@ -526,6 +472,11 @@ def _delete_source_locked(
     for key in removed_sources:
         point_ids.extend(str(pid) for pid in sources.pop(key, []))
         source_hashes.pop(key, None)
+        if isinstance(document_security, dict):
+            document_security.pop(key, None)
+    if isinstance(document_security, dict):
+        for key in [requested, *aliases]:
+            document_security.pop(key, None)
     store = vector_store
     if store is None:
         from src.agentic.rag.retriever import get_qdrant_vector_store
@@ -622,16 +573,6 @@ def _ingest_single_document_locked(
     effective_tenant = _trusted_tenant_id(tenant_id)
     manifest = _load_manifest(persist_dir)
     source_key = str(target)
-    content_hash = _content_hash(
-        text,
-        tenant_id=effective_tenant,
-        owner_id=owner_id,
-        acl=acl,
-        department=department,
-        allowed_roles=allowed_roles,
-    )
-    if manifest.get("source_hashes", {}).get(source_key) == content_hash:
-        return len(manifest.get("sources", {}).get(source_key, []))
     doc = Document(
         text=text,
         metadata={
@@ -641,8 +582,26 @@ def _ingest_single_document_locked(
         },
     )
     _attach_security_metadata(
-        [doc], effective_tenant, acl, department, allowed_roles, owner_id
+        [doc],
+        effective_tenant,
+        acl,
+        department,
+        allowed_roles,
+        owner_id,
+        stored_security=manifest.get("document_security"),
+        stored_precedence=False,
     )
+    content_hash = _content_hash(
+        text,
+        tenant_id=str(doc.metadata.get("tenant_id") or effective_tenant),
+        owner_id=doc.metadata.get("owner_id"),
+        acl=doc.metadata.get("acl"),
+        department=doc.metadata.get("department"),
+        allowed_roles=doc.metadata.get("allowed_roles"),
+    )
+    if manifest.get("source_hashes", {}).get(source_key) == content_hash:
+        return len(manifest.get("sources", {}).get(source_key, []))
+    _store_document_security(manifest, doc.metadata)
 
     node_parser = HierarchicalNodeParser.from_defaults(chunk_sizes=[1024, 256], chunk_overlap=32)
     nodes = node_parser.get_nodes_from_documents([doc])
@@ -827,8 +786,15 @@ def _ingest_documents_locked(
         )
         documents = [sample_doc]
 
+    manifest = _load_manifest(persist_dir)
     _attach_security_metadata(
-        documents, effective_tenant, acl, department, allowed_roles, owner_id
+        documents,
+        effective_tenant,
+        acl,
+        department,
+        allowed_roles,
+        owner_id,
+        stored_security=manifest.get("document_security"),
     )
 
     # Hierarchical Node Parser: 1024 parent chunk, 256 child chunk
@@ -865,7 +831,6 @@ def _ingest_documents_locked(
 
     # Delete stale vectors for every source being re-ingested. New IDs replace
     # the manifest entry; IDs that disappeared from the source are removed.
-    manifest = _load_manifest(persist_dir)
     sources = manifest.setdefault("sources", {})
     source_hashes = manifest.setdefault("source_hashes", {})
     new_ids_by_source: dict[str, set[str]] = {}
@@ -874,13 +839,15 @@ def _ingest_documents_locked(
         new_ids_by_source.setdefault(source_key, set()).add(str(node.id_))
     for document in documents:
         source_key = _document_source_key(document.metadata)
+        doc_metadata = document.metadata
+        _store_document_security(manifest, doc_metadata)
         source_hashes[source_key] = _content_hash(
             document.text,
-            tenant_id=effective_tenant,
-            owner_id=owner_id,
-            acl=acl,
-            department=department,
-            allowed_roles=allowed_roles,
+            tenant_id=str(doc_metadata.get("tenant_id") or effective_tenant),
+            owner_id=doc_metadata.get("owner_id"),
+            acl=doc_metadata.get("acl"),
+            department=doc_metadata.get("department"),
+            allowed_roles=doc_metadata.get("allowed_roles"),
         )
 
     stale_ids: list[str] = []
@@ -906,6 +873,9 @@ def _ingest_documents_locked(
         removed_sources.append(source_key)
         stale_ids.extend(str(pid) for pid in sources.pop(source_key, []))
         source_hashes.pop(source_key, None)
+        stored_security = manifest.get("document_security")
+        if isinstance(stored_security, dict):
+            stored_security.pop(source_key, None)
     if removed_sources:
         try:
             from src.agentic.rag.kg import get_knowledge_graph_store

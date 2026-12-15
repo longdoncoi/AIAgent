@@ -445,17 +445,11 @@ async def planner_node(state: AgentState) -> dict[str, Any]:
             plan = _to_execution_plan(planner_plan)
             if plan is not None and plan.steps:
                 _apply_risk_policy(plan)
-                if active_reflection_notes and state.plan and state.plan.steps:
-                    completed_by_sig = {
-                        (s.agent, s.input_query.strip()): s
-                        for s in state.plan.steps
-                        if s.status == "completed" and s.output
-                    }
-                    for new_step in plan.steps:
-                        prev = completed_by_sig.get((new_step.agent, new_step.input_query.strip()))
-                        if prev is not None and not new_step.depends_on:
-                            new_step.status = "completed"
-                            new_step.output = prev.output
+                # A replan happens because the reflector judged the previous
+                # outputs insufficient. Reusing those exact outputs for a step
+                # with the same (agent, input_query) made the replan a no-op:
+                # the rejected answer was returned unchanged. Keep replanned
+                # steps pending so they actually execute again.
                 return _with_turn_state(
                     {
                         "plan": plan,
@@ -469,7 +463,7 @@ async def planner_node(state: AgentState) -> dict[str, Any]:
             logger.error(f"Structured planning failed ({e}). Using heuristic planner fallback.")
 
         fallback_plan = _heuristic_planner(user_query)
-        if state.plan and state.plan.steps:
+        if state.plan and state.plan.steps and not state.reflection_notes:
             completed_by_sig = {
                 (s.agent, s.input_query.strip()): s
                 for s in state.plan.steps

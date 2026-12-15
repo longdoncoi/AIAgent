@@ -163,6 +163,12 @@ class Settings(BaseSettings):
     approval_resume_retry_base_seconds: float = Field(default=2.0, gt=0.0, le=60.0)
     chat_queue_heartbeat_interval_seconds: float = Field(default=2.0, ge=0.1, le=30.0)
     chat_async_job_ttl_seconds: int = Field(default=3600, ge=60, le=86400 * 7)
+    # Pending HITL approvals must outlive the checkpoint TTL. Reusing the
+    # one-hour async-job TTL erased the reviewer's queue while the paused graph
+    # (7-day checkpoint) was still resumable.
+    approval_pending_ttl_seconds: int = Field(
+        default=86400 * 7, ge=300, le=86400 * 30
+    )
     chat_async_worker_concurrency: int = Field(default=20, ge=1, le=500)
     pg_checkpointer_pool_max_size: int = Field(default=50, ge=2, le=500)
     # Harnesses that create a checkpointer per test need a client bound to the
@@ -283,6 +289,10 @@ class Settings(BaseSettings):
     # Embedding service is a required dependency in production.
     require_embedding_service: bool = False
     require_neural_reranker: bool = False
+    # Multilingual cross-encoder: bge-reranker-base is English-centric and
+    # scored Vietnamese short words poorly. Operators can pin a comparable
+    # model, but the default must be multilingual.
+    rag_reranker_model: str = "BAAI/bge-reranker-v2-m3"
     rag_default_tenant_id: str = "public"
     rag_include_public_corpus: bool = False
     allow_sample_rag_data: bool = False

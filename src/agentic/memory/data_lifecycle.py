@@ -34,7 +34,6 @@ from src.agentic.memory.rtbf_keys import (
 )
 from src.agentic.memory.short_term import get_postgres_pool
 from src.agentic.memory.thread_registry import get_thread_registry
-from src.agentic.safety.audit import record_audit_event
 
 logger = logging.getLogger(__name__)
 _AUDIT_LOGGER = logging.getLogger("agentic.audit.data_lifecycle")
@@ -89,7 +88,9 @@ _DELETE_STALE_SQL: dict[str, str] = {
         ")"
     ),
 }
-_IDENTIFIER = re.compile(r"^[A-Za-z0-9_.:@\-]{1,255}$")
+# Keep RTBF identifier validation aligned with the auth layer: federated
+# subjects such as ``auth0|123`` contain ``|`` and must remain erasable.
+_IDENTIFIER = re.compile(r"^[A-Za-z0-9_.:@\-|]{1,255}$")
 class PurgePermissionError(PermissionError):
     """Raised when the requested thread is owned by a different principal."""
 class PurgeBackendUnavailable(RuntimeError):
@@ -681,11 +682,13 @@ async def _purge_long_term_and_auxiliary(
         logger.warning("RAG cache purge was best-effort and failed: %s", exc)
 
     try:
-        from src.agentic.cache.prompt_cache import get_prompt_cache
+        from src.agentic.core.providers import get_registered_prompt_cache
 
-        await asyncio.to_thread(
-            get_prompt_cache().clear, tenant_id=tenant_id, owner_id=user_id
-        )
+        prompt_cache = get_registered_prompt_cache()
+        if prompt_cache is not None:
+            await asyncio.to_thread(
+                prompt_cache.clear, tenant_id=tenant_id, owner_id=user_id
+            )
     except Exception as exc:
         logger.debug("Prompt cache purge was best-effort and failed: %s", exc)
 
@@ -941,11 +944,18 @@ async def purge_user_data(
     return report
 
 
-def get_rag_cache() -> Any:
-    """Late import wrapper so the cache module can evolve independently."""
-    from src.agentic.cache.rag_cache import get_rag_cache as _get_rag_cache
+def record_audit_event(**kwargs: object) -> str:
+    """Invoke the registered safety audit recorder without a memory -> safety edge."""
+    from src.agentic.core.providers import record_registered_audit_event
 
-    return _get_rag_cache()
+    return record_registered_audit_event(**kwargs)
+
+
+def get_rag_cache() -> Any:
+    """Late provider wrapper so the cache module can evolve independently."""
+    from src.agentic.core.providers import get_registered_rag_cache
+
+    return get_registered_rag_cache()
 
 
 def cost_tags_from_context() -> dict[str, str]:

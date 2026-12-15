@@ -9,11 +9,14 @@ cache.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import math
 import re
+from collections.abc import Callable, Mapping
 from typing import Any
 
+from src.agentic.cache.semantic_index import Entry
 from src.agentic.core.config import Settings
 from src.agentic.core.redaction import redact_pii
 
@@ -53,6 +56,155 @@ def is_value_key(key: Any) -> bool:
         and "invalidation:" not in text
         and not text.startswith(RAG_CACHE_INDEX_PREFIX)
     )
+
+
+def _merge_provenance_values(
+    metadata: dict[str, object], field: str, values: list[str]
+) -> None:
+    cleaned: list[str] = []
+    for value in values:
+        text = str(value or "").strip()
+        if text and text not in cleaned:
+            cleaned.append(text)
+    if not cleaned:
+        return
+    existing = metadata.get(field)
+    merged: list[str] = []
+    if isinstance(existing, (list, tuple, set)):
+        for item in existing:
+            text = str(item or "").strip()
+            if text and text not in merged:
+                merged.append(text)
+    elif existing is not None:
+        text = str(existing).strip()
+        if text:
+            merged.append(text)
+    for text in cleaned:
+        if text not in merged:
+            merged.append(text)
+    metadata[field] = merged[0] if len(merged) == 1 else merged
+
+
+def merge_provenance_fields(
+    metadata: Mapping[str, object] | None,
+    *,
+    sources: list[str] | tuple[str, ...] | set[str] = (),
+    doc_ids: list[str] | tuple[str, ...] | set[str] = (),
+    file_paths: list[str] | tuple[str, ...] | set[str] = (),
+) -> dict[str, object]:
+    """Merge authoritative source/doc/file provenance into cache metadata."""
+    effective = dict(metadata or {})
+    _merge_provenance_values(effective, "source", list(sources))
+    _merge_provenance_values(effective, "doc_id", list(doc_ids))
+    _merge_provenance_values(effective, "file_path", list(file_paths))
+    return effective
+
+
+def attach_result_provenance(
+    metadata: Mapping[str, object] | None, result: str
+) -> dict[str, object]:
+    """Record citation provenance on semantic cache entries.
+
+    Search results carry a ``[CITATIONS]`` JSON block with the source
+    documents that produced the answer. Persisting those identifiers in the
+    entry metadata lets selective invalidation match semantic entries the
+    same way it matches exact cache entries.
+    """
+    effective = dict(metadata or {})
+    sources: list[str] = []
+    doc_ids: list[str] = []
+    file_paths: list[str] = []
+
+    def _collect(field: str, target: list[str]) -> None:
+        raw = effective.get(field)
+        values = raw if isinstance(raw, (list, tuple, set)) else (raw,)
+        for item in values:
+            value = str(item or "").strip()
+            if value:
+                target.append(value)
+
+    # Normalize common caller-supplied aliases even when the result carries
+    # no citation block.
+    for field in ("source", "file_name", "file_path"):
+        _collect(field, sources)
+    for field in ("file_path", "source", "file_name"):
+        _collect(field, file_paths)
+    for field in ("doc_id", "document_id"):
+        _collect(field, doc_ids)
+
+    if (
+        isinstance(result, str)
+        and "[CITATIONS]" in result
+        and "[/CITATIONS]" in result
+    ):
+        block = result.split("[CITATIONS]", 1)[1].split("[/CITATIONS]", 1)[0].strip()
+        try:
+            parsed = json.loads(block)
+        except (TypeError, ValueError):
+            parsed = None
+        citations = parsed.get("citations") if isinstance(parsed, dict) else None
+        if isinstance(citations, list):
+            for citation in citations:
+                if not isinstance(citation, dict):
+                    continue
+                for key in ("source", "file_name", "file_path"):
+                    value = str(citation.get(key) or "").strip()
+                    if value:
+                        sources.append(value)
+                        file_paths.append(value)
+                for key in ("doc_id", "document_id"):
+                    value = str(citation.get(key) or "").strip()
+                    if value:
+                        doc_ids.append(value)
+    return merge_provenance_fields(
+        effective,
+        sources=sources,
+        doc_ids=doc_ids,
+        file_paths=file_paths,
+    )
+
+
+def tenant_key_from_entry(metadata: object, scope: object = None) -> str | None:
+    """Resolve the normalized tenant embedded in entry metadata or scope."""
+    tenant_raw = metadata.get("tenant_id") if isinstance(metadata, dict) else None
+    if not tenant_raw and isinstance(scope, dict):
+        tenant_raw = scope.get("tenant_id")
+    if not tenant_raw and isinstance(scope, str) and scope.strip().startswith("{"):
+        try:
+            parsed_scope = json.loads(scope)
+        except (TypeError, ValueError):
+            parsed_scope = {}
+        if isinstance(parsed_scope, dict):
+            tenant_raw = parsed_scope.get("tenant_id")
+    tenant_key = str(tenant_raw or "").strip().lower()
+    return tenant_key or None
+
+
+def filter_fresh_semantic_entries(
+    entries: list[Entry],
+    read_state: Callable[[str | None], tuple[int, int]],
+) -> tuple[list[Entry], set[int]]:
+    """Partition entries into generation-fresh and stale sets.
+
+    Semantic entries must obey the same invalidation fence as exact-match
+    values. Entries written before a tenant/global generation bump are stale
+    even when their provenance does not match the changed source identifier.
+    """
+    states: dict[str | None, tuple[int, int]] = {}
+    fresh: list[Entry] = []
+    stale_ids: set[int] = set()
+    for entry in entries:
+        tenant_key = tenant_key_from_entry(entry.get("metadata"), entry.get("scope"))
+        if tenant_key not in states:
+            states[tenant_key] = read_state(tenant_key)
+        required_global, required_tenant = states[tenant_key]
+        written_global = int(entry.get("global_generation", 0) or 0)
+        written_tenant = int(entry.get("tenant_generation", 0) or 0)
+        if written_global >= required_global and written_tenant >= required_tenant:
+            fresh.append(entry)
+        else:
+            stale_ids.add(id(entry))
+    return fresh, stale_ids
 
 
 def cache_index_keys(metadata: Any) -> tuple[str, ...]:

@@ -8,6 +8,7 @@ from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, Field
 
 from src.agentic.cache.rag_cache import get_rag_cache
+from src.agentic.cache.rag_cache_support import merge_provenance_fields
 from src.agentic.core.config import get_settings, is_strict_env
 from src.agentic.core.execution_context import get_tool_execution_context
 from src.agentic.core.providers import (
@@ -63,6 +64,37 @@ def _cache_scope_metadata() -> dict[str, Any]:
     if owner_id and owner_id != "anonymous_user":
         metadata["owner_id"] = owner_id
     return metadata
+
+
+def _record_cache_provenance(metadata: dict[str, object], items: list[object]) -> None:
+    """Attach retrieved document provenance to cache metadata for invalidation."""
+    sources: list[str] = []
+    doc_ids: list[str] = []
+    file_paths: list[str] = []
+    for item in items:
+        if isinstance(item, tuple) and item:
+            item = item[0]
+        node = getattr(item, "node", item)
+        node_metadata = getattr(node, "metadata", {}) or {}
+        if not isinstance(node_metadata, dict):
+            continue
+        for key in ("source", "file_name", "file_path"):
+            value = str(node_metadata.get(key) or "").strip()
+            if value:
+                sources.append(value)
+                file_paths.append(value)
+        for key in ("doc_id", "document_id"):
+            value = str(node_metadata.get(key) or "").strip()
+            if value:
+                doc_ids.append(value)
+    merged = merge_provenance_fields(
+        metadata,
+        sources=sources,
+        doc_ids=doc_ids,
+        file_paths=file_paths,
+    )
+    metadata.clear()
+    metadata.update(merged)
 
 
 def _build_effective_filters(filters: dict[str, Any] | None) -> dict[str, Any]:
@@ -344,6 +376,7 @@ def search_policy(
     private_scope = json.dumps(effective_filters, sort_keys=True, ensure_ascii=False, default=str)
 
     used_private_acl = False
+    cache_metadata = _cache_scope_metadata()
 
     def _do_retrieve() -> str:
         nonlocal used_private_acl
@@ -358,6 +391,7 @@ def search_policy(
         if early is not None:
             return early
         reranked = reranker.rerank(query, raw_nodes)
+        _record_cache_provenance(cache_metadata, list(reranked))
         formatted, is_private = _prepare_reranked_results(
             query, raw_nodes, reranked, reranker.mode, shared_filters, owner_id
         )
@@ -391,7 +425,7 @@ def search_policy(
         domain=str(domain),
         scope=shared_scope,
         cache_scope_fn=_select_write_scope,
-        metadata=_cache_scope_metadata(),
+        metadata=cache_metadata,
     )
     return computed
 
@@ -426,6 +460,7 @@ async def asearch_policy(
         )
 
     used_private_acl = False
+    cache_metadata = _cache_scope_metadata()
 
     async def _do_aretrieve() -> str:
         nonlocal used_private_acl
@@ -438,6 +473,7 @@ async def asearch_policy(
         if early is not None:
             return early
         reranked = await asyncio.to_thread(reranker.rerank, query, raw_nodes)
+        _record_cache_provenance(cache_metadata, list(reranked))
         formatted, is_private = _prepare_reranked_results(
             query, raw_nodes, reranked, reranker.mode, shared_filters, owner_id
         )
@@ -465,7 +501,7 @@ async def asearch_policy(
             domain=str(domain),
             scope=shared_scope,
             cache_scope_fn=_select_write_scope,
-            metadata=_cache_scope_metadata(),
+            metadata=cache_metadata,
         )
     )
 

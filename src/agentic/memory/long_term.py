@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 
 from src.agentic.core.config import get_settings, is_strict_env
 from src.agentic.core.execution_context import get_tool_execution_context
+from src.agentic.core.lexical import lexical_terms
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +43,7 @@ class LongTermStore:
         self.db_path = self.storage_dir / "long_term_store.db"
         self.legacy_json = self.storage_dir / "long_term_store.json"
         self._lock = threading.Lock()
+        self._sqlite_initialized = False
         self.is_postgres = False
         self._pg_conn_str = self.settings.postgres_uri
 
@@ -131,6 +133,14 @@ class LongTermStore:
             raise RuntimeError(
                 f"PostgreSQL {operation} failed{context} in production; refusing node-local SQLite fallback."
             ) from exc
+        self._ensure_sqlite_ready()
+
+    def _ensure_sqlite_ready(self) -> None:
+        """Lazily initialize SQLite storage when a dev Postgres operation falls back."""
+        if self._sqlite_initialized:
+            return
+        self.storage_dir.mkdir(parents=True, exist_ok=True)
+        self._init_sqlite()
 
     @contextmanager
     def _get_sqlite_connection(self) -> Generator[sqlite3.Connection, None, None]:
@@ -162,6 +172,7 @@ class LongTermStore:
                     "CREATE INDEX IF NOT EXISTS idx_mem_category ON long_term_memories(category)"
                 )
                 conn.commit()
+            self._sqlite_initialized = True
 
             if self.legacy_json.exists():
                 try:
@@ -444,11 +455,7 @@ class LongTermStore:
             )
             rows = cursor.fetchall()
 
-        terms = {
-            term
-            for term in re.findall(r"\w+", query.casefold())
-            if len(term) >= 3
-        }
+        terms = set(lexical_terms(query))
         ranked_rows = sorted(
             rows,
             key=lambda row: sum(str(row["content"]).casefold().count(term) for term in terms),
@@ -619,7 +626,11 @@ class LongTermStore:
             return deleted
 
 
-_USER_ID_RE = re.compile(r"^[A-Za-z0-9_.:@\-]{1,255}$")
+# Auth0-style subjects (``auth0|123``, ``google-oauth2|123``) are valid
+# principals. Excluding ``|`` made LTM writes fail and RTBF return 400 for
+# every federated user. The character set is still restricted to safe
+# identifier characters (no path separators, whitespace, or SQL metacharacters).
+_USER_ID_RE = re.compile(r"^[A-Za-z0-9_.:@\-|]{1,255}$")
 
 
 def _validate_user_id(user_id: str) -> None:

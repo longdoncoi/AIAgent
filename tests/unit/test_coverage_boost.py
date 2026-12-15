@@ -1179,7 +1179,10 @@ def test_guardrails_cccd_credit_card_and_streaming():
     assert "001098012345" not in full_filtered
 
     # 5. Critical pattern inspection
-    is_safe, alert = sog.inspect_stream_safety("rm -rf /")
+    is_safe_prose, alert_prose = sog.inspect_stream_safety("Explain what rm -rf / does.")
+    assert is_safe_prose is True
+    assert alert_prose is None
+    is_safe, alert = sog.inspect_stream_safety("<secret_leak>")
     assert is_safe is False
     assert alert is not None
 

@@ -5,6 +5,7 @@ from typing import Any
 
 from src.agentic.agents.base import build_react_graph
 from src.agentic.core.config import get_settings
+from src.agentic.core.providers import register_local_agent_graph_provider
 from src.agentic.llm.gateway import get_llm
 from src.agentic.rag.tools import get_rag_tool
 
@@ -36,3 +37,6 @@ def reset_rag_graph() -> None:
     global _rag_graph_instance
     with _graph_lock:
         _rag_graph_instance = None
+
+
+register_local_agent_graph_provider("rag", lambda: get_rag_graph())

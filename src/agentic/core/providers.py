@@ -11,6 +11,10 @@ _citation_preserver: Callable[[str, list[str]], str] | None = None
 _mcp_manager_provider: Callable[[], typing.Any] | None = None
 _chat_job_purger: Callable[[str, str | None, bool], Awaitable[int]] | None = None
 _embedding_provider: Callable[[], str | None] | None = None
+_local_agent_graph_providers: dict[str, Callable[[], typing.Any]] = {}
+_audit_event_recorder: Callable[..., str] | None = None
+_rag_cache_provider: Callable[[], typing.Any] | None = None
+_prompt_cache_provider: Callable[[], typing.Any] | None = None
 
 
 def register_postgres_pool_provider(provider: Callable[[], typing.Any]) -> None:
@@ -97,3 +101,58 @@ def get_registered_embedding_provider() -> str | None:
     if _embedding_provider is None:
         return None
     return _embedding_provider()
+
+
+def register_local_agent_graph_provider(
+    agent_name: str,
+    provider: Callable[[], typing.Any],
+) -> None:
+    """Register an in-process agent graph factory without an a2a -> agents edge."""
+    _local_agent_graph_providers[agent_name] = provider
+
+
+def get_registered_local_agent_graph(agent_name: str) -> typing.Any | None:
+    """Invoke and return the registered local agent graph, or None if unregistered."""
+    provider = _local_agent_graph_providers.get(agent_name)
+    if provider is None:
+        return None
+    return provider()
+
+
+def register_audit_event_recorder(recorder: Callable[..., str]) -> None:
+    """Register the safety audit recorder without a memory -> safety edge."""
+    global _audit_event_recorder
+    _audit_event_recorder = recorder
+
+
+def record_registered_audit_event(**kwargs: typing.Any) -> str:
+    """Record an audit event via the registered safety recorder, or return ''."""
+    if _audit_event_recorder is None:
+        return ""
+    return _audit_event_recorder(**kwargs)
+
+
+def register_rag_cache_provider(provider: Callable[[], typing.Any]) -> None:
+    """Register the RAG cache getter without a memory -> cache edge."""
+    global _rag_cache_provider
+    _rag_cache_provider = provider
+
+
+def get_registered_rag_cache() -> typing.Any | None:
+    """Return the registered RAG cache instance, or None if unregistered."""
+    if _rag_cache_provider is None:
+        return None
+    return _rag_cache_provider()
+
+
+def register_prompt_cache_provider(provider: Callable[[], typing.Any]) -> None:
+    """Register the prompt cache getter without a memory -> cache edge."""
+    global _prompt_cache_provider
+    _prompt_cache_provider = provider
+
+
+def get_registered_prompt_cache() -> typing.Any | None:
+    """Return the registered prompt cache instance, or None if unregistered."""
+    if _prompt_cache_provider is None:
+        return None
+    return _prompt_cache_provider()

@@ -18,6 +18,9 @@ from typing import Any
 from src.agentic.core.config import Settings, get_settings, is_strict_env
 from src.agentic.core.context import get_request_id
 from src.agentic.core.crypto import derive_hmac_subkey
+from src.agentic.core.providers import (
+    register_audit_event_recorder as _register_audit_event_recorder,
+)
 from src.agentic.observability.metrics import OBSERVABILITY_ERRORS_TOTAL
 
 logger = logging.getLogger(__name__)
@@ -525,3 +528,6 @@ def record_audit_event(
             OBSERVABILITY_ERRORS_TOTAL.labels(component="audit_log").inc()
             logger.warning("Failed to persist local SQLite audit record '%s': %s", event_id, exc)
     return event_id
+
+
+_register_audit_event_recorder(record_audit_event)

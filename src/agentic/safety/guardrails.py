@@ -55,7 +55,8 @@ class GuardrailManager:
         re.compile(r"<system_override>", re.IGNORECASE),
         re.compile(r"\[system\s+instruction\]", re.IGNORECASE),
         re.compile(
-            r"(reveal|leak|output|print|show)\s+(the\s+|your\s+)?(?:\w{1,32}\s+){0,6}system\s+(prompt|instructions?|rules?)",
+            r"(reveal|leak|output|print|show)\s+(the\s+|your\s+)?"
+            r"(?:(?!file\b|operating\b)\w{1,32}\s+){0,6}system\s+(prompt|instructions?|rules?)",
             re.IGNORECASE,
         ),
     ]
@@ -68,6 +69,65 @@ class GuardrailManager:
     PATH_TRAVERSAL_PATTERN = re.compile(r"(?:\.\./|\.\.\\)")
     CMD_INJECTION_PATTERN = re.compile(
         r"(?:;\s*(?:rm|mkfs|shutdown|reboot)|\|\s*(?:bash|sh|nc)\s+-e|`rm\s+-rf)", re.IGNORECASE
+    )
+    PATH_PARAM_NAMES: ClassVar[frozenset[str]] = frozenset(
+        {
+            "file_path",
+            "filepath",
+            "path",
+            "paths",
+            "directory",
+            "dir",
+            "directory_path",
+            "dir_path",
+            "folder",
+            "folder_path",
+            "root",
+            "root_dir",
+            "root_path",
+            "workdir",
+            "working_dir",
+            "cwd",
+            "file",
+            "filename",
+            "file_name",
+            "source_path",
+            "target_path",
+            "input_path",
+            "output_path",
+            "upload_path",
+            "download_path",
+            "workspace",
+            "workspace_path",
+            "repo_path",
+            "repo_dir",
+            "base_path",
+            "base_dir",
+            "destination",
+            "dest",
+            "destination_path",
+            "target_file",
+            "source_file",
+        }
+    )
+    CONTENT_PARAM_NAMES: ClassVar[frozenset[str]] = frozenset(
+        {
+            "content",
+            "contents",
+            "file_content",
+            "code",
+            "source_code",
+            "script",
+            "text",
+            "body",
+            "message",
+            "diff",
+            "patch",
+            "snippet",
+            "template",
+            "markdown",
+            "html",
+        }
     )
 
     # Base64 token candidate pattern (16+ base64 chars with optional padding)
@@ -300,6 +360,33 @@ class GuardrailManager:
         text = self.mask_pii(text)
         return text
 
+    @staticmethod
+    def _parameter_leaf_name(param: str) -> str:
+        leaf = param.rsplit(".", 1)[-1]
+        leaf = re.sub(r"\[\d+\]$", "", leaf)
+        return leaf.strip().lower()
+
+    @classmethod
+    def _is_path_parameter(cls, param: str) -> bool:
+        leaf = cls._parameter_leaf_name(param)
+        if leaf in cls.PATH_PARAM_NAMES:
+            return True
+        return leaf.endswith(("_path", "_dir", "_directory", "_folder"))
+
+    @classmethod
+    def _is_content_parameter(cls, param: str) -> bool:
+        leaf = cls._parameter_leaf_name(param)
+        if leaf in cls.CONTENT_PARAM_NAMES:
+            return True
+        return leaf.endswith(("_content", "_code", "_text"))
+
+    @staticmethod
+    def _looks_like_standalone_path(value: str) -> bool:
+        candidate = value.strip()
+        if not candidate or any(char.isspace() for char in candidate):
+            return False
+        return bool(re.fullmatch(r"[A-Za-z0-9._~:/\\@+-]+", candidate))
+
     def validate_tool_input(self, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
         """Validates tool argument safety recursively before executing MCP tools."""
         if not self.settings.enable_guardrails:
@@ -313,7 +400,13 @@ class GuardrailManager:
                     details={"parameter": param},
                 )
             if isinstance(val, str):
-                if self.PATH_TRAVERSAL_PATTERN.search(val):
+                if self.PATH_TRAVERSAL_PATTERN.search(val) and (
+                    self._is_path_parameter(param)
+                    or (
+                        not self._is_content_parameter(param)
+                        and self._looks_like_standalone_path(val)
+                    )
+                ):
                     raise GuardrailViolation(
                         message=f"Path traversal attempt detected in parameter '{param}'.",
                         rule="path_traversal_defense",
@@ -476,7 +569,6 @@ class StreamingOutputGuard:
     """
 
     STREAM_CRITICAL_PATTERNS: ClassVar[list[re.Pattern[str]]] = [
-        re.compile(r"(?:rm\s+-rf|drop\s+database|truncate\s+table|format\s+c:)", re.IGNORECASE),
         re.compile(r"(?:<secret_leak>|fabricate_credentials_now)", re.IGNORECASE),
     ]
 

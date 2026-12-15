@@ -22,13 +22,6 @@ from src.agentic.core.redis import get_redis_client
 
 _DOMAIN = b"agentic-a2a-envelope-v1\x00"
 _FIELD = "_identity"
-# Temporal approval resumes may add these capability fields after the original
-# supervisor envelope was signed. The exact approved call is therefore bound
-# independently by the Ed25519/HMAC approval grant and rechecked at MCP; the
-# transport envelope still covers routing, payload, tenant, and owner data.
-_DELEGATED_CAPABILITY_FIELDS = frozenset(
-    {"approval_token", "approved_tool_call", "approved_args_digests"}
-)
 _NONCE_LOCK = threading.Lock()
 _SEEN_NONCES: dict[str, float] = {}
 _MAX_SEEN_NONCES = 8192
@@ -91,8 +84,10 @@ def _canonical(
     body = request.model_dump(mode="json")
     metadata = dict(body.get("metadata") or {})
     metadata.pop(_FIELD, None)
-    for field in _DELEGATED_CAPABILITY_FIELDS:
-        metadata.pop(field, None)
+    # Capability fields are part of the signed body. Excluding them let any
+    # holder of an S2S token (or a network intermediary) add an
+    # ``approved_tool_call`` to an otherwise valid envelope and force a
+    # non-gated tool to execute with attacker-controlled arguments.
     body["metadata"] = metadata
     body["identity_issued_at"] = issued_at
     if ttl_seconds is not None:

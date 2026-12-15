@@ -90,7 +90,7 @@ def test_offline_migration_inspector_fallbacks() -> None:
 def test_dockerfile_agent_bakes_cross_encoder_offline() -> None:
     text = (ROOT / "deploy" / "docker" / "Dockerfile.agent").read_text(encoding="utf-8")
     assert "/opt/hf-cache" in text
-    assert "CrossEncoder('BAAI/bge-reranker-base', revision=" in text
+    assert "CrossEncoder('BAAI/bge-reranker-v2-m3', revision=" in text
     assert "COPY --from=builder --chown=65532:65532 /opt/hf-cache /opt/hf-cache" in text
     assert 'ENV HF_HOME="/opt/hf-cache"' in text
     assert 'ENV HF_HUB_OFFLINE="1"' in text

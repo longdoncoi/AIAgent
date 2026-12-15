@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from datetime import timedelta
 from typing import Any
 
@@ -12,6 +13,29 @@ from temporalio.exceptions import ActivityError, ApplicationError
 
 with workflow.unsafe.imports_passed_through():
     from src.agentic.a2a.client import get_a2a_client
+    from src.agentic.core.config import get_settings
+
+# A step must be allowed to consume the same budget the dispatcher granted.
+# The dispatcher derives that budget from per-agent overrides (coding = 300s),
+# and stamps ``deadline_at`` into the signed metadata.
+_DEFAULT_ACTIVITY_TIMEOUT_SECONDS = 120.0
+
+
+def _step_timeout_from_metadata(
+    metadata: dict[str, object] | None, target_agent: str
+) -> float:
+    """Return the remaining per-step budget, falling back to configured values."""
+    if isinstance(metadata, dict):
+        deadline_at = metadata.get("deadline_at")
+        if isinstance(deadline_at, (int, float)):
+            # Never grant a fresh 300s window after the dispatcher's deadline.
+            return max(1.0, float(deadline_at) - time.time())
+    settings = get_settings()
+    overrides = getattr(settings, "a2a_step_timeout_overrides", None) or {}
+    override = overrides.get(target_agent)
+    if override is not None and float(override) > 0:
+        return float(override)
+    return float(settings.a2a_call_timeout_seconds)
 
 
 @activity.defn
@@ -30,7 +54,7 @@ async def execute_plan_step(
         instruction=instruction,
         context=context,
         metadata=metadata,
-        timeout=120.0,
+        timeout=_step_timeout_from_metadata(metadata, target_agent),
     )
     if resp.status == "completed":
         return resp.output
@@ -176,11 +200,24 @@ class AgentExecutionWorkflow:
             self._current_step_index = idx
             self._current_step_id = step_id
 
+            metadata_deadline = (
+                metadata.get("deadline_at") if isinstance(metadata, dict) else None
+            )
+            if isinstance(metadata_deadline, (int, float)):
+                # workflow.now() keeps replay deterministic; wall-clock time is
+                # forbidden inside workflow code.
+                remaining = float(metadata_deadline) - workflow.now().timestamp()
+                step_timeout = max(1.0, remaining)
+            else:
+                step_timeout = _DEFAULT_ACTIVITY_TIMEOUT_SECONDS
             try:
                 step_output = await workflow.execute_activity(
                     execute_plan_step,
                     args=[agent, step_id, instruction, metadata, context],
-                    start_to_close_timeout=timedelta(seconds=180),
+                    # Give the activity the full dispatcher budget plus a small
+                    # termination margin. A hardcoded 180s cut coding steps off
+                    # before their configured 300s budget could finish.
+                    start_to_close_timeout=timedelta(seconds=step_timeout + 30),
                     retry_policy=RetryPolicy(maximum_attempts=3),
                 )
             except (ActivityError, ApplicationError) as exc:

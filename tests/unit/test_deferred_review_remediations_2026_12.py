@@ -73,7 +73,11 @@ async def test_payload_codec_round_trip_preserves_metadata() -> None:
     assert encoded[0].data != original.data
 
     decoded = await codec.decode(encoded)
-    assert decoded[0].SerializeToString() == original.SerializeToString()
+    # ``metadata`` is a protobuf map, whose default wire ordering may vary
+    # between processes. Compare the canonical wire form instead.
+    assert decoded[0].SerializeToString(deterministic=True) == original.SerializeToString(
+        deterministic=True
+    )
 
 
 @pytest.mark.asyncio
@@ -622,6 +626,5 @@ async def test_docker_sandbox_keeps_hardening_flags() -> None:
     assert args[args.index("--cpus") + 1] == "1.0"
     assert any("python:3.12-slim@sha256:" in str(arg) for arg in args)
     assert "DOCKER SANDBOX ISOLATION ACTIVE" in output
-
 
 

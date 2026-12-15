@@ -791,4 +791,9 @@ async def test_k8s_api_config_and_run_pod(tmp_path: Path):
         )
         assert out == "pod output log"
         assert code == 0
+        # P1: pod log retrieval must be byte-bounded at the API server, not
+        # buffered in full and truncated afterwards.
+        assert mock_client.get.await_args_list[-1].kwargs["params"] == {
+            "limitBytes": str(code_exec_server._MAX_SANDBOX_LOG_BYTES)
+        }
 

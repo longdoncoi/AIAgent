@@ -18,6 +18,7 @@ from llama_index.core.vector_stores import (
 )
 
 from src.agentic.core.config import get_settings
+from src.agentic.core.lexical import lexical_terms
 from src.agentic.core.qdrant import (
     aclose_qdrant_clients as aclose_qdrant_clients,
 )
@@ -332,7 +333,7 @@ class HybridRetriever:
         filters: dict[str, Any] | None = None,
     ) -> list[NodeWithScore]:
         """Rank permitted documents with BM25Okapi before applying top-k."""
-        query_terms = [term for term in re.findall(r"\w+", query.lower()) if len(term) > 2]
+        query_terms = lexical_terms(query)
         if not query_terms:
             return []
         tenant_scope = (filters or {}).get("tenant_id")
@@ -451,25 +452,24 @@ class HybridRetriever:
         metadata = getattr(item.node, "metadata", {}) or {}
         strict = self._strict_rbac_enabled
         for key, expected in filters.items():
-            if key == "user_roles":
-                allowed = metadata.get("allowed_roles")
-                if not isinstance(allowed, (list, tuple, set)):
-                    return not strict
-                if "*" not in allowed and not set(map(str, expected)).intersection(map(str, allowed)):
+            if key in {"user_roles", "acl_principals"}:
+                vals = metadata.get("allowed_roles" if key == "user_roles" else "acl")
+                if not isinstance(vals, (list, tuple, set)):
+                    if strict:
+                        return False
+                    continue
+                if not (key == "user_roles" and "*" in vals) and not set(
+                    map(str, expected)
+                ).intersection(map(str, vals)):
                     return False
                 continue
             if key == "department":
                 actual_department = metadata.get("department")
                 if actual_department is None:
-                    return not strict
+                    if strict:
+                        return False
+                    continue
                 if str(actual_department) not in {"*", str(expected)}:
-                    return False
-                continue
-            if key == "acl_principals":
-                acl = metadata.get("acl")
-                if not isinstance(acl, (list, tuple, set)):
-                    return not strict
-                if not set(map(str, expected)).intersection(map(str, acl)):
                     return False
                 continue
             actual = metadata.get(key)

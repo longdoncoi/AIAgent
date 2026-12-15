@@ -20,6 +20,7 @@ import asyncio
 import logging
 import threading
 import time
+from collections.abc import AsyncIterator, Iterator
 from typing import Any
 
 import httpx
@@ -27,7 +28,7 @@ import yaml
 from langchain_core.callbacks import AsyncCallbackHandler
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage
-from langchain_core.outputs import LLMResult
+from langchain_core.outputs import ChatGenerationChunk, LLMResult
 from langchain_openai import ChatOpenAI
 from pydantic import PrivateAttr, SecretStr
 
@@ -234,52 +235,47 @@ def _merge_runtime_spend_metadata(extra_body: Any) -> dict[str, Any]:
 
 
 class _PromptCachedChatOpenAI(ChatOpenAI):
-    """ChatOpenAI with exact-match prompt caching on invoke/ainvoke.
+    """ChatOpenAI with exact-match prompt caching and live breaker routing.
 
-    Cache namespace is alias + temperature + SHA-256 of the FULL message list,
-    plus the request owner/tenant id when available, so tenant-specific prompts
-    never collide and raw prompt text is never persisted (only the hash key and
-    the response text). Streaming calls and tool/structured-output calls bypass
-    the cache entirely, so the streaming path pays no cache overhead.
+    Cache namespace is the raw model alias + temperature + SHA-256 of the FULL
+    message list, plus the request owner/tenant id when available, so
+    tenant-specific prompts never collide and raw prompt text is never
+    persisted (only the hash key and the response text). The cache applies to
+    full-response ``invoke``/``ainvoke`` calls without extra invocation kwargs,
+    such as finalize synthesis. ReAct tool-calling iterations and structured
+    planner/reflector calls pass kwargs and therefore bypass the cache.
+
+    Circuit-breaker routing is evaluated on every call against the *requested*
+    alias, never latched at construction time. Graphs are built as
+    process-wide singletons, so a decision captured once (while the breaker was
+    OPEN or HALF_OPEN) would otherwise pin the agent to the fallback model for
+    the lifetime of the process.
     """
 
     _cache_alias: str = PrivateAttr(default="")
     _cache_enabled: bool = PrivateAttr(default=True)
-    _breaker_probe_alias: str | None = PrivateAttr(default=None)
+    # Raw alias used for breaker state. ``_cache_alias`` doubles as the cache
+    # namespace; both must stay un-bounded so guardrail/custom aliases never
+    # share health state with the ``other`` metric bucket.
+    _breaker_alias: str = PrivateAttr(default="")
 
     def _apply_runtime_breaker(self, kwargs: dict[str, Any]) -> dict[str, Any]:
         """Re-evaluate fallback on every call, including singleton-bound agents."""
-        # ``get_llm`` already made the breaker decision for a HALF_OPEN probe.
-        # Calling should_fallback() again here would observe the probe as busy
-        # and route the very probe request to the fallback model.
-        if self._breaker_probe_alias is not None:
-            return kwargs
-        if (
-            self._cache_alias
-            and self._cache_alias != _FALLBACK_ALIAS
-            and _circuit_breaker.should_fallback(self._cache_alias)
-            and kwargs.get("model") != _FALLBACK_ALIAS
-        ):
-            updated = dict(kwargs)
-            updated["model"] = _validate_fallback_alias(get_settings(), self._cache_alias)
-            return updated
-        return kwargs
+        updated = dict(kwargs)
+        alias = self._breaker_alias
+        if alias and alias != _FALLBACK_ALIAS and _circuit_breaker.should_fallback(alias):
+            updated["model"] = _validate_fallback_alias(get_settings(), alias)
+        return updated
 
     async def _apply_runtime_breaker_async(self, kwargs: dict[str, Any]) -> dict[str, Any]:
         """Async counterpart that keeps fallback YAML reads off the event loop."""
-        if (
-            self._breaker_probe_alias is None
-            and self._cache_alias
-            and self._cache_alias != _FALLBACK_ALIAS
-            and _circuit_breaker.should_fallback(self._cache_alias)
-            and kwargs.get("model") != _FALLBACK_ALIAS
-        ):
-            updated = dict(kwargs)
+        updated = dict(kwargs)
+        alias = self._breaker_alias
+        if alias and alias != _FALLBACK_ALIAS and _circuit_breaker.should_fallback(alias):
             updated["model"] = await asyncio.to_thread(
-                _validate_fallback_alias, get_settings(), self._cache_alias
+                _validate_fallback_alias, get_settings(), alias
             )
-            return updated
-        return kwargs
+        return updated
 
     def _cache_messages(self, input: Any) -> list[Any] | None:
         """Build the message list used for the cache-key hash (never sent to the model)."""
@@ -327,7 +323,11 @@ class _PromptCachedChatOpenAI(ChatOpenAI):
         return payload
 
     def _should_use_cache(self, kwargs: dict[str, Any]) -> bool:
-        if not self._cache_enabled or self.streaming or kwargs or self._breaker_probe_alias:
+        # Streaming-only models still serve complete responses through
+        # ``invoke``/``ainvoke`` (finalize synthesis). Extra invocation kwargs
+        # mean tools / structured output / stop sequences, whose response is
+        # not a plain string and must never be replayed from this cache.
+        if not self._cache_enabled or kwargs:
             return False
         return not (self.temperature is not None and self.temperature > 0.7)
 
@@ -374,6 +374,24 @@ class _PromptCachedChatOpenAI(ChatOpenAI):
                 cache.set_response, self._cache_alias, messages, temperature, response.content
             )
         return response
+
+    def _stream(self, *args: object, **kwargs: Any) -> Iterator[ChatGenerationChunk]:
+        """Apply live breaker routing to every streaming call.
+
+        ``astream_events`` bypasses ``invoke``/``ainvoke``, so evaluating the
+        breaker only there would leave singleton streaming agents pinned to
+        whichever model was selected when the graph was built.
+        """
+        kwargs = self._apply_runtime_breaker(kwargs)
+        yield from super()._stream(*args, **kwargs)
+
+    async def _astream(
+        self, *args: object, **kwargs: Any
+    ) -> AsyncIterator[ChatGenerationChunk]:
+        """Async streaming counterpart of :meth:`_stream`."""
+        kwargs = await self._apply_runtime_breaker_async(kwargs)
+        async for chunk in super()._astream(*args, **kwargs):
+            yield chunk
 
 
 class TokenMetricsCallbackHandler(AsyncCallbackHandler):
@@ -615,11 +633,6 @@ class ModelCircuitBreaker:
                 return False
             return True
 
-    def probe_in_flight_for(self, alias: str) -> bool:
-        """Return whether the current caller owns a HALF_OPEN probe slot."""
-        with self._lock:
-            return self.state.get(alias, "CLOSED") == "HALF_OPEN" and self.probe_in_flight.get(alias, False)
-
 
 _circuit_breaker = ModelCircuitBreaker()
 _socket_cache: dict[tuple[str, int], tuple[float, bool]] = {}
@@ -696,6 +709,11 @@ def get_llm(
     system prompts survive with KV-cache prefix optimization enabled or
     disabled. For LangGraph ``astream_events`` streaming, callers must pass
     ``streaming=True`` here.
+
+    The returned model always targets the requested alias. Circuit-breaker
+    routing is evaluated on every invocation (graph factories cache one model
+    instance per process), so a breaker that is OPEN or HALF_OPEN at graph
+    build time cannot pin the agent to the fallback model forever.
     """
     settings = get_settings()
 
@@ -711,21 +729,6 @@ def get_llm(
     api_key = settings.litellm_api_key
 
     requested_alias = alias
-
-    # Check circuit breaker status. Fallback is a *router alias*, not a direct
-    # llama.cpp URL: reusing litellm_api_key with a raw endpoint (or reusing the
-    # 'fast-llm' alias whose credentials differ) was the original credential bug.
-    if _circuit_breaker.should_fallback(requested_alias):
-        fallback_alias = _validate_fallback_alias(settings, requested_alias)
-        logger.warning(
-            "Circuit breaker active for alias '%s'. Routing to LiteLLM fallback "
-            "alias '%s' via %s (no direct endpoint bypass).",
-            requested_alias,
-            fallback_alias,
-            base_url,
-        )
-        alias = fallback_alias
-        model_name = fallback_alias
 
     # Provider timeout and retry budget are explicit settings, not environment
     # heuristics, so tests and production exercise the same code path.
@@ -803,8 +806,10 @@ def get_llm(
         if async_http is not None:
             chat_model_kwargs["http_async_client"] = async_http
     llm = _PromptCachedChatOpenAI(**chat_model_kwargs, **kwargs)
-    llm._cache_alias = _bounded_alias(alias)
+    # Keep the raw requested alias: metric cardinality is bounded separately by
+    # ``_bounded_alias`` inside the callback. Mapping guardrail/custom aliases
+    # to ``other`` here would share one cache namespace and one breaker bucket.
+    llm._cache_alias = requested_alias
+    llm._breaker_alias = requested_alias
     llm._cache_enabled = settings.enable_prompt_cache
-    if alias == requested_alias and _circuit_breaker.probe_in_flight_for(requested_alias):
-        llm._breaker_probe_alias = requested_alias
     return llm

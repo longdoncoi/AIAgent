@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -93,6 +94,10 @@ def _bounded_timeout(timeout: int) -> int:
 
 
 _MAX_SANDBOX_OUTPUT_CHARS = 32_768
+# Hard byte ceiling applied while reading process/pod logs. Reading everything
+# first and truncating afterwards let a multi-GB `print` exhaust the MCP
+# server before the output was ever bounded.
+_MAX_SANDBOX_LOG_BYTES = 128 * 1024
 
 
 def _truncate_output(text: str, limit: int = _MAX_SANDBOX_OUTPUT_CHARS) -> str:
@@ -101,6 +106,105 @@ def _truncate_output(text: str, limit: int = _MAX_SANDBOX_OUTPUT_CHARS) -> str:
         return text
     omitted = len(text) - limit
     return f"{text[:limit]}\n... [output truncated at {limit} chars; omitted {omitted} chars]"
+
+
+async def _read_limited(
+    stream: asyncio.StreamReader | None, limit: int
+) -> tuple[bytes, bool]:
+    """Read at most ``limit`` bytes; report whether more data was available."""
+    if stream is None:
+        return b"", False
+    chunks: list[bytes] = []
+    remaining = limit + 1
+    while remaining > 0:
+        chunk = await stream.read(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    data = b"".join(chunks)
+    return data[:limit], len(data) > limit
+
+
+async def _feed_stdin(
+    proc: asyncio.subprocess.Process, payload: bytes | None
+) -> None:
+    stdin = getattr(proc, "stdin", None)
+    if stdin is None:
+        return
+    try:
+        if payload:
+            stdin.write(payload)
+            await stdin.drain()
+    except (BrokenPipeError, ConnectionResetError):
+        pass
+    finally:
+        with contextlib.suppress(Exception):
+            stdin.close()
+
+
+async def _communicate_bounded(
+    proc: asyncio.subprocess.Process,
+    payload: bytes | None,
+    timeout: float,
+) -> tuple[int | None, bytes, bytes]:
+    """Collect stdout/stderr without buffering unbounded child output.
+
+    Stdin is fed concurrently with reads so a command that prints while still
+    consuming its script cannot deadlock on a full stdout pipe. Real
+    subprocesses always expose ``asyncio.StreamReader`` pipes here (the spawn
+    sites pass ``stdout=PIPE``/``stderr=PIPE``); alternate process objects that
+    only implement ``communicate()`` keep that contract.
+    """
+    stdout_stream = getattr(proc, "stdout", None)
+    stderr_stream = getattr(proc, "stderr", None)
+    if not isinstance(stdout_stream, asyncio.StreamReader) or not isinstance(
+        stderr_stream, asyncio.StreamReader
+    ):
+        try:
+            raw_out, raw_err = await asyncio.wait_for(
+                proc.communicate(input=payload), timeout=timeout
+            )
+        except TimeoutError:
+            with contextlib.suppress(Exception):
+                proc.kill()
+            with contextlib.suppress(Exception):
+                await proc.wait()
+            raise
+        return proc.returncode, raw_out or b"", raw_err or b""
+
+    feed = asyncio.create_task(_feed_stdin(proc, payload))
+    reads = asyncio.gather(
+        _read_limited(stdout_stream, _MAX_SANDBOX_LOG_BYTES),
+        _read_limited(stderr_stream, _MAX_SANDBOX_LOG_BYTES),
+    )
+    try:
+        (stdout, stdout_truncated), (stderr, stderr_truncated) = await asyncio.wait_for(
+            reads, timeout=timeout
+        )
+    except TimeoutError:
+        with contextlib.suppress(Exception):
+            proc.kill()
+        with contextlib.suppress(Exception):
+            await proc.wait()
+        feed.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await feed
+        raise
+    if stdout_truncated or stderr_truncated:
+        with contextlib.suppress(Exception):
+            proc.kill()
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=5.0)
+    except TimeoutError:
+        with contextlib.suppress(Exception):
+            proc.kill()
+        with contextlib.suppress(Exception):
+            await proc.wait()
+    feed.cancel()
+    with contextlib.suppress(asyncio.CancelledError, Exception):
+        await feed
+    return proc.returncode, stdout, stderr
 
 
 def _build_isolated_env() -> dict[str, str]:
@@ -187,7 +291,14 @@ async def _run_k8s_pod(
                     break
                 await asyncio.sleep(0.25)
 
-            response = await client.get(f"{instance_path}/log", headers=headers, timeout=req_timeout)
+            response = await client.get(
+                f"{instance_path}/log",
+                headers=headers,
+                timeout=req_timeout,
+                # K8s supports a hard byte ceiling on log retrieval. Without
+                # it the API server streams the whole log into this process.
+                params={"limitBytes": str(_MAX_SANDBOX_LOG_BYTES)},
+            )
             response.raise_for_status()
             return _truncate_output(response.text), exit_code
         finally:
@@ -341,8 +452,8 @@ async def _execute_in_docker(code_or_cmd: str, is_python: bool, timeout: int = 3
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        stdout, stderr = await asyncio.wait_for(
-            proc.communicate(input=code_or_cmd.encode("utf-8")), timeout=timeout
+        returncode, stdout, stderr = await _communicate_bounded(
+            proc, code_or_cmd.encode("utf-8"), timeout
         )
         out_str = _truncate_output(stdout.decode("utf-8", errors="replace"))
         err_str = _truncate_output(stderr.decode("utf-8", errors="replace"))
@@ -351,7 +462,7 @@ async def _execute_in_docker(code_or_cmd: str, is_python: bool, timeout: int = 3
             output.append(f"STDOUT:\n{out_str}")
         if err_str:
             output.append(f"STDERR:\n{err_str}")
-        output.append(f"Exit Code: {proc.returncode}")
+        output.append(f"Exit Code: {returncode}")
         return "\n".join(output)
     except TimeoutError:
         try:
@@ -409,7 +520,7 @@ async def execute_python_code(code: str, timeout: int = 30) -> str:
                 cwd=tmp_dir,
                 env=safe_env,
             )
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            returncode, stdout, stderr = await _communicate_bounded(proc, None, timeout)
             out_str = _truncate_output(stdout.decode("utf-8", errors="replace"))
             err_str = _truncate_output(stderr.decode("utf-8", errors="replace"))
 
@@ -418,7 +529,7 @@ async def execute_python_code(code: str, timeout: int = 30) -> str:
                 output.append(f"STDOUT:\n{out_str}")
             if err_str:
                 output.append(f"STDERR:\n{err_str}")
-            output.append(f"Exit Code: {proc.returncode}")
+            output.append(f"Exit Code: {returncode}")
             return "\n".join(output) if output else "Executed with no output (Exit Code: 0)"
         except TimeoutError:
             try:
@@ -469,7 +580,7 @@ async def execute_bash_command(command: str, timeout: int = 30) -> str:
                 cwd=tmp_dir,
                 env=safe_env,
             )
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            returncode, stdout, stderr = await _communicate_bounded(proc, None, timeout)
             out_str = _truncate_output(stdout.decode("utf-8", errors="replace"))
             err_str = _truncate_output(stderr.decode("utf-8", errors="replace"))
 
@@ -478,7 +589,7 @@ async def execute_bash_command(command: str, timeout: int = 30) -> str:
                 output.append(f"STDOUT:\n{out_str}")
             if err_str:
                 output.append(f"STDERR:\n{err_str}")
-            output.append(f"Exit Code: {proc.returncode}")
+            output.append(f"Exit Code: {returncode}")
             return "\n".join(output) if output else "Command executed with no output."
         except TimeoutError:
             try:

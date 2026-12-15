@@ -37,14 +37,18 @@ def test_circuit_breaker_failover_routing():
         gw._circuit_breaker = cb
         llm = get_llm(alias=alias)
         # Failover still goes through LiteLLM with its credentials; only the
-        # router alias changes to the validated llama.cpp backup.
+        # per-call router alias changes to the validated llama.cpp backup.
         assert llm.openai_api_base == settings.litellm_base_url
         assert llm.openai_api_key.get_secret_value() == settings.litellm_api_key
-        assert llm.model_name == "llama-chat-backup"
+        assert llm.model_name == settings.default_reasoning_model
+        routed = llm._apply_runtime_breaker({})
+        assert routed["model"] == "llama-chat-backup"
 
-        # Record success -> resets to closed
+        # Record success -> resets to closed on the same singleton instance
         cb.record_success(alias)
         assert cb.should_fallback(alias) is False
+        restored = llm._apply_runtime_breaker({})
+        assert "model" not in restored
         normal_llm = get_llm(alias=alias)
         assert normal_llm.openai_api_base == settings.litellm_base_url
         assert normal_llm.model_name == settings.default_reasoning_model
@@ -67,11 +71,12 @@ def test_circuit_breaker_failover_requires_valid_config(tmp_path) -> None:
     orig_cb = gw._circuit_breaker
     try:
         gw._circuit_breaker = cb
+        llm = get_llm(alias="reasoning-llm")
         with (
             patch("src.agentic.llm.gateway.get_settings", return_value=broken_settings),
             pytest.raises(RuntimeError, match="refusing to fall back"),
         ):
-            get_llm(alias="reasoning-llm")
+            llm._apply_runtime_breaker({})
     finally:
         gw._circuit_breaker = orig_cb
 

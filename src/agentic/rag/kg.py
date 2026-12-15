@@ -14,6 +14,7 @@ from llama_index.core.schema import NodeWithScore, TextNode
 from redis.exceptions import RedisError
 
 from src.agentic.core.config import get_settings, is_strict_env
+from src.agentic.core.lexical import lexical_terms
 from src.agentic.core.redis import get_redis_client
 
 logger = logging.getLogger(__name__)
@@ -535,7 +536,7 @@ class KnowledgeGraphStore:
         self, query: str, top_k: int = 5, filters: dict[str, Any] | None = None
     ) -> list[NodeWithScore]:
         """Queries the graph for entities matching the query and returns connected knowledge subgraphs."""
-        query_terms = [t.lower() for t in query.split() if len(t) > 2]
+        query_terms = lexical_terms(query)
         matched_nodes: list[tuple[str, float]] = []
         results: list[NodeWithScore] = []
 

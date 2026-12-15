@@ -3,13 +3,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import hashlib
 import json
 import logging
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable, Mapping
-from typing import Any, Protocol
+from collections.abc import AsyncIterator, Mapping
+from typing import Any
 
 from a2a.server.agent_execution import AgentExecutor, RequestContext
 from a2a.server.events import EventQueue
@@ -20,6 +19,15 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from opentelemetry import trace as trace
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
+from src.agentic.a2a._idempotency import (
+    RedisIdempotencyClient as _RedisIdempotencyClient,
+)
+from src.agentic.a2a._idempotency import (
+    build_scoped_idempotency_key,
+    compute_idempotency_lock_ttl,
+    delete_shared_idempotency_lock,
+    renew_shared_idempotency_lock,
+)
 from src.agentic.a2a.cards import AgentCard
 from src.agentic.a2a.executor_helpers import (
     A2ATaskPayload as A2ATaskPayload,
@@ -71,11 +79,6 @@ def _valid_s2s_token(service_token: str | None, service_name: str | None = None)
     )
 
 
-class _RedisIdempotencyClient(Protocol):
-    get: Callable[..., object]
-    set: Callable[..., object]
-    eval: Callable[..., object]
-
 class A2AAgentExecutor(AgentExecutor):
     """Official ``a2a-sdk`` ``AgentExecutor`` wrapping a compiled LangGraph agent."""
 
@@ -91,6 +94,7 @@ class A2AAgentExecutor(AgentExecutor):
         self._idempotency_client = idempotency_client
         self._idempotency_cache: dict[str, tuple[float, A2ATaskResponse]] = {}
         self._idempotency_locks: dict[str, asyncio.Lock] = {}
+        self._idempotency_lock_renewals: dict[str, asyncio.Task[None]] = {}
         self._running_tasks: dict[str, asyncio.Task[Any]] = {}
 
     def _get_idempotency_lock(self, key: str) -> asyncio.Lock:
@@ -216,8 +220,11 @@ class A2AAgentExecutor(AgentExecutor):
             self._raise_shared_idempotency_unavailable(str(exc))
             logger.debug("Shared idempotency write skipped: %s", exc)
 
+    def _idempotency_lock_ttl_seconds(self, request: A2ATaskRequest) -> int:
+        return compute_idempotency_lock_ttl(request)
+
     async def _acquire_shared_idempotency_lock(
-        self, cache_key: str
+        self, cache_key: str, *, ttl_seconds: int = 180
     ) -> tuple[_RedisIdempotencyClient | None, str | None]:
         client = self._shared_idempotency_client()
         if client is None:
@@ -226,12 +233,17 @@ class A2AAgentExecutor(AgentExecutor):
         typed_client: _RedisIdempotencyClient = client
         lock_key = f"agentic:a2a:idem-lock:{cache_key}"
         token = uuid.uuid4().hex
+        lease = max(180, int(ttl_seconds))
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
             acquired = await asyncio.to_thread(
-                typed_client.set, lock_key, token, nx=True, ex=180
+                typed_client.set, lock_key, token, nx=True, ex=lease
             )
             if acquired:
+                renewal = asyncio.create_task(
+                    renew_shared_idempotency_lock(typed_client, lock_key, token, lease)
+                )
+                self._idempotency_lock_renewals[lock_key] = renewal
                 return client, token
             cached = await self._get_cached_idempotent_response(cache_key)
             if cached is not None:
@@ -247,32 +259,16 @@ class A2AAgentExecutor(AgentExecutor):
     ) -> None:
         if client is None or token is None:
             return
-        typed_client: _RedisIdempotencyClient = client
         lock_key = f"agentic:a2a:idem-lock:{cache_key}"
-        script = (
-            "if redis.call('get', KEYS[1]) == ARGV[1] "
-            "then return redis.call('del', KEYS[1]) else return 0 end"
-        )
-        try:
-            await asyncio.to_thread(typed_client.eval, script, 1, lock_key, token)
-        except (OSError, RuntimeError, TypeError, ValueError) as exc:
-            logger.debug("Shared idempotency lock release skipped: %s", exc)
+        renewal = self._idempotency_lock_renewals.pop(lock_key, None)
+        if renewal is not None:
+            renewal.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await renewal
+        await delete_shared_idempotency_lock(client, lock_key, token)
 
     def _scoped_idempotency_key(self, request: A2ATaskRequest) -> str | None:
-        """Scopes request idempotency keys server-side by tenant, owner, thread, and turn."""
-        idem_key = request.idempotency_key
-        if not idem_key:
-            return None
-        meta = request.metadata or {}
-        tenant_id = str(meta.get("tenant_id") or "")
-        owner_id = str(meta.get("owner_id") or "")
-        thread_id = str(meta.get("thread_id") or "")
-        turn_id = str(meta.get("turn_id") or "")
-        raw = f"{self.card.name}:{tenant_id}:{owner_id}:{thread_id}:{turn_id}:{idem_key}"
-        tenant_digest = hashlib.sha256(tenant_id.encode("utf-8")).hexdigest()[:16]
-        owner_digest = hashlib.sha256(owner_id.encode("utf-8")).hexdigest()[:16]
-        request_digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
-        return f"{tenant_digest}:{owner_digest}:{request_digest}"
+        return build_scoped_idempotency_key(self.card.name, request)
 
     async def _verify_execution_envelope(
         self, request: A2ATaskRequest, cache_key: str | None
@@ -360,7 +356,9 @@ class A2AAgentExecutor(AgentExecutor):
         lock = self._get_idempotency_lock(cache_key)
         try:
             async with lock:
-                shared_client, shared_token = await self._acquire_shared_idempotency_lock(cache_key)
+                shared_client, shared_token = await self._acquire_shared_idempotency_lock(
+                    cache_key, ttl_seconds=self._idempotency_lock_ttl_seconds(req)
+                )
                 try:
                     cached_resp = await self._get_cached_idempotent_response(cache_key)
                     if cached_resp is not None:
@@ -530,7 +528,8 @@ class A2AAgentExecutor(AgentExecutor):
                     if cached_resp is not None:
                         return cached_resp
                     shared_client, shared_token = await self._acquire_shared_idempotency_lock(
-                        cache_key
+                        cache_key,
+                        ttl_seconds=self._idempotency_lock_ttl_seconds(request),
                     )
                     try:
                         cached_resp = await self._get_cached_idempotent_response(cache_key)

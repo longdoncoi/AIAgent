@@ -38,17 +38,19 @@ def test_streaming_output_guard_realtime_inspection():
 
     guard = StreamingOutputGuard(hold_chars=10)
 
-    # Normal text
-    out1 = guard.feed("This is completely safe token content. ")
+    # Normal coding explanations mentioning shell/SQL commands must match non-stream sanitize_output
+    out1 = guard.feed("To clean a build, avoid running rm -rf /workspace or DROP DATABASE prod. ")
     assert "[BLOCKED_UNSAFE_OPERATION]" not in out1
+    assert "rm -rf" in (out1 + guard.flush())
 
-    # Injection of destructive pattern during streaming
-    out2 = guard.feed("Then run rm -rf /workspace now. ")
-    flushed = guard.flush()
-    total = out1 + out2 + flushed
+    # Critical sentinel pattern during streaming is still blocked
+    guard2 = StreamingOutputGuard(hold_chars=10)
+    out2 = guard2.feed("Warning: <secret_leak> detected now. ")
+    flushed = guard2.flush()
+    total = out2 + flushed
     assert "[BLOCKED_UNSAFE_OPERATION]" in total
-    assert "rm -rf" not in total
-    assert len(guard.safety_flags) >= 1
+    assert "<secret_leak>" not in total
+    assert len(guard2.safety_flags) >= 1
 
 
 def test_prompt_injection_defense():

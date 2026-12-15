@@ -49,10 +49,8 @@ ALLOWED_EDGES: frozenset[tuple[str, str]] = frozenset(
         ("llm", "cache"),
         ("llm", "core"),
         ("llm", "observability"),
-        ("memory", "cache"),
         ("memory", "core"),
         ("memory", "observability"),
-        ("memory", "safety"),
         ("observability", "core"),
         ("orchestrator", "a2a"),
         ("orchestrator", "cache"),
@@ -100,6 +98,30 @@ def _target_layer(module: str, layers: set[str]) -> str | None:
     return candidate if candidate in layers else None
 
 
+def _docstring_constant_ids(tree: ast.AST) -> set[int]:
+    ids: set[int] = set()
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.body
+            and isinstance(node.body[0], ast.Expr)
+            and isinstance(node.body[0].value, ast.Constant)
+            and isinstance(node.body[0].value.value, str)
+        ):
+            ids.add(id(node.body[0].value))
+    return ids
+
+
+def _is_dynamic_import_call(node: ast.Call) -> bool:
+    func = node.func
+    return (
+        isinstance(func, ast.Attribute)
+        and func.attr == "import_module"
+        and isinstance(func.value, ast.Name)
+        and func.value.id == "importlib"
+    ) or (isinstance(func, ast.Name) and func.id in {"import_module", "__import__"})
+
+
 def iter_layer_edges(root: Path = ROOT, *, include_nested: bool = True) -> list[tuple[str, str, str]]:
     """Return ``(source_layer, target_layer, source_file)`` for imports."""
     layers = _layers(root)
@@ -112,27 +134,39 @@ def iter_layer_edges(root: Path = ROOT, *, include_nested: bool = True) -> list[
         if source_layer not in layers:
             continue
         tree = ast.parse(path.read_text(encoding="utf-8"))
-        nodes = ast.walk(tree) if include_nested else tree.body
+        nodes = list(ast.walk(tree)) if include_nested else list(tree.body)
+        docstring_ids = _docstring_constant_ids(tree)
+        has_dynamic_non_literal = False
         for node in nodes:
             modules: list[str] = []
             if isinstance(node, ast.Import):
                 modules = [alias.name for alias in node.names]
             elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
                 modules = [node.module]
-            elif isinstance(node, ast.Call) and node.args:
-                func = node.func
-                is_importlib_call = (
-                    isinstance(func, ast.Attribute)
-                    and func.attr == "import_module"
-                    and isinstance(func.value, ast.Name)
-                    and func.value.id == "importlib"
-                ) or (isinstance(func, ast.Name) and func.id == "import_module")
-                if is_importlib_call and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+            elif isinstance(node, ast.Call) and node.args and _is_dynamic_import_call(node):
+                if isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
                     modules = [node.args[0].value]
+                else:
+                    has_dynamic_non_literal = True
             for module in modules:
                 target_layer = _target_layer(module, layers)
                 if target_layer is not None and target_layer != source_layer:
                     edges.append((source_layer, target_layer, str(path.relative_to(root.parent))))
+        if has_dynamic_non_literal:
+            scan_nodes = ast.walk(tree) if include_nested else (
+                n for stmt in tree.body for n in ast.walk(stmt)
+            )
+            for node in scan_nodes:
+                if (
+                    isinstance(node, ast.Constant)
+                    and isinstance(node.value, str)
+                    and id(node) not in docstring_ids
+                ):
+                    target_layer = _target_layer(node.value, layers)
+                    if target_layer is not None and target_layer != source_layer:
+                        edges.append(
+                            (source_layer, target_layer, str(path.relative_to(root.parent)))
+                        )
     return sorted(set(edges))
 
 
