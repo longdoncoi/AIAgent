@@ -608,13 +608,14 @@ async def signal_workflow_endpoint(
         client = await get_temporal_client(settings)
         handle = client.get_workflow_handle(workflow_id)
         auth = await _authorize_workflow_access(handle, current_user, settings)
+        raw_memo = auth.get("memo")
         payload = _pin_workflow_control_payload(
             req.signal_name,
             req.payload,
             tenant_id=str(auth["tenant_id"]),
             is_platform_admin=_is_platform_admin(current_user),
             settings=settings,
-            memo=auth.get("memo") if isinstance(auth.get("memo"), Mapping) else None,
+            memo=raw_memo if isinstance(raw_memo, Mapping) else None,
             caller_id=str(current_user.get("user_id") or ""),
         )
         if payload is not None:
@@ -647,13 +648,14 @@ async def update_workflow_endpoint(
         client = await get_temporal_client(settings)
         handle = client.get_workflow_handle(workflow_id)
         auth = await _authorize_workflow_access(handle, current_user, settings)
+        raw_memo = auth.get("memo")
         payload = _pin_workflow_control_payload(
             req.update_name,
             req.payload,
             tenant_id=str(auth["tenant_id"]),
             is_platform_admin=_is_platform_admin(current_user),
             settings=settings,
-            memo=auth.get("memo") if isinstance(auth.get("memo"), Mapping) else None,
+            memo=raw_memo if isinstance(raw_memo, Mapping) else None,
             caller_id=str(current_user.get("user_id") or ""),
         )
         result = await handle.execute_update(req.update_name, payload)

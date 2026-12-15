@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from llama_index.core import StorageContext
-from llama_index.core.storage.docstore import SimpleDocumentStore
+from llama_index.core.storage.docstore import BaseDocumentStore, SimpleDocumentStore
 from llama_index.core.storage.index_store import SimpleIndexStore
 from llama_index.core.vector_stores.simple import DEFAULT_VECTOR_STORE, SimpleVectorStore
 
@@ -50,7 +50,7 @@ def load_local_storage_context(
         vector_stores = {}
     context = StorageContext.from_defaults(
         docstore=docstore or SimpleDocumentStore(),
-        vector_stores=vector_stores or None,  # type: ignore[arg-type]
+        vector_stores=vector_stores or None,
     )
     try:
         context.index_store = SimpleIndexStore.from_persist_dir(str(persist_dir))
@@ -115,7 +115,7 @@ def prune_index_nodes(storage_context: StorageContext, stale_ids: list[str]) -> 
     return removed
 
 
-def prune_docstore_nodes(docstore: SimpleDocumentStore, stale_ids: list[str]) -> int:
+def prune_docstore_nodes(docstore: BaseDocumentStore, stale_ids: list[str]) -> int:
     """Remove deleted or superseded node IDs (and orphaned parents) from docstore."""
     if not stale_ids:
         return 0

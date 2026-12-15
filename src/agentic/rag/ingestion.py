@@ -19,6 +19,7 @@ from llama_index.core import (
     VectorStoreIndex,
     load_index_from_storage,
 )
+from llama_index.core.indices.base import BaseIndex
 from llama_index.core.node_parser import HierarchicalNodeParser, get_leaf_nodes
 from llama_index.core.schema import BaseNode
 from llama_index.core.storage.docstore import SimpleDocumentStore
@@ -684,6 +685,7 @@ def _ingest_single_document_locked(
     sources[source_key] = sorted(new_ids)
     manifest.setdefault("source_hashes", {})[source_key] = content_hash
     _prune_docstore_nodes(docstore, stale_ids)
+    index: BaseIndex[Any]
     if qdrant_store is not None:
         index = VectorStoreIndex(
             leaf_nodes,
@@ -691,7 +693,7 @@ def _ingest_single_document_locked(
             insert_batch_size=get_settings().ingestion_batch_size,
         )
         index_struct = getattr(index, "index_struct", None)
-        if prune_index_struct(index_struct, stale_ids):
+        if index_struct is not None and prune_index_struct(index_struct, stale_ids):
             storage_context.index_store.add_index_struct(index_struct)
         _atomic_persist_storage_context(storage_context, persist_dir)
         # Write the replacement vectors/docstore first; only then remove stale
@@ -712,7 +714,7 @@ def _ingest_single_document_locked(
         else:
             index.insert_nodes(leaf_nodes)
         index_struct = getattr(index, "index_struct", None)
-        if prune_index_struct(index_struct, stale_ids):
+        if index_struct is not None and prune_index_struct(index_struct, stale_ids):
             storage_context.index_store.add_index_struct(index_struct)
         # The local vector store is part of the persisted files, so stale
         # vectors must be removed before the atomic persist (unlike Qdrant,
