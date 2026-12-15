@@ -46,7 +46,7 @@ def load_local_storage_context(
         vector_stores: dict[str, Any] = SimpleVectorStore.from_namespaced_persist_dir(
             str(persist_dir)
         )
-    except Exception:
+    except (FileNotFoundError, OSError, ValueError, RuntimeError):
         vector_stores = {}
     context = StorageContext.from_defaults(
         docstore=docstore or SimpleDocumentStore(),
@@ -54,7 +54,7 @@ def load_local_storage_context(
     )
     try:
         context.index_store = SimpleIndexStore.from_persist_dir(str(persist_dir))
-    except Exception:
+    except (FileNotFoundError, OSError, ValueError, RuntimeError):
         logger.debug("Local RAG index store is unavailable at %s", persist_dir)
     return context
 

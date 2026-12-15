@@ -28,6 +28,7 @@ from starlette.routing import Route
 
 from src.agentic.a2a.cards import AgentCard, configure_agent_card_urls
 from src.agentic.a2a.task_store import RedisTaskStore
+from src.agentic.core.config import Settings
 from src.agentic.observability.metrics_auth import authorize_metrics_request
 
 if TYPE_CHECKING:
@@ -239,5 +240,15 @@ def create_a2a_server(
             Route("/a2a/tasks/stream", run_task_stream, methods=["POST"], name="a2a_tasks_stream"),
         ]
     )
-    app.add_middleware(_A2AServiceAuthMiddleware)
+    def _current_settings() -> Settings:
+        # Resolve through the executor module at request time so the server
+        # and its tests use the same settings source as the executor.
+        from src.agentic.a2a import executor as executor_module
+
+        return executor_module.get_settings()
+
+    app.add_middleware(
+        _A2AServiceAuthMiddleware,
+        settings_provider=_current_settings,
+    )
     return app

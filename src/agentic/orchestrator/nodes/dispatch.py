@@ -270,23 +270,19 @@ async def dispatch_node(state: AgentState) -> dict[str, Any]:
                         if err_payload is not None:
                             raw_arguments = err_payload.get("arguments")
                             raw_completed = err_payload.get("completed_tool_calls")
-                            pending_approvals.append(
-                                {
-                                    "step_id": step.id,
-                                    "tool_name": str(err_payload.get("tool_name") or ""),
-                                    "arguments": (
-                                        dict(raw_arguments)
-                                        if isinstance(raw_arguments, dict)
-                                        else {}
-                                    ),
-                                    "args_digest": str(err_payload.get("args_digest") or ""),
-                                    "completed_tool_calls": (
-                                        list(raw_completed)
-                                        if isinstance(raw_completed, list)
-                                        else []
-                                    ),
-                                }
-                            )
+                            approval_entry: dict[str, Any] = {
+                                "step_id": step.id,
+                                "tool_name": str(err_payload.get("tool_name") or ""),
+                                "arguments": (
+                                    dict(raw_arguments)
+                                    if isinstance(raw_arguments, dict)
+                                    else {}
+                                ),
+                                "args_digest": str(err_payload.get("args_digest") or ""),
+                            }
+                            if isinstance(raw_completed, list) and raw_completed:
+                                approval_entry["completed_tool_calls"] = list(raw_completed)
+                            pending_approvals.append(approval_entry)
                             step.status = "pending"
                             step.risk_level = "high"
                             return
@@ -313,17 +309,16 @@ async def dispatch_node(state: AgentState) -> dict[str, Any]:
                         if final_out:
                             step.output = final_out
                     elif ev_type == "approval_required":
-                        pending_approvals.append(
-                            {
-                                "step_id": step.id,
-                                "tool_name": str(event.get("tool_name") or ""),
-                                "arguments": dict(event.get("arguments") or {}),
-                                "args_digest": str(event.get("args_digest") or ""),
-                                "completed_tool_calls": list(
-                                    event.get("completed_tool_calls") or []
-                                ),
-                            }
-                        )
+                        approval_entry = {
+                            "step_id": step.id,
+                            "tool_name": str(event.get("tool_name") or ""),
+                            "arguments": dict(event.get("arguments") or {}),
+                            "args_digest": str(event.get("args_digest") or ""),
+                        }
+                        completed_calls = list(event.get("completed_tool_calls") or [])
+                        if completed_calls:
+                            approval_entry["completed_tool_calls"] = completed_calls
+                        pending_approvals.append(approval_entry)
                         step.status = "pending"
                         step.risk_level = "high"
                         return

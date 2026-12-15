@@ -173,19 +173,18 @@ def normalize_sse_payload(
             return []
         if state == "input-required":
             data_payload = extract_parts_data(parts) or {}
-            return [
-                {
-                    "event": "approval_required",
-                    "task_id": step_id,
-                    "agent": target_agent,
-                    "tool_name": str(data_payload.get("tool_name") or ""),
-                    "arguments": dict(data_payload.get("arguments") or {}),
-                    "args_digest": str(data_payload.get("args_digest") or ""),
-                    "completed_tool_calls": list(
-                        data_payload.get("completed_tool_calls") or []
-                    ),
-                }
-            ]
+            approval_event: dict[str, Any] = {
+                "event": "approval_required",
+                "task_id": step_id,
+                "agent": target_agent,
+                "tool_name": str(data_payload.get("tool_name") or ""),
+                "arguments": dict(data_payload.get("arguments") or {}),
+                "args_digest": str(data_payload.get("args_digest") or ""),
+            }
+            completed_tool_calls = list(data_payload.get("completed_tool_calls") or [])
+            if completed_tool_calls:
+                approval_event["completed_tool_calls"] = completed_tool_calls
+            return [approval_event]
         if state == "completed":
             out = extract_parts_text(parts) or "".join(stream_state["tokens"])
             return [

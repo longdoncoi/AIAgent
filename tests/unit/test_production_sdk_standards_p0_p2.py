@@ -60,7 +60,23 @@ def _ed25519_pair() -> tuple[str, str]:
     )
 
 
-def test_p0_presigned_a2a_envelope_allows_maintenance_worker_without_private_key() -> None:
+def test_p0_presigned_a2a_envelope_allows_maintenance_worker_without_private_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_nonces: set[str] = set()
+
+    class _FakeNonceRedis:
+        def set(self, key: str, _value: str, *, nx: bool = False, ex: int | None = None) -> bool:
+            _ = ex
+            if nx and key in seen_nonces:
+                return False
+            seen_nonces.add(key)
+            return True
+
+    monkeypatch.setattr(
+        "src.agentic.a2a.identity.get_redis_client",
+        lambda *_args, **_kwargs: _FakeNonceRedis(),
+    )
     priv, pub = _ed25519_pair()
     api_settings = Settings(
         environment="production",
