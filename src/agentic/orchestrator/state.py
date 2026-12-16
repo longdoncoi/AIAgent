@@ -1,5 +1,7 @@
 """State Schema definitions for LangGraph Supervisor."""
 
+import hashlib
+import re
 import uuid
 from typing import Annotated, Any, Literal
 
@@ -65,6 +67,26 @@ class Step(BaseModel):
     def public_status(self) -> Literal["pending", "completed", "failed", "interrupted"]:
         """DTO-safe status: collapse the transient 'running' state to 'pending'."""
         return "pending" if self.status == "running" else self.status
+
+
+def step_action_signature(step: Step) -> str:
+    """Return a stable signature for an executable instruction, excluding its step ID."""
+    tokens = re.sub(r"[\W_]+", " ", f"{step.agent} {step.input_query}".casefold()).split()
+    synonyms = {
+        "remove": "delete",
+        "erase": "delete",
+        "wipe": "delete",
+        "run": "execute",
+        "edit": "update",
+        "modify": "update",
+        "change": "update",
+        "xóa": "delete",
+        "xoa": "delete",
+        "chỉnh": "update",
+        "sửa": "update",
+    }
+    normalized = " ".join(synonyms.get(token, token) for token in tokens)
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
 class Plan(BaseModel):
@@ -151,6 +173,9 @@ class AgentState(BaseModel):
     # Human rejections are terminal for the current plan revision: a reflector
     # retry must never reset a rejected step to pending and re-ask for approval.
     rejected_step_ids: list[str] = Field(default_factory=list)
+    # Stable action signatures prevent a replan from repeating a denied action
+    # under a different step ID.
+    rejected_action_signatures: list[str] = Field(default_factory=list)
     final_answer: str | None = None
     last_turn_human_message_id: str | None = None
     thread_id: str | None = None
@@ -188,6 +213,7 @@ def build_turn_input(
         "approved_tool_calls": {},
         "approved_tool_results": {},
         "rejected_step_ids": [],
+        "rejected_action_signatures": [],
         "final_answer": None,
         "last_turn_human_message_id": turn_id,
         "thread_id": thread_id,

@@ -341,33 +341,41 @@ class _PromptCachedChatOpenAI(ChatOpenAI):
         return not (self.temperature is not None and self.temperature > 0.7)
 
     def invoke(self, input: Any, config: Any = None, **kwargs: Any) -> Any:
-        if not self._should_use_cache(kwargs):
-            kwargs = self._apply_runtime_breaker(kwargs)
-            return super().invoke(input, config=config, **kwargs)
+        # Resolve routing once and use the same model for both the request and
+        # cache decision. Otherwise the breaker can open between the cache
+        # check and routing, causing fallback output to poison the primary key.
+        routed_kwargs = self._apply_runtime_breaker(kwargs)
+        use_cache = (
+            self._should_use_cache(kwargs)
+            and routed_kwargs.get("model") != _FALLBACK_ALIAS
+        )
+        if not use_cache:
+            return super().invoke(input, config=config, **routed_kwargs)
         messages = self._cache_messages(input)
         if messages is None:
-            kwargs = self._apply_runtime_breaker(kwargs)
-            return super().invoke(input, config=config, **kwargs)
+            return super().invoke(input, config=config, **routed_kwargs)
 
         cache = get_prompt_cache()
         temperature = float(self.temperature or 0.0)
         cached = cache.get_response(self._cache_alias, messages, temperature)
         if cached is not None:
             return AIMessage(content=cached)
-        kwargs = self._apply_runtime_breaker(kwargs)
-        response = super().invoke(input, config=config, **kwargs)
+        response = super().invoke(input, config=config, **routed_kwargs)
         if isinstance(response, AIMessage) and isinstance(response.content, str):
             cache.set_response(self._cache_alias, messages, temperature, response.content)
         return response
 
     async def ainvoke(self, input: Any, config: Any = None, **kwargs: Any) -> Any:
-        if not self._should_use_cache(kwargs):
-            kwargs = await self._apply_runtime_breaker_async(kwargs)
-            return await super().ainvoke(input, config=config, **kwargs)
+        routed_kwargs = await self._apply_runtime_breaker_async(kwargs)
+        use_cache = (
+            self._should_use_cache(kwargs)
+            and routed_kwargs.get("model") != _FALLBACK_ALIAS
+        )
+        if not use_cache:
+            return await super().ainvoke(input, config=config, **routed_kwargs)
         messages = self._cache_messages(input)
         if messages is None:
-            kwargs = await self._apply_runtime_breaker_async(kwargs)
-            return await super().ainvoke(input, config=config, **kwargs)
+            return await super().ainvoke(input, config=config, **routed_kwargs)
 
         cache = get_prompt_cache()
         temperature = float(self.temperature or 0.0)
@@ -376,8 +384,7 @@ class _PromptCachedChatOpenAI(ChatOpenAI):
         )
         if cached is not None:
             return AIMessage(content=cached)
-        kwargs = await self._apply_runtime_breaker_async(kwargs)
-        response = await super().ainvoke(input, config=config, **kwargs)
+        response = await super().ainvoke(input, config=config, **routed_kwargs)
         if isinstance(response, AIMessage) and isinstance(response.content, str):
             await asyncio.to_thread(
                 cache.set_response, self._cache_alias, messages, temperature, response.content

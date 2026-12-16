@@ -18,7 +18,13 @@ from src.agentic.llm.gateway import get_llm
 from src.agentic.memory.short_term import trim_messages_window
 from src.agentic.observability.metrics import LTM_RECALL_ERRORS_TOTAL, NODE_DURATION
 from src.agentic.observability.tracing import traced_operation
-from src.agentic.orchestrator.state import AgentState, Plan, PlannerPlan, Step
+from src.agentic.orchestrator.state import (
+    AgentState,
+    Plan,
+    PlannerPlan,
+    Step,
+    step_action_signature,
+)
 from src.agentic.safety.policy import get_policy_manager
 
 logger = logging.getLogger(__name__)
@@ -104,6 +110,48 @@ def _to_execution_plan(planner_plan: PlannerPlan | Plan | Any) -> Plan | None:
             for step in planner_plan.steps
         ],
     )
+
+
+def _carry_forward_completed_steps(previous: Plan, proposed: Plan) -> Plan:
+    """Keep completed high-risk work so replanning cannot replay side effects."""
+    completed = [
+        step.model_copy()
+        for step in previous.steps
+        if step.status == "completed" and step.risk_level == "high"
+    ]
+    completed_ids = {step.id for step in completed}
+    completed_signatures = {step_action_signature(step) for step in completed}
+    remaining = [
+        step
+        for step in proposed.steps
+        if step.id not in completed_ids
+        and step_action_signature(step) not in completed_signatures
+    ]
+    return proposed.model_copy(update={"steps": completed + remaining})
+
+
+def _mark_rejected_actions(
+    plan: Plan, rejected_signatures: set[str]
+) -> tuple[Plan, list[str]]:
+    """Make exact re-proposals of denied instructions terminal before dispatch."""
+    if not rejected_signatures:
+        return plan, []
+    blocked_ids: list[str] = []
+    steps: list[Step] = []
+    for step in plan.steps:
+        if step_action_signature(step) in rejected_signatures:
+            blocked_ids.append(step.id)
+            steps.append(
+                step.model_copy(
+                    update={
+                        "status": "failed",
+                        "output": "Action rejected by Human-in-the-Loop supervisor; not re-executed.",
+                    }
+                )
+            )
+        else:
+            steps.append(step)
+    return plan.model_copy(update={"steps": steps}), blocked_ids
 
 
 def _apply_risk_policy(plan: Plan) -> Plan:
@@ -353,6 +401,7 @@ async def planner_node(state: AgentState) -> dict[str, Any]:
                         "approved_tool_calls": {},
                         "approved_tool_results": {},
                         "rejected_step_ids": [],
+                        "rejected_action_signatures": [],
                         "final_answer": None,
                     }
                 )
@@ -477,38 +526,38 @@ async def planner_node(state: AgentState) -> dict[str, Any]:
                 # with the same (agent, input_query) made the replan a no-op:
                 # the rejected answer was returned unchanged. Keep replanned
                 # steps pending so they actually execute again.
-                return _with_turn_state(
-                    {
-                        "plan": plan,
-                        "current_step_index": 0,
-                        "messages": trimmed_msgs,
-                        "degraded": False,
-                        "degraded_reason": None,
-                    }
-                )
+                payload: dict[str, Any] = {
+                    "plan": plan,
+                    "current_step_index": 0,
+                    "messages": trimmed_msgs,
+                    "degraded": False,
+                    "degraded_reason": None,
+                }
+                if blocked_ids:
+                    payload["rejected_step_ids"] = list(
+                        dict.fromkeys([*state.rejected_step_ids, *blocked_ids])
+                    )
+                return _with_turn_state(payload)
         except Exception as e:
             logger.error(f"Structured planning failed ({e}). Using heuristic planner fallback.")
 
         fallback_plan = _heuristic_planner(user_query)
-        if state.plan and state.plan.steps and not state.reflection_notes:
-            completed_by_sig = {
-                (s.agent, s.input_query.strip()): s
-                for s in state.plan.steps
-                if s.status == "completed" and s.output
-            }
-            for new_step in fallback_plan.steps:
-                previous = completed_by_sig.get((new_step.agent, new_step.input_query.strip()))
-                if previous is not None:
-                    new_step.status = "completed"
-                    new_step.output = previous.output
-        return _with_turn_state(
-            {
-                "plan": fallback_plan,
-                "current_step_index": 0,
-                "messages": trimmed_msgs,
-                "degraded": True,
-                "degraded_reason": "planner_model_failure_heuristic_fallback",
-            }
+        if not is_new_turn and state.plan is not None:
+            fallback_plan = _carry_forward_completed_steps(state.plan, fallback_plan)
+        fallback_plan, blocked_ids = _mark_rejected_actions(
+            fallback_plan, rejected_signatures
         )
+        payload = {
+            "plan": fallback_plan,
+            "current_step_index": 0,
+            "messages": trimmed_msgs,
+            "degraded": True,
+            "degraded_reason": "planner_model_failure_heuristic_fallback",
+        }
+        if blocked_ids:
+            payload["rejected_step_ids"] = list(
+                dict.fromkeys([*state.rejected_step_ids, *blocked_ids])
+            )
+        return _with_turn_state(payload)
     finally:
         NODE_DURATION.labels(node_name="planner").observe(time.time() - start_t)

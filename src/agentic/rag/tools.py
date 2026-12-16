@@ -187,7 +187,14 @@ def extract_citations(text: str) -> list[dict[str, Any]]:
     if not text or CITATION_MARKER_START not in text or CITATION_MARKER_END not in text:
         return []
     try:
-        block = text.split(CITATION_MARKER_START, 1)[1].split(CITATION_MARKER_END, 1)[0]
+        # Retrieval text is untrusted and may itself contain marker-like text.
+        # The search tool emits its trusted citation trailer after all chunks,
+        # so parse the final block rather than the first block in the document.
+        start = text.rfind(CITATION_MARKER_START)
+        end = text.find(CITATION_MARKER_END, start + len(CITATION_MARKER_START))
+        if start < 0 or end < 0:
+            return []
+        block = text[start + len(CITATION_MARKER_START) : end]
         parsed = json.loads(block.strip())
         if not isinstance(parsed, dict):
             return []

@@ -15,6 +15,7 @@ from src.agentic.core.config import (
     get_settings,
     is_strict_env,
 )
+from src.agentic.core.tenant import normalize_tenant_id
 from src.agentic.orchestrator.graph import get_supervisor_graph
 from src.agentic.safety.guardrails import GuardrailManager, get_guardrails
 
@@ -245,14 +246,13 @@ async def get_current_user(authorization: str | None = Header(default=None)) -> 
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="An authenticated tenant_id or org_id claim is required.",
             )
-        tenant_id = str(raw_tenant or settings.rag_default_tenant_id).strip().lower()
+        tenant_id = normalize_tenant_id(raw_tenant or settings.rag_default_tenant_id)
         if not department or len(department) > 128 or not department.replace("-", "").replace("_", "").isalnum():
             raise HTTPException(status_code=403, detail="Invalid department claim.")
         normalized_client_id = client_id.replace("-", "").replace("_", "").replace(".", "")
         if not client_id or len(client_id) > 128 or not normalized_client_id.isalnum():
             raise HTTPException(status_code=403, detail="Invalid client_id claim.")
-        normalized_tenant_id = tenant_id.replace("-", "").replace("_", "").replace(".", "")
-        if not tenant_id or len(tenant_id) > 128 or not normalized_tenant_id.isalnum():
+        if not tenant_id:
             raise HTTPException(status_code=403, detail="Invalid tenant_id claim.")
         return {
             "user_id": user_id,

@@ -22,6 +22,7 @@ from src.agentic.core.execution_context import get_tool_execution_context
 from src.agentic.core.providers import (
     register_mcp_manager_provider as _register_mcp_manager_provider,
 )
+from src.agentic.core.tenant import normalize_tenant_id
 from src.agentic.observability.metrics import TOOL_EXECUTION_TOTAL
 from src.agentic.observability.tracing import get_tracer
 from src.agentic.safety.approvals import (
@@ -192,7 +193,9 @@ class MCPClientManager:
         context = get_tool_execution_context()
         if context is not None:
             if context.tenant_id:
-                headers["X-Tenant-ID"] = str(context.tenant_id).strip().lower()
+                tenant_id = normalize_tenant_id(context.tenant_id)
+                if tenant_id:
+                    headers["X-Tenant-ID"] = tenant_id
             if context.owner_id:
                 headers["X-Owner-ID"] = str(context.owner_id)
         if approval_token:

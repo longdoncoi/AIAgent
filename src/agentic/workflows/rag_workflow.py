@@ -14,6 +14,7 @@ from temporalio.exceptions import ApplicationError
 
 with workflow.unsafe.imports_passed_through():
     from src.agentic.core.config import get_settings
+    from src.agentic.core.tenant import normalize_tenant_id
     from src.agentic.rag.ingestion import delete_source, ingest_documents, ingest_single_document
 
 
@@ -56,7 +57,10 @@ async def ingest_delta_document_activity(event_data: dict[str, Any]) -> dict[str
 
     event_meta = event_data.get("metadata")
     meta_dict = event_meta if isinstance(event_meta, dict) else {}
-    tenant_id = str(meta_dict.get("tenant_id")).strip().lower() if meta_dict.get("tenant_id") else None
+    raw_tenant_id = meta_dict.get("tenant_id")
+    tenant_id = normalize_tenant_id(raw_tenant_id) if raw_tenant_id else None
+    if raw_tenant_id and not tenant_id:
+        raise ValueError("Delta metadata contains an invalid tenant_id.")
     owner_id = str(meta_dict.get("owner_id")).strip() if meta_dict.get("owner_id") else None
     acl = [str(x) for x in meta_dict["acl"]] if isinstance(meta_dict.get("acl"), list) else None
     department = str(meta_dict.get("department")).strip() if meta_dict.get("department") else None
@@ -273,6 +277,9 @@ class RagIngestionWorkflow:
         self._status: str = "pending"
         self._data_dir: str | None = None
         self._index_dir: str | None = None
+        self._data_dir_updated = False
+        self._index_dir_updated = False
+        self._activity_scheduled = False
         self._nodes_indexed: int = 0
         self._paused: bool = False
         self._cancel_requested: bool = False
@@ -282,6 +289,8 @@ class RagIngestionWorkflow:
     @workflow.signal
     async def pause(self) -> None:
         """Pause ingestion prior to starting activity execution."""
+        if self._activity_scheduled:
+            return
         self._paused = True
         if self._status == "running":
             self._status = "paused"
@@ -305,8 +314,10 @@ class RagIngestionWorkflow:
         """Validate and update target directories while ingestion is pending or paused."""
         if "data_dir" in config:
             self._data_dir = str(config["data_dir"]) if config["data_dir"] else None
+            self._data_dir_updated = True
         if "index_dir" in config:
             self._index_dir = str(config["index_dir"]) if config["index_dir"] else None
+            self._index_dir_updated = True
         return {
             "accepted": True,
             "data_dir": self._data_dir,
@@ -316,8 +327,15 @@ class RagIngestionWorkflow:
     @update_ingestion_paths.validator
     def validate_update_ingestion_paths(self, config: dict[str, Any]) -> None:
         """Reject ingestion path updates once execution has reached a terminal state."""
-        if self._status in {"completed", "failed", "cancelled"} or self._cancel_requested:
-            raise ValueError(f"Cannot update ingestion paths in state {self._status!r}.")
+        if (
+            self._status not in {"pending", "paused"}
+            or self._activity_scheduled
+            or self._cancel_requested
+        ):
+            raise ValueError(
+                "Ingestion paths can only be updated while pending or paused; "
+                f"current state is {self._status!r}."
+            )
         if not isinstance(config, dict) or (
             "data_dir" not in config and "index_dir" not in config
         ):
@@ -341,8 +359,10 @@ class RagIngestionWorkflow:
     async def run(
         self, data_dir: str | None = None, index_dir: str | None = None
     ) -> dict[str, Any]:
-        self._data_dir = data_dir
-        self._index_dir = index_dir
+        if not self._data_dir_updated:
+            self._data_dir = data_dir
+        if not self._index_dir_updated:
+            self._index_dir = index_dir
         self._status = "running"
         self._last_error = None
 
@@ -369,6 +389,7 @@ class RagIngestionWorkflow:
             maximum_attempts=3,
         )
         try:
+            self._activity_scheduled = True
             result = await workflow.execute_activity(
                 ingest_documents_activity,
                 args=[data_dir, index_dir],
