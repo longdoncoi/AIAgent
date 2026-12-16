@@ -197,6 +197,12 @@ def _pin_workflow_control_payload(
         # into a workflow belonging to a different tenant.
         memo_tenant = normalize_tenant_id((memo or {}).get("tenant_id"))
         memo_owner = str((memo or {}).get("owner_id") or "").strip()
+        if is_strict_env(settings) and (not memo_tenant or not memo_owner):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Workflow tenant and owner metadata are required for appended steps.",
+            )
+        pinned_tenant = memo_tenant or tenant_id
         # Metadata is security context, not workflow input. Rebuild it rather
         # than preserving client-supplied roles, department, or approval grants.
         clean["metadata"] = {

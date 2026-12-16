@@ -350,6 +350,17 @@ async def planner_node(state: AgentState) -> dict[str, Any]:
         if not user_query:
             user_query = "Process request"
 
+        rejected_signatures = (
+            set(state.rejected_action_signatures) if not is_new_turn else set()
+        )
+        if not is_new_turn and state.plan and state.rejected_step_ids:
+            rejected_ids = set(state.rejected_step_ids)
+            rejected_signatures.update(
+                step_action_signature(step)
+                for step in state.plan.steps
+                if step.id in rejected_ids
+            )
+
         if not is_new_turn and state.plan and state.rejected_step_ids:
             rejected_ids = set(state.rejected_step_ids)
             rejected_actions = [
@@ -520,6 +531,7 @@ async def planner_node(state: AgentState) -> dict[str, Any]:
                         if (step.agent, step.input_query.strip()) not in completed_signatures
                     ]
                     plan = plan.model_copy(update={"steps": completed + remaining})
+                plan, blocked_ids = _mark_rejected_actions(plan, rejected_signatures)
                 _apply_risk_policy(plan)
                 # A replan happens because the reflector judged the previous
                 # outputs insufficient. Reusing those exact outputs for a step
