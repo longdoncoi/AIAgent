@@ -582,6 +582,9 @@ class A2AAgentExecutor(AgentExecutor):
                     for item in (raw_prior if isinstance(raw_prior, list) else [])
                     if isinstance(item, dict) and item.get("tool_name")
                 ]
+                # Validate the user message/guardrail before a side-effecting
+                # approved call. A blocked request must never execute a tool.
+                continuation_messages: list[Any] = [await self._safe_message(request)]
                 output = await get_registered_mcp_manager()._invoke(
                     self.card.name, tool_name, **arguments
                 )
@@ -589,7 +592,6 @@ class A2AAgentExecutor(AgentExecutor):
                 # output". Re-enter the ReAct loop with any prior approved tool
                 # results from this step plus the new result so the agent can
                 # interpret them without losing earlier outputs.
-                continuation_messages: list[Any] = [await self._safe_message(request)]
                 for prev in prior_tool_results:
                     prev_call_id = f"approved-{uuid.uuid4().hex[:12]}"
                     prev_name = str(prev.get("tool_name") or "")

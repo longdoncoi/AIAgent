@@ -70,22 +70,10 @@ def sync_docstore_to_redis(
             )
             for nid, node in docs.items()
         }
-        existing_raw: dict[object, object] = {}
-        hgetall = getattr(client, "hgetall", None)
-        if callable(hgetall):
-            existing_raw = hgetall(redis_key) or {}
-        existing_ids = {
-            key.decode("utf-8") if isinstance(key, bytes) else str(key)
-            for key in existing_raw
-        }
-        stale_ids = existing_ids - set(mapping)
-        hdel = getattr(client, "hdel", None)
-        if stale_ids and callable(hdel):
-            hdel(redis_key, *sorted(stale_ids))
+        # A pod may only have a local delta, not the complete corpus. Its
+        # snapshot is therefore not authoritative for deleting shared IDs.
         if mapping:
             client.hset(redis_key, mapping=mapping)
-        elif hasattr(client, "delete"):
-            client.delete(redis_key)
     except Exception as exc:
         if settings.is_strict_environment:
             raise

@@ -329,6 +329,15 @@ class _PromptCachedChatOpenAI(ChatOpenAI):
         # not a plain string and must never be replayed from this cache.
         if not self._cache_enabled or kwargs:
             return False
+        # Cache entries are namespaced by the requested alias. While the
+        # breaker routes that request to another model, bypass both cache read
+        # and write so fallback output cannot poison the primary namespace.
+        if (
+            self._breaker_alias
+            and self._breaker_alias != _FALLBACK_ALIAS
+            and _circuit_breaker.should_fallback(self._breaker_alias)
+        ):
+            return False
         return not (self.temperature is not None and self.temperature > 0.7)
 
     def invoke(self, input: Any, config: Any = None, **kwargs: Any) -> Any:

@@ -312,7 +312,7 @@ Quy trình xử lý một yêu cầu hội thoại hoàn chỉnh qua 12 bước 
 ### Chi Tiết 12 Bước Vận Hành
 
 1. **Tiếp nhận yêu cầu (Client Request)**:
-   Client gửi request tới `POST /api/v1/chat/stream` kèm header `Authorization: Bearer <JWT>` (mang `sub`, `tenant_id`, `roles`), body `{thread_id, message}`.
+   Client gửi request tới `POST /api/v1/chat/stream` kèm header `Authorization: Bearer <JWT>` (mang `sub`, `tenant_id`, `roles`), body `{thread_id, query}`.
 2. **Kiểm soát tại Edge (L1 Edge & Security)**:
    FastAPI middleware gán `X-Request-ID`, kiểm tra IP allowlist/rate limit, xác thực chữ ký JWT, kiểm tra phạm vi quyền (scope `chat:invoke`). Thread ID được namespace dạng `{tenant_id}:{user_id}:{thread_id}` chống truy cập chéo.
 3. **Phòng vệ đầu vào (L8 Input Guard)**:
@@ -336,7 +336,7 @@ Quy trình xử lý một yêu cầu hội thoại hoàn chỉnh qua 12 bước 
 10. **Lọc dữ liệu đầu ra (L8 Output Guard - StreamGuard Buffer)**:
     Sử dụng kỹ thuật cửa sổ trượt (Sliding Window Hold Buffer) với kích thước `stream_hold_chars` (mặc định 48 ký tự). Giữ lại đoạn đệm cuối để các chuỗi PII (kể cả số điện thoại VN có khoảng trắng, API key chạy trước phone) không bị chia tách giữa các chunk token trước khi đẩy ra ngoài.
 11. **Truyền luồng sự kiện (L1 SSE Streaming)**:
-    FastAPI đẩy trực tiếp các Server-Sent Events về Client theo chuẩn: `token` (văn bản sinh), `tool_call` (tên và tham số công cụ), `tool_result`, `interrupt` (yêu cầu duyệt), và `done`.
+    FastAPI đẩy các Server-Sent Events về Client: `token` (văn bản sinh), `final` (câu trả lời cuối), `interrupt` (yêu cầu duyệt), cùng `error` khi stream gặp lỗi. Chi tiết sự kiện tool nội bộ không được phát thành event SSE riêng.
 12. **Ghi nhận trạng thái, Audit Chain & Đo lường (Post-Execution)**:
     Sau khi chuỗi streaming hoàn tất:
     - Trạng thái được ghi vào PostgreSQL Checkpointer (`checkpoint_hmac_secret` hỗ trợ xoay vòng via `checkpoint_hmac_previous_secrets`).

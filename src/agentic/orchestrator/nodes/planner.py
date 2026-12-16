@@ -302,6 +302,19 @@ async def planner_node(state: AgentState) -> dict[str, Any]:
         if not user_query:
             user_query = "Process request"
 
+        if not is_new_turn and state.plan and state.rejected_step_ids:
+            rejected_ids = set(state.rejected_step_ids)
+            rejected_actions = [
+                f"{step.title}: {step.description}"
+                for step in state.plan.steps
+                if step.id in rejected_ids
+            ]
+            if rejected_actions:
+                user_query += (
+                    "\n\nHuman-denied actions that must not be proposed or executed again: "
+                    + "; ".join(rejected_actions)
+                )
+
         # Reuse an existing plan only within the SAME turn when not replanning.
         if (
             not is_new_turn
@@ -352,7 +365,6 @@ async def planner_node(state: AgentState) -> dict[str, Any]:
                 payload["approved_tool_call_digests"] = {}
                 payload["approved_tool_calls"] = {}
                 payload["approved_tool_results"] = {}
-                payload["rejected_step_ids"] = []
                 payload["approval_granted"] = None
             return payload
 
@@ -444,6 +456,21 @@ async def planner_node(state: AgentState) -> dict[str, Any]:
             planner_plan = await structured_llm.ainvoke(messages)
             plan = _to_execution_plan(planner_plan)
             if plan is not None and plan.steps:
+                if not is_new_turn and state.plan is not None:
+                    # A replan must not replay side-effecting work which already
+                    # completed. Carry its original result into the new plan.
+                    completed = [
+                        step for step in state.plan.steps
+                        if step.status == "completed" and step.output
+                    ]
+                    completed_signatures = {
+                        (step.agent, step.input_query.strip()) for step in completed
+                    }
+                    remaining = [
+                        step for step in plan.steps
+                        if (step.agent, step.input_query.strip()) not in completed_signatures
+                    ]
+                    plan = plan.model_copy(update={"steps": completed + remaining})
                 _apply_risk_policy(plan)
                 # A replan happens because the reflector judged the previous
                 # outputs insufficient. Reusing those exact outputs for a step

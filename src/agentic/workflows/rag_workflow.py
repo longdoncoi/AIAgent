@@ -358,6 +358,10 @@ class RagIngestionWorkflow:
             )
 
         self._status = "running"
+        # Updates may arrive while the workflow is paused. Capture the current
+        # workflow state only when scheduling the activity, not at run start.
+        data_dir = self._data_dir
+        index_dir = self._index_dir
         retry_policy = RetryPolicy(
             initial_interval=timedelta(seconds=5),
             backoff_coefficient=2.0,

@@ -1,6 +1,7 @@
 """Chat API endpoints supporting standard JSON and SSE Streaming."""
 
 import asyncio
+import contextlib
 import inspect
 import json
 import logging
@@ -603,16 +604,44 @@ async def _bounded_graph_events(
     still stream a result for a thread another replica now owns.
     """
     timeout = float(get_settings().graph_execution_timeout_seconds)
+    deadline = asyncio.get_running_loop().time() + timeout
+    events = graph.astream_events(initial_input, config=config, version="v2")
     try:
-        async with asyncio.timeout(timeout):
-            async for event in graph.astream_events(
-                initial_input, config=config, version="v2"
-            ):
-                if lease_lost is not None and lease_lost.is_set():
-                    raise ExecutionLeaseLost(
-                        "thread lease lost during streaming execution"
-                    )
-                yield event
+        while True:
+            if lease_lost is not None and lease_lost.is_set():
+                raise ExecutionLeaseLost("thread lease lost during streaming execution")
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                raise TimeoutError
+            next_event = asyncio.create_task(anext(events))
+            lease_waiter = (
+                asyncio.create_task(lease_lost.wait()) if lease_lost is not None else None
+            )
+            waiters = {next_event}
+            if lease_waiter is not None:
+                waiters.add(lease_waiter)
+            done, _ = await asyncio.wait(
+                waiters, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
+            )
+            if lease_waiter is not None and lease_waiter in done:
+                next_event.cancel()
+                with contextlib.suppress(asyncio.CancelledError, StopAsyncIteration):
+                    await next_event
+                raise ExecutionLeaseLost("thread lease lost during streaming execution")
+            if next_event not in done:
+                next_event.cancel()
+                with contextlib.suppress(asyncio.CancelledError, StopAsyncIteration):
+                    await next_event
+                raise TimeoutError
+            if lease_waiter is not None:
+                lease_waiter.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await lease_waiter
+            try:
+                event = next_event.result()
+            except StopAsyncIteration:
+                break
+            yield event
     except ExecutionLeaseLost:
         yield {
             "__stream_error__": (
@@ -621,6 +650,9 @@ async def _bounded_graph_events(
         }
     except TimeoutError:
         yield {"__stream_error__": "Agent execution timed out."}
+    finally:
+        with contextlib.suppress(Exception):
+            await events.aclose()
 
 
 async def _stream_event_generator(

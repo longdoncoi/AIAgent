@@ -157,6 +157,9 @@ def test_append_step_payload_is_pinned_to_workflow_identity() -> None:
             "metadata": {
                 "tenant_id": "tenant-b",
                 "owner_id": "mallory",
+                "user_roles": ["admin"],
+                "department": "finance",
+                "approved_tool_call": {"tool_name": "dangerous"},
                 "approval_token": "keep-me",
                 "custom": 1,
             },
@@ -170,9 +173,7 @@ def test_append_step_payload_is_pinned_to_workflow_identity() -> None:
     assert isinstance(pinned, dict)
     assert pinned["metadata"]["tenant_id"] == "tenant-a"
     assert pinned["metadata"]["owner_id"] == "alice"
-    # Non-identity metadata is preserved (grants remain verifier-bound).
-    assert pinned["metadata"]["approval_token"] == "keep-me"
-    assert pinned["metadata"]["custom"] == 1
+    assert pinned["metadata"] == {"tenant_id": "tenant-a", "owner_id": "alice"}
 
     # A platform admin still cannot append into another tenant's workflow:
     # the verified workflow memo is authoritative over the caller claim.

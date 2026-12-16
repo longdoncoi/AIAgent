@@ -94,7 +94,7 @@ def test_cache_client_uses_shared_redis(monkeypatch: pytest.MonkeyPatch) -> None
     assert calls == ["redis://cache:6379/0"]
 
 
-def test_sync_docstore_writes_mapping_and_prunes_stale(
+def test_sync_docstore_writes_mapping_without_pruning_unknown_ids(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     client = _FakeClient({"old-node": b"payload"})
@@ -116,10 +116,10 @@ def test_sync_docstore_writes_mapping_and_prunes_stale(
     assert key == docstore_redis_key(tmp_path)
     payload = json.loads(mapping["node-1"])
     assert payload == {"text": "hello", "metadata": {"source": "policy.md"}}
-    assert client.hdel_calls == [(key, ("old-node",))]
+    assert client.hdel_calls == []
 
 
-def test_sync_docstore_empty_corpus_deletes_mirror(
+def test_sync_docstore_empty_local_delta_does_not_delete_mirror(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     client = _FakeClient()
@@ -129,7 +129,7 @@ def test_sync_docstore_empty_corpus_deletes_mirror(
         SimpleNamespace(docstore=SimpleNamespace(docs={})), tmp_path, _settings()
     )
 
-    assert client.delete_calls == [docstore_redis_key(tmp_path)]
+    assert client.delete_calls == []
 
 
 def test_sync_docstore_strict_failure_propagates(

@@ -197,12 +197,12 @@ def _pin_workflow_control_payload(
         memo_tenant = str((memo or {}).get("tenant_id") or "").strip().lower()
         pinned_tenant = memo_tenant or tenant_id
         memo_owner = str((memo or {}).get("owner_id") or "").strip()
-        metadata = clean.get("metadata")
-        meta = dict(metadata) if isinstance(metadata, dict) else {}
-        meta["tenant_id"] = pinned_tenant
-        if memo_owner or caller_id:
-            meta["owner_id"] = memo_owner or caller_id
-        clean["metadata"] = meta
+        # Metadata is security context, not workflow input. Rebuild it rather
+        # than preserving client-supplied roles, department, or approval grants.
+        clean["metadata"] = {
+            "tenant_id": pinned_tenant,
+            "owner_id": memo_owner or caller_id,
+        }
         return clean
     if name in _CDC_CONTROL_NAMES:
         doc_id = str(clean.get("doc_id") or "").strip()

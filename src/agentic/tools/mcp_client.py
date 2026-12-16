@@ -336,6 +336,10 @@ class MCPClientManager:
 
         req_headers = headers if headers is not None else self._s2s_headers()
         use_streamable_http = self._resolve_streamable_transport(url)
+        # MCP/AnyIO session streams are task-affine: enter, use, and close the
+        # session in the request task. Pool only the HTTP client, never the
+        # ClientSession/exit stack across request tasks.
+        ephemeral_session = True
         if use_streamable_http:
             from mcp.client.streamable_http import streamable_http_client
 
@@ -345,7 +349,7 @@ class MCPClientManager:
             # application lifespan. Keep their AnyIO cancel scope in the same
             # task that entered it; production managers retain the pooled
             # session lifecycle below and are closed by application shutdown.
-            if getattr(self.settings, "mcp_ephemeral_sessions", False):
+            if ephemeral_session:
                 hdr_token = _MCP_REQUEST_HEADERS.set(req_headers)
                 try:
                     async with streamable_http_client(
@@ -355,7 +359,6 @@ class MCPClientManager:
                         return await operation(session)
                 finally:
                     _MCP_REQUEST_HEADERS.reset(hdr_token)
-                    await self.aclose()
 
             loop = asyncio.get_running_loop()
             session_key = (id(loop), url)
@@ -401,7 +404,7 @@ class MCPClientManager:
         # connection time, unlike Streamable HTTP's per-request hook.
         from mcp.client.sse import sse_client
 
-        if getattr(self.settings, "mcp_ephemeral_sessions", False):
+        if ephemeral_session:
             async with (
                 sse_client(
                     url,
