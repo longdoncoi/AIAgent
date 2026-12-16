@@ -620,27 +620,26 @@ async def _bounded_graph_events(
             waiters = {next_event}
             if lease_waiter is not None:
                 waiters.add(lease_waiter)
-            reached_end = False
+            done, _ = await asyncio.wait(
+                waiters, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
+            )
+            if lease_waiter is not None and lease_waiter in done:
+                next_event.cancel()
+                with contextlib.suppress(asyncio.CancelledError, StopAsyncIteration):
+                    await next_event
+                raise ExecutionLeaseLost("thread lease lost during streaming execution")
+            if next_event not in done:
+                next_event.cancel()
+                with contextlib.suppress(asyncio.CancelledError, StopAsyncIteration):
+                    await next_event
+                raise TimeoutError
+            if lease_waiter is not None:
+                lease_waiter.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await lease_waiter
             try:
-                done, _ = await asyncio.wait(
-                    waiters, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
-                )
-                if lease_waiter is not None and lease_waiter in done:
-                    raise ExecutionLeaseLost("thread lease lost during streaming execution")
-                if next_event not in done:
-                    raise TimeoutError
-                try:
-                    event = next_event.result()
-                except StopAsyncIteration:
-                    reached_end = True
-            finally:
-                # Cancellation may come from a disconnected SSE consumer while
-                # asyncio.wait is suspended; always stop and join both child tasks.
-                for task in waiters:
-                    if not task.done():
-                        task.cancel()
-                await asyncio.gather(*waiters, return_exceptions=True)
-            if reached_end:
+                event = next_event.result()
+            except StopAsyncIteration:
                 break
             yield event
     except ExecutionLeaseLost:
