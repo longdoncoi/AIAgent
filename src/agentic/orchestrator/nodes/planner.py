@@ -517,20 +517,7 @@ async def planner_node(state: AgentState) -> dict[str, Any]:
             plan = _to_execution_plan(planner_plan)
             if plan is not None and plan.steps:
                 if not is_new_turn and state.plan is not None:
-                    # A replan must not replay side-effecting work which already
-                    # completed. Carry its original result into the new plan.
-                    completed = [
-                        step for step in state.plan.steps
-                        if step.status == "completed" and step.output
-                    ]
-                    completed_signatures = {
-                        (step.agent, step.input_query.strip()) for step in completed
-                    }
-                    remaining = [
-                        step for step in plan.steps
-                        if (step.agent, step.input_query.strip()) not in completed_signatures
-                    ]
-                    plan = plan.model_copy(update={"steps": completed + remaining})
+                    plan = _carry_forward_completed_steps(state.plan, plan)
                 plan, blocked_ids = _mark_rejected_actions(plan, rejected_signatures)
                 _apply_risk_policy(plan)
                 # A replan happens because the reflector judged the previous
@@ -538,7 +525,7 @@ async def planner_node(state: AgentState) -> dict[str, Any]:
                 # with the same (agent, input_query) made the replan a no-op:
                 # the rejected answer was returned unchanged. Keep replanned
                 # steps pending so they actually execute again.
-                payload: dict[str, Any] = {
+                payload: dict[str, object] = {
                     "plan": plan,
                     "current_step_index": 0,
                     "messages": trimmed_msgs,

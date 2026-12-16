@@ -620,9 +620,20 @@ async def _bounded_graph_events(
             waiters = {next_event}
             if lease_waiter is not None:
                 waiters.add(lease_waiter)
-            done, _ = await asyncio.wait(
-                waiters, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
-            )
+            try:
+                done, _ = await asyncio.wait(
+                    waiters, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
+                )
+            except asyncio.CancelledError:
+                next_event.cancel()
+                if lease_waiter is not None:
+                    lease_waiter.cancel()
+                    await asyncio.gather(
+                        next_event, lease_waiter, return_exceptions=True
+                    )
+                else:
+                    await asyncio.gather(next_event, return_exceptions=True)
+                raise
             if lease_waiter is not None and lease_waiter in done:
                 next_event.cancel()
                 with contextlib.suppress(asyncio.CancelledError, StopAsyncIteration):
