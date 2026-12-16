@@ -364,7 +364,7 @@ async def planner_node(state: AgentState) -> dict[str, Any]:
         if not is_new_turn and state.plan and state.rejected_step_ids:
             rejected_ids = set(state.rejected_step_ids)
             rejected_actions = [
-                f"{step.title}: {step.description}"
+                f"{step.description}: {step.input_query}"
                 for step in state.plan.steps
                 if step.id in rejected_ids
             ]
