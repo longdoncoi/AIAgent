@@ -9,6 +9,7 @@ from typing import Any
 
 from src.agentic.core.config import get_settings, is_strict_env
 from src.agentic.core.redis import get_redis_client
+from src.agentic.core.tenant import normalize_tenant_id
 
 _PREFIX = "agentic:approval:pending:"
 _LOCAL_LOCK = threading.Lock()
@@ -16,7 +17,10 @@ _LOCAL: dict[str, dict[str, Any]] = {}
 
 
 def _key(tenant_id: str, thread_id: str) -> str:
-    return f"{_PREFIX}{tenant_id}:{thread_id}"
+    tenant = normalize_tenant_id(tenant_id)
+    if not tenant:
+        raise ValueError("Pending approvals require a valid tenant_id")
+    return f"{_PREFIX}{tenant}:{thread_id}"
 
 
 def _client() -> Any | None:
@@ -32,7 +36,7 @@ def _client() -> Any | None:
 
 def save_pending_approval(record: dict[str, Any]) -> None:
     """Upsert one pending approval in durable state Redis."""
-    tenant_id = str(record.get("tenant_id") or "").strip().lower()
+    tenant_id = normalize_tenant_id(record.get("tenant_id"))
     thread_id = str(record.get("thread_id") or "").strip()
     if not tenant_id or not thread_id:
         raise ValueError("Pending approvals require tenant_id and thread_id")
@@ -59,7 +63,7 @@ def save_pending_approval(record: dict[str, Any]) -> None:
 def get_pending_approval(tenant_id: str, thread_id: str) -> dict[str, Any] | None:
     settings = get_settings()
     client = _client()
-    key = _key(tenant_id.strip().lower(), thread_id)
+    key = _key(tenant_id, thread_id)
     if client is not None:
         try:
             raw = client.get(key)
@@ -78,7 +82,9 @@ def get_pending_approval(tenant_id: str, thread_id: str) -> dict[str, Any] | Non
 
 
 def list_pending_approvals(tenant_id: str) -> list[dict[str, Any]]:
-    tenant = tenant_id.strip().lower()
+    tenant = normalize_tenant_id(tenant_id)
+    if not tenant:
+        raise ValueError("Pending approvals require a valid tenant_id")
     pattern = f"{_PREFIX}{tenant}:*"
     settings = get_settings()
     client = _client()
@@ -106,7 +112,7 @@ def list_pending_approvals(tenant_id: str) -> list[dict[str, Any]]:
 
 def delete_pending_approval(tenant_id: str, thread_id: str) -> None:
     settings = get_settings()
-    key = _key(tenant_id.strip().lower(), thread_id)
+    key = _key(tenant_id, thread_id)
     client = _client()
     if client is not None:
         try:

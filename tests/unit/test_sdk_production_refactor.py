@@ -7,6 +7,7 @@ import base64
 import json
 import socket
 import threading
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -166,9 +167,23 @@ async def test_mcp_resources_and_prompts_real_streamable_http(
     get_settings.cache_clear()
 
     try:
-        mcp_app = secure_mcp_app(
+        authenticated_app = secure_mcp_app(
             repo_server.mcp.streamable_http_app(stateless_http=True, json_response=True)
         )
+        observed_headers: list[dict[str, str]] = []
+
+        class _CaptureHeaders:
+            async def __call__(self, scope, receive, send) -> None:
+                if scope.get("type") == "http" and scope.get("method") == "POST":
+                    observed_headers.append(
+                        {
+                            key.decode("latin-1").lower(): value.decode("latin-1")
+                            for key, value in scope.get("headers", [])
+                        }
+                    )
+                await authenticated_app(scope, receive, send)
+
+        mcp_app = _CaptureHeaders()
         server = uvicorn.Server(uvicorn.Config(mcp_app, host="127.0.0.1", port=port, log_level="error"))
         thread = threading.Thread(target=server.run, daemon=True)
         thread.start()
@@ -201,10 +216,156 @@ async def test_mcp_resources_and_prompts_real_streamable_http(
             "code_review", {"file_path": "pyproject.toml"}, server="repo"
         )
         assert "agentic-platform" in rendered[0]["content"]
+
+        observed_headers.clear()
+        async def _list_resources(session):
+            return await session.list_resources()
+
+        url = f"http://127.0.0.1:{port}/mcp"
+        await asyncio.gather(
+            mgr._with_remote_session(
+                url,
+                _list_resources,
+                headers={
+                    "X-Internal-Service-Token": "mcp-res-token",
+                    "X-Internal-Service-Name": "supervisor",
+                    "X-Tenant-ID": "tenant-a",
+                    "X-Approval-Grant": "grant-a",
+                },
+            ),
+            mgr._with_remote_session(
+                url,
+                _list_resources,
+                headers={
+                    "X-Internal-Service-Token": "mcp-res-token",
+                    "X-Internal-Service-Name": "supervisor",
+                    "X-Tenant-ID": "tenant-b",
+                    "X-Approval-Grant": "grant-b",
+                },
+            ),
+        )
+        assert observed_headers
+        assert all(
+            (headers.get("x-tenant-id"), headers.get("x-approval-grant"))
+            in {("tenant-a", "grant-a"), ("tenant-b", "grant-b")}
+            for headers in observed_headers
+        )
+        assert {headers.get("x-tenant-id") for headers in observed_headers} >= {
+            "tenant-a",
+            "tenant-b",
+        }
     finally:
         if "server" in locals():
             server.should_exit = True
             thread.join(timeout=3.0)
+        get_settings.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_mcp_concurrent_tenants_keep_request_headers_isolated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify real streamable-HTTP transport tasks preserve each caller's identity."""
+    from mcp.server.mcpserver import MCPServer
+
+    from src.agentic.tools.servers.security import current_mcp_tenant
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    monkeypatch.setenv("REQUIRE_AUTHENTICATION", "true")
+    monkeypatch.setenv("S2S_INTERNAL_TOKEN", "mcp-tenant-isolation-token")
+    get_settings.cache_clear()
+
+    observed_headers: list[dict[str, str]] = []
+    mcp_server = MCPServer("tenant_echo")
+
+    @mcp_server.resource(
+        "repo://tenant/current",
+        name="tenant_current",
+        title="Authenticated tenant",
+        description="Returns the tenant authenticated for this MCP request.",
+        mime_type="text/plain",
+    )
+    async def echo_tenant() -> str:
+        return current_mcp_tenant() or "missing-tenant"
+
+    class _CaptureHeaders:
+        def __init__(self, app: Any) -> None:
+            self.app = app
+
+        async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+            if scope.get("type") == "http" and scope.get("method") == "POST":
+                observed_headers.append(
+                    {
+                        key.decode("latin-1").lower(): value.decode("latin-1")
+                        for key, value in scope.get("headers", [])
+                    }
+                )
+            await self.app(scope, receive, send)
+
+    app = _CaptureHeaders(
+        secure_mcp_app(
+            mcp_server.streamable_http_app(stateless_http=True, json_response=True)
+        )
+    )
+    server = uvicorn.Server(
+        uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+    )
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    manager = MCPClientManager()
+    manager.settings = Settings(
+        environment="test",
+        require_authentication=True,
+        s2s_internal_token="mcp-tenant-isolation-token",
+        mcp_transport="streamable-http",
+        use_remote_mcp=True,
+    )
+    url = f"http://127.0.0.1:{port}/mcp"
+
+    async def _call(tenant: str, grant: str) -> str:
+        async def _invoke(session: Any) -> str:
+            result = await session.read_resource("repo://tenant/current")
+            return str(result.contents[0].text)
+
+        return await manager._with_remote_session(
+            url,
+            _invoke,
+            headers={
+                "X-Internal-Service-Token": "mcp-tenant-isolation-token",
+                "X-Internal-Service-Name": "supervisor",
+                "X-Tenant-ID": tenant,
+                "X-Approval-Grant": grant,
+            },
+        )
+
+    try:
+        for _ in range(100):
+            if server.started:
+                break
+            await asyncio.sleep(0.05)
+        assert server.started
+        result_a, result_b = await asyncio.gather(
+            _call("tenant-a", "grant-a"), _call("tenant-b", "grant-b")
+        )
+        assert result_a == "tenant-a"
+        assert result_b == "tenant-b"
+        assert observed_headers
+        assert all(
+            (headers.get("x-tenant-id"), headers.get("x-approval-grant"))
+            in {("tenant-a", "grant-a"), ("tenant-b", "grant-b")}
+            for headers in observed_headers
+        )
+        assert {headers.get("x-tenant-id") for headers in observed_headers} == {
+            "tenant-a",
+            "tenant-b",
+        }
+    finally:
+        await manager.aclose()
+        server.should_exit = True
+        thread.join(timeout=3.0)
         get_settings.cache_clear()
 
 
@@ -485,24 +646,48 @@ async def test_temporal_rag_workflows_signals_and_queries() -> None:
     rag_wf = RagIngestionWorkflow()
     await rag_wf.pause()
     assert rag_wf.get_progress()["paused"] is True
+    activity_args: list[list[str | None]] = []
 
     async def fake_rag_wait(predicate) -> None:
+        await rag_wf.update_ingestion_paths(
+            {"data_dir": "data/paused-raw", "index_dir": "data/paused-index"}
+        )
         await rag_wf.resume()
+
+    async def fake_ingest_activity(_activity, *, args, **_kwargs):
+        activity_args.append(args)
+        await rag_wf.pause()
+        assert rag_wf.get_progress()["status"] == "running"
+        with pytest.raises(ValueError, match="only be updated while pending or paused"):
+            rag_wf.validate_update_ingestion_paths({"data_dir": "data/too-late"})
+        return {"status": "completed", "nodes_indexed": 42}
 
     with (
         patch("temporalio.workflow.in_workflow", return_value=True),
         patch("temporalio.workflow.wait_condition", side_effect=fake_rag_wait),
-        patch(
-            "temporalio.workflow.execute_activity",
-            new_callable=AsyncMock,
-            return_value={"status": "completed", "nodes_indexed": 42},
-        ),
+        patch("temporalio.workflow.execute_activity", side_effect=fake_ingest_activity),
     ):
         res = await rag_wf.run("data/raw", "data/index")
     assert res["nodes_indexed"] == 42
+    assert activity_args == [["data/paused-raw", "data/paused-index"]]
     progress = rag_wf.get_progress()
     assert progress["status"] == "completed"
     assert progress["nodes_indexed"] == 42
+
+    pending_update_wf = RagIngestionWorkflow()
+    await pending_update_wf.update_ingestion_paths({"data_dir": "data/pending-raw"})
+    pending_activity_args: list[list[str | None]] = []
+
+    async def fake_pending_activity(_activity, *, args, **_kwargs):
+        pending_activity_args.append(args)
+        return {"status": "completed", "nodes_indexed": 1}
+
+    with (
+        patch("temporalio.workflow.in_workflow", return_value=False),
+        patch("temporalio.workflow.execute_activity", side_effect=fake_pending_activity),
+    ):
+        await pending_update_wf.run("data/initial-raw", "data/initial-index")
+    assert pending_activity_args == [["data/pending-raw", "data/initial-index"]]
 
     rag_cancel = RagIngestionWorkflow()
     await rag_cancel.cancel_ingestion("Stop ingest")

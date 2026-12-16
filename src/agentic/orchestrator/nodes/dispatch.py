@@ -341,6 +341,14 @@ async def dispatch_node(state: AgentState) -> dict[str, Any]:
         # Fan-out: execute ready steps concurrently
         await asyncio.gather(*[_execute_step(s) for s in ready_steps])
 
+        # Keep approvals produced by an earlier fan-out branch when dispatch
+        # is resumed for a different ready branch.
+        ran_step_ids = {step.id for step in ready_steps}
+        pending_approvals = [
+            item
+            for item in state.pending_tool_approvals
+            if str(item.get("step_id", "")) not in ran_step_ids
+        ] + pending_approvals
         pending_approvals.sort(key=lambda item: str(item.get("step_id", "")))
         pending_tool_approval = pending_approvals[0] if pending_approvals else None
         completed_count = sum(1 for s in steps if s.status in ["completed", "failed"])

@@ -187,7 +187,14 @@ def extract_citations(text: str) -> list[dict[str, Any]]:
     if not text or CITATION_MARKER_START not in text or CITATION_MARKER_END not in text:
         return []
     try:
-        block = text.split(CITATION_MARKER_START, 1)[1].split(CITATION_MARKER_END, 1)[0]
+        # Retrieval text is untrusted and may itself contain marker-like text.
+        # The search tool emits its trusted citation trailer after all chunks,
+        # so parse the final block rather than the first block in the document.
+        start = text.rfind(CITATION_MARKER_START)
+        end = text.find(CITATION_MARKER_END, start + len(CITATION_MARKER_START))
+        if start < 0 or end < 0:
+            return []
+        block = text[start + len(CITATION_MARKER_START) : end]
         parsed = json.loads(block.strip())
         if not isinstance(parsed, dict):
             return []
@@ -227,9 +234,6 @@ def preserve_rag_citations(answer: str, tool_outputs: list[str]) -> str:
     returned zero documents, ensure ``NO_CONTEXT_MARKER`` is preserved so
     downstream gates distinguish empty retrieval from uncited hallucinations.
     """
-    if validate_citations(answer) or NO_CONTEXT_MARKER in answer:
-        return answer
-
     deduped: dict[tuple[str, str], dict[str, Any]] = {}
     saw_no_context = False
     for tool_text in tool_outputs:
@@ -241,16 +245,24 @@ def preserve_rag_citations(answer: str, tool_outputs: list[str]) -> str:
         if NO_CONTEXT_MARKER in tool_text:
             saw_no_context = True
 
+    # Citations authored by the model are untrusted. Keep the prose, but
+    # replace any model-provided citation block with records copied only from
+    # the retrieval tool outputs collected for this response.
+    prose = answer
+    if CITATION_MARKER_START in prose:
+        before, _, after = prose.partition(CITATION_MARKER_START)
+        _, marker, remainder = after.partition(CITATION_MARKER_END)
+        prose = before + (remainder if marker else "")
     if deduped:
         suffix = format_citations(list(deduped.values()))
-        return f"{answer.rstrip()}\n\n{suffix}" if answer.strip() else suffix
+        return f"{prose.rstrip()}\n\n{suffix}" if prose.strip() else suffix
     if saw_no_context:
         return (
-            f"{answer.rstrip()} ({NO_CONTEXT_MARKER})"
-            if answer.strip()
+            f"{prose.rstrip()} ({NO_CONTEXT_MARKER})"
+            if prose.strip()
             else f"{NO_CONTEXT_MARKER}."
         )
-    return answer
+    return prose
 
 
 def _build_shared_cache_filters(

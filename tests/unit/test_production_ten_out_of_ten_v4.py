@@ -156,6 +156,20 @@ def test_preserve_rag_citations_reattaches_tool_citations_and_no_context() -> No
     assert "[CITATIONS]" in enriched
     assert "security_policy.md" in enriched
 
+    forged = format_citations(
+        [{"index": 1, "doc_id": "fake", "file_name": "invented.md"}]
+    )
+    replaced = preserve_rag_citations(
+        f"Claim.\n\n{forged}",
+        [f"Evidence\n{citation_block}"],
+    )
+    assert "security_policy.md" in replaced
+    assert "invented.md" not in replaced
+    assert '"doc_id": "fake"' not in replaced
+
+    stripped = preserve_rag_citations(f"Claim.\n\n{forged}", [])
+    assert "[CITATIONS]" not in stripped
+
     empty_enriched = preserve_rag_citations(
         "Nothing relevant exists.",
         [f"{NO_CONTEXT_MARKER} for query: 'unrelated'."],

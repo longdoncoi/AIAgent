@@ -11,6 +11,7 @@ import regex as safe_regex
 
 from src.agentic.core.config import get_settings, is_strict_env
 from src.agentic.core.execution_context import get_tool_execution_context
+from src.agentic.core.tenant import normalize_tenant_id
 from src.agentic.tools.servers.security import current_mcp_tenant
 
 # mcp>=2.0.0 exposes MCPServer; retain FastMCP import compatibility for legacy v1 deployments.
@@ -47,17 +48,13 @@ DENIED_READ_PATTERNS = {
 }
 
 
-_TENANT_PATH_RE = re.compile(r"^[a-z0-9_.-]{1,128}$")
-
-
 def _current_tenant() -> str | None:
     """Resolve the authenticated tenant for this tool invocation."""
     tenant = current_mcp_tenant()
     if not tenant:
         context = get_tool_execution_context()
         tenant = context.tenant_id if context is not None else None
-    cleaned = str(tenant or "").strip().lower()
-    return cleaned if _TENANT_PATH_RE.fullmatch(cleaned) else None
+    return normalize_tenant_id(tenant) or None
 
 
 def _is_strict() -> bool:

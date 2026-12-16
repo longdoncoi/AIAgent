@@ -658,17 +658,6 @@ class RedisSaver(RedisBlobMixin, MemorySaver):
                     if not members:
                         return None
                     target_id = self._latest_checkpoint_id(members)
-                    local_latest = super().get_tuple(
-                        {
-                            "configurable": {
-                                "thread_id": thread_id,
-                                "checkpoint_ns": checkpoint_ns,
-                                "checkpoint_id": target_id,
-                            }
-                        }
-                    )
-                    if local_latest is not None:
-                        return local_latest
 
                 r_key = self._redis_key(thread_id, checkpoint_ns, target_id)
                 raw_payload = self._redis_client.get(r_key)
@@ -728,17 +717,6 @@ class RedisSaver(RedisBlobMixin, MemorySaver):
                     if not members:
                         return None
                     target_id = self._latest_checkpoint_id(members)
-                    local_latest = await asyncio.to_thread(MemorySaver.get_tuple, self,
-                        {
-                            "configurable": {
-                                "thread_id": thread_id,
-                                "checkpoint_ns": checkpoint_ns,
-                                "checkpoint_id": target_id,
-                            }
-                        }
-                    )
-                    if local_latest is not None:
-                        return local_latest
 
                 r_key = self._redis_key(thread_id, checkpoint_ns, target_id)
                 raw_payload = await self._async_redis_client.get(r_key)

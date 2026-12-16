@@ -19,6 +19,7 @@ from src.agentic.api.deps import (
 )
 from src.agentic.cache.rag_cache import get_rag_cache
 from src.agentic.core.config import Settings, get_settings, is_strict_env
+from src.agentic.core.tenant import normalize_tenant_id
 from src.agentic.llm.gateway import reload_gateway_config
 from src.agentic.memory.data_lifecycle import (
     PurgeBackendUnavailable,
@@ -70,7 +71,7 @@ def _is_platform_admin(user: Mapping[str, object]) -> bool:
 
 
 def _require_tenant_claim(user: Mapping[str, object]) -> str:
-    tenant_id = str(user.get("tenant_id") or "").strip().lower()
+    tenant_id = normalize_tenant_id(user.get("tenant_id"))
     if not tenant_id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -122,7 +123,7 @@ async def _authorize_workflow_access(
                     detail=f"Workflow metadata unavailable: {exc}",
                 ) from exc
             logger.debug("Workflow describe unavailable: %s", exc)
-    memo_tenant = str(memo.get("tenant_id") or "").strip().lower()
+    memo_tenant = normalize_tenant_id(memo.get("tenant_id"))
     if _is_platform_admin(current_user):
         return {"tenant_id": tenant_id, "memo": memo}
     if memo_tenant and memo_tenant != tenant_id:
@@ -194,15 +195,20 @@ def _pin_workflow_control_payload(
         # The workflow memo is authoritative; both the caller tenant and the
         # memo tenant are verified, so a platform admin cannot append a step
         # into a workflow belonging to a different tenant.
-        memo_tenant = str((memo or {}).get("tenant_id") or "").strip().lower()
-        pinned_tenant = memo_tenant or tenant_id
+        memo_tenant = normalize_tenant_id((memo or {}).get("tenant_id"))
         memo_owner = str((memo or {}).get("owner_id") or "").strip()
-        metadata = clean.get("metadata")
-        meta = dict(metadata) if isinstance(metadata, dict) else {}
-        meta["tenant_id"] = pinned_tenant
-        if memo_owner or caller_id:
-            meta["owner_id"] = memo_owner or caller_id
-        clean["metadata"] = meta
+        if is_strict_env(settings) and (not memo_tenant or not memo_owner):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Workflow tenant and owner metadata are required for appended steps.",
+            )
+        pinned_tenant = memo_tenant or tenant_id
+        # Metadata is security context, not workflow input. Rebuild it rather
+        # than preserving client-supplied roles, department, or approval grants.
+        clean["metadata"] = {
+            "tenant_id": pinned_tenant,
+            "owner_id": memo_owner or caller_id,
+        }
         return clean
     if name in _CDC_CONTROL_NAMES:
         doc_id = str(clean.get("doc_id") or "").strip()
