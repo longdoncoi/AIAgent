@@ -22,6 +22,7 @@ from src.agentic.core.execution_context import get_tool_execution_context
 from src.agentic.core.providers import (
     register_mcp_manager_provider as _register_mcp_manager_provider,
 )
+from src.agentic.core.tenant import normalize_tenant_id
 from src.agentic.observability.metrics import TOOL_EXECUTION_TOTAL
 from src.agentic.observability.tracing import get_tracer
 from src.agentic.safety.approvals import (
@@ -192,7 +193,9 @@ class MCPClientManager:
         context = get_tool_execution_context()
         if context is not None:
             if context.tenant_id:
-                headers["X-Tenant-ID"] = str(context.tenant_id).strip().lower()
+                tenant_id = normalize_tenant_id(context.tenant_id)
+                if tenant_id:
+                    headers["X-Tenant-ID"] = tenant_id
             if context.owner_id:
                 headers["X-Owner-ID"] = str(context.owner_id)
         if approval_token:
@@ -336,6 +339,10 @@ class MCPClientManager:
 
         req_headers = headers if headers is not None else self._s2s_headers()
         use_streamable_http = self._resolve_streamable_transport(url)
+        # MCP/AnyIO session streams are task-affine: enter, use, and close the
+        # session in the request task. Pool only the HTTP client, never the
+        # ClientSession/exit stack across request tasks.
+        ephemeral_session = True
         if use_streamable_http:
             from mcp.client.streamable_http import streamable_http_client
 
@@ -345,7 +352,7 @@ class MCPClientManager:
             # application lifespan. Keep their AnyIO cancel scope in the same
             # task that entered it; production managers retain the pooled
             # session lifecycle below and are closed by application shutdown.
-            if getattr(self.settings, "mcp_ephemeral_sessions", False):
+            if ephemeral_session:
                 hdr_token = _MCP_REQUEST_HEADERS.set(req_headers)
                 try:
                     async with streamable_http_client(
@@ -355,7 +362,6 @@ class MCPClientManager:
                         return await operation(session)
                 finally:
                     _MCP_REQUEST_HEADERS.reset(hdr_token)
-                    await self.aclose()
 
             loop = asyncio.get_running_loop()
             session_key = (id(loop), url)
@@ -401,7 +407,7 @@ class MCPClientManager:
         # connection time, unlike Streamable HTTP's per-request hook.
         from mcp.client.sse import sse_client
 
-        if getattr(self.settings, "mcp_ephemeral_sessions", False):
+        if ephemeral_session:
             async with (
                 sse_client(
                     url,

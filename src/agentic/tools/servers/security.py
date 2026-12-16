@@ -12,7 +12,6 @@ import asyncio
 import hmac
 import json
 import logging
-import re
 from contextvars import ContextVar, Token
 from typing import TYPE_CHECKING, Any, cast
 
@@ -20,12 +19,12 @@ if TYPE_CHECKING:
     from mcp.server.transport_security import TransportSecuritySettings
 
 from src.agentic.core.config import get_settings, is_strict_env
+from src.agentic.core.tenant import normalize_tenant_id
 from src.agentic.safety.approvals import verify_tool_call_grant
 from src.agentic.safety.policy import get_policy_manager
 
 logger = logging.getLogger(__name__)
 _MAX_MCP_BODY_BYTES = 2 * 1024 * 1024
-_TENANT_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 
 # Request-scoped tenant propagated from the authenticated S2S caller into
 # synchronous tool cores (single-threaded and thread-offloaded execution alike).
@@ -238,8 +237,9 @@ class MCPServiceAuthMiddleware:
             except MCPPayloadTooLargeError:
                 await self._deny(send, 413, "Payload too large")
                 return
-            raw_tenant = headers.get(b"x-tenant-id", b"").decode("utf-8").strip().lower()
-            if raw_tenant and not _TENANT_RE.fullmatch(raw_tenant):
+            raw_tenant_value = headers.get(b"x-tenant-id", b"").decode("utf-8")
+            raw_tenant = normalize_tenant_id(raw_tenant_value)
+            if raw_tenant_value.strip() and not raw_tenant:
                 await self._deny(send, 403, "Invalid tenant header.")
                 return
             tenant_bindings = getattr(self.settings, "mcp_service_tenants", {}) or {}
@@ -249,9 +249,9 @@ class MCPServiceAuthMiddleware:
                     for key, tenants in tenant_bindings.items()
                 }
                 allowed_tenants = {
-                    str(tenant).strip().lower()
+                    tenant_id
                     for tenant in normalized_bindings.get(authenticated_service, [])
-                    if str(tenant).strip()
+                    if (tenant_id := normalize_tenant_id(tenant))
                 }
                 # The tenant header is caller-controlled; only the
                 # authenticated service identity can authorize it.

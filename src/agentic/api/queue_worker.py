@@ -283,6 +283,7 @@ class ChatAsyncWorkerPool:
         lease_lost = asyncio.Event()
         slot_ticket: QueueTicket | None = None
         allocation_token = None
+        cancelled = False
         try:
             slot_ticket = await self._queue.acquire_slot()
             lease_token = await registry.acquire_lease(thread_id, owner_id, tenant_id)
@@ -374,6 +375,8 @@ class ChatAsyncWorkerPool:
             record["result"] = response.model_dump()
             record["error"] = None
             await self._queue._save_job_record(job_id, record)
+            if record.get("job_type") == "approval_resume":
+                await self._release_approval_dedupe(record, job_id)
         except ExecutionLeaseLost:
             logger.warning(
                 "Chat job %s aborted because its thread lease was taken over.", job_id
@@ -385,6 +388,9 @@ class ChatAsyncWorkerPool:
             await self._queue._save_job_record(job_id, record)
             if record.get("job_type") == "approval_resume":
                 await self._release_approval_dedupe(record, job_id)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
         except ExecutionDeadlineExceeded as exc:
             logger.error("Chat job %s exceeded its deadline: %s", job_id, exc)
             record["status"] = "failed"
@@ -410,8 +416,14 @@ class ChatAsyncWorkerPool:
             if record.get("job_type") == "approval_resume":
                 await self._release_approval_dedupe(record, job_id)
         finally:
-            with suppress(Exception):
-                await self._queue.ack_job(job_id)
+            if cancelled:
+                stop_heartbeat = getattr(self._queue, "stop_job_heartbeat", None)
+                if callable(stop_heartbeat):
+                    with suppress(Exception):
+                        await stop_heartbeat(job_id)
+            else:
+                with suppress(Exception):
+                    await self._queue.ack_job(job_id)
             if allocation_token is not None:
                 with suppress(ValueError, RuntimeError):
                     reset_tool_execution_context(allocation_token)

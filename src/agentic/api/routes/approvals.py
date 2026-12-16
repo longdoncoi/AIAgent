@@ -25,6 +25,7 @@ from src.agentic.core.execution_context import (
     set_tool_execution_context,
 )
 from src.agentic.core.schemas import ApprovalRequest, ApprovalResponse
+from src.agentic.core.tenant import normalize_tenant_id
 from src.agentic.memory.approval_store import (
     delete_pending_approval,
     list_pending_approvals,
@@ -121,16 +122,16 @@ async def resume_hitl_endpoint(
     settings = get_settings()
     values = getattr(state_snapshot, "values", None)
     thread_metadata = values.get("metadata", {}) if isinstance(values, dict) else {}
-    thread_tenant = (
-        str(thread_metadata.get("tenant_id")).strip().lower()
-        if isinstance(thread_metadata, dict) and thread_metadata.get("tenant_id")
-        else None
+    raw_thread_tenant = (
+        thread_metadata.get("tenant_id") if isinstance(thread_metadata, dict) else None
     )
-    approver_tenant = (
-        str(current_user.get("tenant_id")).strip().lower()
-        if current_user.get("tenant_id")
-        else None
-    )
+    raw_approver_tenant = current_user.get("tenant_id")
+    thread_tenant = normalize_tenant_id(raw_thread_tenant)
+    approver_tenant = normalize_tenant_id(raw_approver_tenant)
+    if raw_thread_tenant and not thread_tenant:
+        raise HTTPException(status_code=403, detail="Invalid workflow tenant identity.")
+    if raw_approver_tenant and not approver_tenant:
+        raise HTTPException(status_code=403, detail="Invalid approver tenant identity.")
     if thread_tenant and approver_tenant and thread_tenant != approver_tenant:
         raise HTTPException(
             status_code=403,

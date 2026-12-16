@@ -29,6 +29,7 @@ from pydantic import BaseModel, Field
 
 from src.agentic.core.config import Settings, get_settings, is_strict_env
 from src.agentic.core.redis import get_redis_client
+from src.agentic.core.tenant import normalize_tenant_id
 from src.agentic.observability.metrics import APPROVAL_GRANTS_TOTAL
 
 logger = logging.getLogger(__name__)
@@ -234,7 +235,9 @@ def issue_approval_grant(
             raise ValueError("A call-scoped approval grant must bind an args_digest")
         raise ValueError("Call grants must attenuate a verified step grant")
     now = int(time.time())
-    normalized_tenant = (tenant_id.strip().lower() or None) if tenant_id else None
+    normalized_tenant = normalize_tenant_id(tenant_id) if tenant_id else None
+    if tenant_id and not normalized_tenant:
+        raise ValueError("Invalid tenant_id for approval grant")
     payload = ApprovalGrantPayload(
         step_id=step_id,
         fingerprint=fingerprint,
@@ -423,7 +426,9 @@ def verify_approval_grant(
             )
         ):
             return None
-        expected_tenant = (tenant_id.strip().lower() or None) if tenant_id else None
+        expected_tenant = normalize_tenant_id(tenant_id) if tenant_id else None
+        if tenant_id and not expected_tenant:
+            return None
         if payload.tenant_id is not None:
             if not expected_tenant or not hmac.compare_digest(
                 payload.tenant_id.encode("utf-8"), expected_tenant.encode("utf-8")

@@ -13,7 +13,7 @@ from langgraph.types import interrupt
 
 from src.agentic.observability.metrics import HITL_APPROVALS_TOTAL, HITL_PENDING_APPROVALS
 from src.agentic.observability.tracing import traced_operation
-from src.agentic.orchestrator.state import AgentState, Step
+from src.agentic.orchestrator.state import AgentState, Step, step_action_signature
 from src.agentic.safety.audit import record_audit_event
 from src.agentic.safety.policy import get_policy_manager
 
@@ -107,6 +107,15 @@ def _with_rejected_step(state: AgentState, step_id: str) -> list[str]:
     if step_id in state.rejected_step_ids:
         return list(state.rejected_step_ids)
     return [*state.rejected_step_ids, step_id]
+
+
+def _with_rejected_action(state: AgentState, step: Step) -> list[str]:
+    """Persist the rejected executable instruction independently of its step ID."""
+    signature = step_action_signature(step)
+    signatures = list(state.rejected_action_signatures)
+    if signature not in signatures:
+        signatures.append(signature)
+    return signatures
 
 
 def compute_idempotency_key(
@@ -211,6 +220,7 @@ async def hitl_node(state: AgentState) -> dict[str, Any]:
             "approval_granted": False,
             "approved_tool_results": new_tool_results,
             "rejected_step_ids": _with_rejected_step(state, high_risk_step.id),
+            "rejected_action_signatures": _with_rejected_action(state, high_risk_step),
             "pending_approval_step_id": None,
             "current_step_index": state.current_step_index + 1,
         }
@@ -475,6 +485,7 @@ async def hitl_node(state: AgentState) -> dict[str, Any]:
             "requires_approval": False,
             "approval_granted": False,
             "rejected_step_ids": _with_rejected_step(state, high_risk_step.id),
+            "rejected_action_signatures": _with_rejected_action(state, high_risk_step),
             "pending_approval_step_id": None,
             "current_step_index": state.current_step_index + 1,
         }
