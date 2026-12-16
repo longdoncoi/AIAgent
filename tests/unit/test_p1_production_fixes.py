@@ -307,6 +307,19 @@ def test_approval_token_and_digests_are_signed() -> None:
         verify_request(request, settings, consume_nonce=False)
 
 
+def test_approval_grant_rejects_invalid_tenant_id() -> None:
+    from src.agentic.safety.approvals import issue_approval_grant
+
+    with pytest.raises(ValueError, match="Invalid tenant_id"):
+        issue_approval_grant(
+            step_id="step-1",
+            fingerprint="f" * 64,
+            owner_id="alice",
+            agent_name="coding",
+            tenant_id="tenant/invalid",
+        )
+
+
 # ---------------------------------------------------------------------------
 # P1-5: Auth0/federated subjects remain valid LTM/RTBF identifiers.
 # ---------------------------------------------------------------------------
