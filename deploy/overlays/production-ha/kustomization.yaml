@@ -1,0 +1,213 @@
+# ==============================================================================
+# Production HA overlay: operator-managed stateful dependencies.
+# ------------------------------------------------------------------------------
+# This overlay deliberately replaces the single-node development datastores from
+# deploy/k8s/datastores.yaml:
+#   * PostgreSQL -> CloudNativePG, 3 instances, WAL archiving + PITR backups.
+#   * Qdrant     -> 3-node distributed cluster, replication factor 3.
+#   * Temporal   -> 2 frontend replicas on a dedicated database/credential.
+#
+# The base single-node Redis resources are deleted below. A production
+# deployment MUST point REDIS_URL/REDIS_STATE_URL at a managed Redis service
+# with multi-AZ automatic failover (see README.md). The app consumes both
+# values from workload-scoped ExternalSecrets, so no application change is
+# required.
+# ==============================================================================
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../production
+  - external-secrets-ha.yaml
+  - postgres-cnpg.yaml
+  - qdrant-ha.yaml
+  - temporal-ha.yaml
+  - pitr-readiness.yaml
+
+# Overlay-added resources (Qdrant reconcile CronJob) are outside the base
+# image transformer. Pin them here as well; the release workflow updates this
+# file together with deploy/k8s/kustomization.yaml.
+images:
+  - name: ghcr.io/agentic-platform/api
+    newName: ghcr.io/agentic-platform/api
+    newTag: sha-REPLACE_WITH_COMMIT_SHA
+  - name: ghcr.io/agentic-platform/agent
+    newName: ghcr.io/agentic-platform/agent
+    newTag: sha-REPLACE_WITH_COMMIT_SHA
+  - name: ghcr.io/agentic-platform/mcp
+    newName: ghcr.io/agentic-platform/mcp
+    newTag: sha-REPLACE_WITH_COMMIT_SHA
+
+patches:
+  # The base single-node Postgres StatefulSet is replaced by the CNPG Cluster.
+  # Keep the postgres-svc Service name so PgBouncer and migration jobs do not
+  # need a site-specific endpoint change; repoint it at the CNPG primary.
+  - target:
+      kind: StatefulSet
+      name: postgres
+    patch: |-
+      $patch: delete
+      apiVersion: apps/v1
+      kind: StatefulSet
+      metadata:
+        name: postgres
+  - target:
+      kind: Service
+      name: postgres-svc
+    patch: |-
+      - op: replace
+        path: /spec/selector
+        value:
+          cnpg.io/cluster: postgres
+          cnpg.io/instanceRole: primary
+
+  # Redis has no Sentinel support in the application. Production must use a
+  # managed multi-AZ Redis endpoint supplied through the workload-scoped
+  # ExternalSecrets (REDIS_URL / REDIS_STATE_URL). Delete the development
+  # single-node datastores so this overlay cannot silently run without HA.
+  - target:
+      kind: StatefulSet
+      name: redis-cache
+    patch: |-
+      $patch: delete
+      apiVersion: apps/v1
+      kind: StatefulSet
+      metadata:
+        name: redis-cache
+  - target:
+      kind: StatefulSet
+      name: redis-state
+    patch: |-
+      $patch: delete
+      apiVersion: apps/v1
+      kind: StatefulSet
+      metadata:
+        name: redis-state
+  - target:
+      kind: Service
+      name: redis-master
+    patch: |-
+      $patch: delete
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: redis-master
+  - target:
+      kind: Service
+      name: redis-state
+    patch: |-
+      $patch: delete
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: redis-state
+
+  - target:
+      kind: StatefulSet
+      name: qdrant
+    patch: |-
+      apiVersion: apps/v1
+      kind: StatefulSet
+      metadata:
+        name: qdrant
+      spec:
+        serviceName: qdrant-headless
+        # OrderedReady deadlocks a multi-node Raft cluster while a joining node
+        # waits for the previous pod to become Ready.
+        podManagementPolicy: Parallel
+        replicas: 3
+        template:
+          spec:
+            affinity:
+              podAntiAffinity:
+                requiredDuringSchedulingIgnoredDuringExecution:
+                  - labelSelector:
+                      matchLabels:
+                        app: qdrant
+                    topologyKey: kubernetes.io/hostname
+            containers:
+              - name: qdrant
+                # Qdrant needs an explicit peer URI per node. Node 0 forms the
+                # cluster; nodes 1..n join through the stable headless DNS name.
+                command: ["/bin/bash", "-c"]
+                args:
+                  - |
+                    set -eu
+                    index="${HOSTNAME##*-}"
+                    peer="http://qdrant-${index}.qdrant-headless:6335"
+                    if [ "${index}" = "0" ]; then
+                      exec /qdrant/entrypoint.sh --uri "${peer}"
+                    fi
+                    exec /qdrant/entrypoint.sh \
+                      --bootstrap "http://qdrant-0.qdrant-headless:6335" \
+                      --uri "${peer}"
+                ports:
+                  - containerPort: 6335
+                    name: p2p
+                env:
+                  - name: QDRANT__CLUSTER__ENABLED
+                    value: "true"
+                  - name: QDRANT__CLUSTER__P2P__PORT
+                    value: "6335"
+                  - name: QDRANT__CLUSTER__P2P__ENABLE_TLS
+                    value: "false"
+                  - name: QDRANT__CLUSTER__CONSENSUS__BOOTSTRAP_TIMEOUT_SECS
+                    value: "30"
+        volumeClaimTemplates:
+          - metadata:
+              name: qdrant-data
+            spec:
+              storageClassName: gp3
+              resources:
+                requests:
+                  storage: 50Gi
+
+  - target:
+      kind: Deployment
+      name: temporal
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: temporal
+        annotations:
+          argocd.argoproj.io/sync-wave: "3"
+      spec:
+        replicas: 2
+        template:
+          spec:
+            containers:
+              - name: temporal
+                env:
+                  - name: DBNAME
+                    value: temporal
+                  - name: VISIBILITY_DBNAME
+                    value: temporal_visibility
+                  - name: POSTGRES_SEEDS
+                    value: postgres-svc
+                  - name: POSTGRES_USER
+                    valueFrom:
+                      secretKeyRef:
+                        name: agentic-temporal-db-secrets
+                        key: username
+                  - name: POSTGRES_PWD
+                    valueFrom:
+                      secretKeyRef:
+                        name: agentic-temporal-db-secrets
+                        key: password
+                  - name: SKIP_SCHEMA_SETUP
+                    value: "true"
+
+  - target:
+      kind: ConfigMap
+      name: agentic-config
+    patch: |-
+      - op: replace
+        path: /data/QDRANT_SHARD_NUMBER
+        value: "3"
+      - op: replace
+        path: /data/QDRANT_REPLICATION_FACTOR
+        value: "3"
+      - op: replace
+        path: /data/QDRANT_WRITE_CONSISTENCY_FACTOR
+        value: "2"

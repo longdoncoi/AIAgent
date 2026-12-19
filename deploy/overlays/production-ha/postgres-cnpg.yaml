@@ -1,0 +1,208 @@
+# ==============================================================================
+# CloudNativePG PostgreSQL: 3 instances, synchronous streaming replication,
+# WAL archiving and 30-day PITR retention.
+# ------------------------------------------------------------------------------
+# The barmanObjectStore destination and endpoint are template values. Replace
+# them through the approved GitOps promotion process. The backup credential is
+# supplied by the postgres-backup-s3 ExternalSecret, never committed here.
+# ==============================================================================
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: postgres
+  namespace: agentic-platform
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  instances: 3
+  imageName: ghcr.io/cloudnative-pg/postgresql:16.4-8@sha256:90421e01f308b538b7c1d8d631e10dd361937c7a3468d4af0b3b968470c11ea8
+  primaryUpdateStrategy: unsupervised
+  enableSuperuserAccess: false
+  storage:
+    size: 100Gi
+    storageClass: gp3
+  walStorage:
+    size: 50Gi
+    storageClass: gp3
+  resources:
+    requests:
+      cpu: "1"
+      memory: "2Gi"
+    limits:
+      cpu: "4"
+      memory: "8Gi"
+  affinity:
+    enablePodAntiAffinity: true
+    topologyKey: topology.kubernetes.io/zone
+    podAntiAffinityType: required
+  bootstrap:
+    initdb:
+      database: agentic_db
+      owner: agentic_user
+      secret:
+        name: agentic-cnpg-app-credentials
+      encoding: UTF8
+      localeCType: C
+      localeCollate: C
+  postgresql:
+    parameters:
+      max_connections: "500"
+      shared_buffers: "1GB"
+      effective_cache_size: "3GB"
+      maintenance_work_mem: "256MB"
+      wal_level: "replica"
+      max_wal_senders: "10"
+      wal_keep_size: "2GB"
+      # Force a WAL switch on quiet databases so archive lag stays bounded.
+      archive_timeout: "300"
+      hot_standby: "on"
+      log_min_duration_statement: "1000"
+  backup:
+    barmanObjectStore:
+      destinationPath: "s3://agentic-postgres-backups/production"
+      endpointURL: "https://s3.prod.company.internal"
+      s3Credentials:
+        accessKeyId:
+          name: postgres-backup-s3
+          key: ACCESS_KEY_ID
+        secretAccessKey:
+          name: postgres-backup-s3
+          key: ACCESS_SECRET_KEY
+      wal:
+        compression: gzip
+        maxParallel: 8
+      data:
+        compression: gzip
+        jobs: 4
+    retentionPolicy: "30d"
+  monitoring:
+    enablePodMonitor: true
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata:
+  name: postgres-daily
+  namespace: agentic-platform
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  schedule: "0 2 * * *"
+  backupOwnerReference: self
+  cluster:
+    name: postgres
+  immediate: false
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: postgres-cnpg-pdb
+  namespace: agentic-platform
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      cnpg.io/cluster: postgres
+---
+# CNPG pods use operator labels instead of the base `app: postgres` label.
+# Re-create the database ingress/egress paths explicitly.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-cnpg-postgres
+  namespace: agentic-platform
+spec:
+  podSelector:
+    matchLabels:
+      cnpg.io/cluster: postgres
+  policyTypes: [Ingress, Egress]
+  ingress:
+    # Streaming replication and CNPG instance-to-instance traffic.
+    - from:
+        - podSelector:
+            matchLabels:
+              cnpg.io/cluster: postgres
+      ports:
+        - {protocol: TCP, port: 5432}
+        - {protocol: TCP, port: 8000}
+    # Operator reconciliation and status probes.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: cnpg-system
+      ports:
+        - {protocol: TCP, port: 5432}
+        - {protocol: TCP, port: 8000}
+    # Application, pooler, migration, backup and retention clients.
+    - from:
+        - podSelector:
+            matchLabels:
+              app: pgbouncer
+        - podSelector:
+            matchLabels:
+              app: agentic-api
+        - podSelector:
+            matchLabels:
+              tier: l3-agent
+        - podSelector:
+            matchLabels:
+              app: agentic-temporal-worker
+        - podSelector:
+            matchLabels:
+              app: agentic-db-migrate
+        - podSelector:
+            matchLabels:
+              app: agentic-db-backup
+        - podSelector:
+            matchLabels:
+              app: agentic-checkpoint-retention
+        # Temporal frontend pods use the dedicated database.
+        - podSelector:
+            matchLabels:
+              app: temporal
+        # One-shot schema setup and PITR readiness checks.
+        - podSelector:
+            matchLabels:
+              app: temporal-schema-setup
+        - podSelector:
+            matchLabels:
+              app: agentic-pitr-readiness
+      ports:
+        - {protocol: TCP, port: 5432}
+  egress:
+    # Instance-to-instance replication and CNPG status traffic.
+    - to:
+        - podSelector:
+            matchLabels:
+              cnpg.io/cluster: postgres
+      ports:
+        - {protocol: TCP, port: 5432}
+        - {protocol: TCP, port: 8000}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    # WAL/data archive to an internal S3-compatible endpoint over TLS.
+    - to:
+        - ipBlock:
+            cidr: 10.0.0.0/8
+            except: ["169.254.169.254/32"]
+      ports:
+        - {protocol: TCP, port: 443}
+    # WAL/data archive to an external object-storage endpoint over TLS.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 169.254.169.254/32
+              - 127.0.0.0/8
+      ports:
+        - {protocol: TCP, port: 443}

@@ -1,0 +1,18 @@
+# ==============================================================================
+# Chaos Mesh drill: kill one API replica and partition API -> PostgreSQL.
+# Apply only in a disposable staging namespace with the approval workflow.
+# ==============================================================================
+apiVersion: chaos-mesh.org/v1alpha1
+kind: PodChaos
+metadata:
+  name: agentic-api-pod-kill
+  namespace: agentic-platform
+spec:
+  action: pod-kill
+  mode: one
+  duration: "30s"
+  selector:
+    namespaces:
+      - agentic-platform
+    labelSelectors:
+      app: agentic-api

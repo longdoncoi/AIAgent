@@ -1,0 +1,28 @@
+{
+  "schema_version": "1.0",
+  "artifact_type": "strict_release_gate",
+  "commit_sha": "614d23041c61712ec3f13a9ed72086b318b347a0",
+  "timestamp_utc": "2026-12-02T09:28:55.424539+00:00",
+  "environment": "unknown",
+  "checks": [],
+  "blockers": [
+    "ENVIRONMENT must be 'staging' or 'production' for a release-quality run",
+    "JWT_JWKS_URL is required",
+    "JWT_ALGORITHM is required",
+    "JWT_ALLOWED_ALGORITHMS is required",
+    "ALLOWED_ORIGINS is required",
+    "LITELLM_BASE_URL is required",
+    "LITELLM_API_KEY is required",
+    "LLAMA_EMBED_BASE_URL is required",
+    "POSTGRES_URI is required",
+    "CHECKPOINT_HMAC_SECRET is required",
+    "S2S_INTERNAL_TOKEN is required",
+    "APPROVAL_PRIVATE_KEY is required",
+    "REQUIRE_EMBEDDING_SERVICE must be 'true' for a release-quality run",
+    "REQUIRE_NEURAL_RERANKER must be 'true' for a release-quality run",
+    "REQUIRE_MODEL_GATEWAY_READY must be 'true' for a release-quality run"
+  ],
+  "all_passed": false,
+  "production_ready": false,
+  "verdict": "NO-GO"
+}
