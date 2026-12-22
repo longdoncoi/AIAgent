@@ -355,11 +355,11 @@ def test_dockerfiles_are_pinned_frozen_and_healthchecked(name: str) -> None:
     body = "\n".join(directives)
     assert (
         "ARG PYTHON_BUILD=cgr.dev/chainguard/python:latest-dev@"
-        "sha256:b00f13b4fa2adacf63ae845c9189b0d124577fb3e00fc90cbe0190bb6bd9f5c3"
+        "sha256:70f24621cb7ba9e617eef004b9e195978024dcb0f2cfa0ef9f8f73928bc5e808"
     ) in body
     assert (
         "ARG PYTHON_RUNTIME=cgr.dev/chainguard/python:latest@"
-        "sha256:a60f60d6c19d4a9244ad739fbab8927df8f885a7779bfb160f842d7970a7a334"
+        "sha256:d490e5ff929cbdd22e93dc99c11eb67d568360d054e8675f2f3f6dc643341bc9"
     ) in body
     assert (
         "ARG UV_VERSION=0.13.10@"
