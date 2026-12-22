@@ -24,6 +24,8 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from typing import Any
 
+from redis import Redis as RedisClient
+
 from src.agentic.cache.locking import (
     acquire_owned_lock,
     adesynchronize_waiters,
@@ -49,7 +51,7 @@ from src.agentic.cache.rag_cache_support import (
 )
 from src.agentic.cache.rag_cache_utils import RAGCacheUtilsMixin
 from src.agentic.cache.rag_invalidation import RAGInvalidationManager
-from src.agentic.cache.rag_redis_backend import RAGRedisBackend, RedisClient
+from src.agentic.cache.rag_redis_backend import RAGRedisBackend
 from src.agentic.cache.semantic_index import append_entry, find_best_match, purge_expired
 from src.agentic.core.config import get_settings, is_strict_env
 from src.agentic.core.providers import (
@@ -135,12 +137,12 @@ class RAGCache(RAGCacheUtilsMixin):
             except Exception as ex:  # pragma: no cover - best effort
                 logger.debug("Could not read initial RAG invalidation generation: %s", ex)
     @property
-    def _redis_client(self) -> RedisClient:
-        """Evictable L2 client; a property so tests can inject doubles."""
+    def _redis_client(self) -> RedisClient | None:
+        """Evictable L2 Redis client."""
         return self._redis_backend.cache_client
 
     @_redis_client.setter
-    def _redis_client(self, client: RedisClient) -> None:
+    def _redis_client(self, client: RedisClient | None) -> None:
         self._redis_backend.cache_client = client
 
     @property
@@ -152,11 +154,11 @@ class RAGCache(RAGCacheUtilsMixin):
     def _redis_reconnect_interval(self, value: float) -> None:
         self._redis_backend.reconnect_interval = value
 
-    def _ensure_cache_redis(self) -> RedisClient:
+    def _ensure_cache_redis(self) -> RedisClient | None:
         """Return the L2 client, retrying a failed connection with backoff."""
         return self._redis_backend.ensure_cache()
 
-    def _invalidation_client(self) -> RedisClient:
+    def _invalidation_client(self) -> RedisClient | None:
         """Return the non-evicting state Redis used for invalidation metadata."""
         return self._redis_backend.invalidation_client()
 
@@ -169,11 +171,7 @@ class RAGCache(RAGCacheUtilsMixin):
         client = self._ensure_cache_redis()
         if client is None:
             return
-        scan_iter = getattr(client, "scan_iter", None)
-        if callable(scan_iter):
-            yield from scan_iter(match=pattern, count=500)
-        else:  # pragma: no cover - only legacy/minimal Redis clients
-            yield from client.keys(pattern)
+        yield from client.scan_iter(match=pattern, count=500)
 
     @staticmethod
     def _is_value_key(key: str) -> bool:
@@ -181,7 +179,11 @@ class RAGCache(RAGCacheUtilsMixin):
         return is_value_key(key)
 
     def _index_l2_value(
-        self, redis_client: RedisClient, redis_key: str, metadata: dict[str, Any], expire_at: float
+        self,
+        redis_client: RedisClient,
+        redis_key: str,
+        metadata: dict[str, Any],
+        expire_at: float,
     ) -> None:
         """Index one L2 value for bounded source/owner invalidation lookups."""
         index_l2_value(redis_client, redis_key, metadata, expire_at, logger)

@@ -131,7 +131,7 @@ def _public_key(settings: Settings) -> Ed25519PublicKey:
 
 
 def _active_key_id(settings: Settings) -> str:
-    explicit = getattr(settings, "approval_key_id", None)
+    explicit = settings.approval_key_id
     if explicit:
         return str(explicit).strip()
     raw = _public_key(settings).public_bytes_raw()
@@ -144,7 +144,7 @@ def _verification_keys_for_kid(
     """Resolve verification key(s) matching optional grant key identifier ``kid``."""
     active_key = _public_key(settings)
     active_kid = _active_key_id(settings)
-    prev_map = getattr(settings, "approval_previous_public_keys", None) or {}
+    prev_map = settings.approval_previous_public_keys or {}
     if not kid:
         return [active_key]
     if kid == active_kid:

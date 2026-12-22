@@ -16,7 +16,7 @@ from src.agentic.core.config import get_settings
 from src.agentic.core.tool_approval import extract_tool_approval_payload
 from src.agentic.observability.metrics import NODE_DURATION
 from src.agentic.observability.tracing import traced_operation
-from src.agentic.orchestrator.state import AgentState, Step
+from src.agentic.orchestrator.state import AgentState, Step, truncate_with_marker
 from src.agentic.safety.approvals import canonical_args_digest, issue_approval_grant
 from src.agentic.safety.policy import get_policy_manager
 
@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 
 def _step_timeout_seconds(settings: Any, step: Step) -> float:
     """Return the per-agent call budget, falling back to the global value."""
-    overrides = getattr(settings, "a2a_step_timeout_overrides", None) or {}
+    overrides = settings.a2a_step_timeout_overrides or {}
     override = overrides.get(step.agent)
     if override is not None and float(override) > 0:
         return float(override)
@@ -102,11 +102,23 @@ async def dispatch_node(state: AgentState) -> dict[str, Any]:
             logger.info(f"Dispatching step '{step.id}' to agent '{step.agent}'...")
             step.status = "running"
             dependency_ids = set(step.depends_on)
-            prior_context = {
-                s.id: s.output
-                for s in steps
-                if s.output and s.id in dependency_ids and s.id != step.id
-            }
+            prior_context: dict[str, str] = {}
+            remaining_context_chars = 8_000
+            for dependency in steps:
+                if (
+                    not dependency.output
+                    or dependency.id not in dependency_ids
+                    or dependency.id == step.id
+                ):
+                    continue
+                overhead = len(dependency.id) + 8
+                if remaining_context_chars <= overhead + 64:
+                    prior_context[dependency.id] = "[omitted: prior_steps budget exceeded]"
+                    continue
+                value_limit = min(4_000, remaining_context_chars - overhead)
+                bounded_output = truncate_with_marker(dependency.output, value_limit)
+                prior_context[dependency.id] = bounded_output
+                remaining_context_chars -= overhead + len(bounded_output)
             # This exact object is the A2A payload context: it must be the one
             # covered by the Ed25519 envelope. Signing context={} and sending
             # prior_steps later makes every Temporal-dispatched step fail

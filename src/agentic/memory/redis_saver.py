@@ -4,7 +4,7 @@ import asyncio
 import logging
 import threading
 import time
-from collections.abc import AsyncIterator, Iterable, Iterator, Sequence
+from collections.abc import AsyncIterator, Iterable, Iterator, Mapping, Sequence
 from typing import Any
 
 from langchain_core.runnables import RunnableConfig
@@ -41,9 +41,9 @@ logger = logging.getLogger(__name__)
 _MAX_LOCAL_THREADS = 512
 _MAX_LOCAL_CHECKPOINTS_PER_THREAD = 256
 
-# Best-effort persistence/cleanup must not crash a request, but a programming
-# error should surface. Redis transport errors, serializer errors, and
-# test-double RuntimeErrors cover the expected failure modes.
+# Best-effort persistence/cleanup must not crash a request, while unexpected
+# programming errors still propagate. These cover Redis transport failures,
+# serializer errors, and runtime I/O failures.
 _BEST_EFFORT_ERRORS = (RedisError, OSError, RuntimeError, ValueError, TypeError)
 
 
@@ -230,27 +230,19 @@ class RedisSaver(RedisBlobMixin, MemorySaver):
         checkpoint_id: str,
         new_versions: ChannelVersions,
         checkpoint: Checkpoint | None = None,
-        *,
-        inline_all: bool = False,
     ) -> tuple[bytes | None, dict[tuple[str, str | int | float], tuple[str, bytes]]]:
         """Build the signed payload and the changed blobs for one checkpoint.
 
-        Only versions written by this checkpoint are inlined. The full set of
-        blobs lives once per thread in a Redis hash and is hydrated on read, so
-        a cold replica can still resume without O(n²) checkpoint growth.
-        ``inline_all`` keeps payloads self-contained for clients that cannot
-        persist the blob hash (see ``_supports_blob_hash``).
+        Only versions written by this checkpoint are persisted in the payload
+        and per-thread Redis blob hash. The hash stores each
+        ``(channel, version)`` blob once and is hydrated on read, so a cold
+        replica can resume without O(n²) checkpoint growth.
         """
         saved = self.storage.get(thread_id, {}).get(checkpoint_ns, {}).get(checkpoint_id)
         if saved is None:
             return None, {}
-        versions = (
-            dict(checkpoint["channel_versions"])
-            if inline_all and checkpoint is not None
-            else new_versions
-        )
         blobs = _snapshot_channel_blobs(
-            self.blobs, self.serde, thread_id, checkpoint_ns, versions, checkpoint
+            self.blobs, self.serde, thread_id, checkpoint_ns, new_versions, checkpoint
         )
         payload_obj = {
             "storage_entry": saved,
@@ -262,7 +254,7 @@ class RedisSaver(RedisBlobMixin, MemorySaver):
         binding = self._redis_key(thread_id, checkpoint_ns, checkpoint_id)
         try:
             return self._sign_serde(payload_obj, binding=binding), blobs
-        except Exception as exc:
+        except _BEST_EFFORT_ERRORS as exc:
             if is_strict_env(self.settings):
                 raise RuntimeError(
                     "Strict Redis checkpoints require HMAC-SERDE serialization; refusing pickle fallback."
@@ -275,7 +267,7 @@ class RedisSaver(RedisBlobMixin, MemorySaver):
         binding = self._writes_key(thread_id, checkpoint_ns, checkpoint_id)
         try:
             return self._sign_serde(writes, binding=binding)
-        except Exception as exc:
+        except _BEST_EFFORT_ERRORS as exc:
             if is_strict_env(self.settings):
                 raise RuntimeError(
                     "Strict Redis checkpoint writes require HMAC-SERDE serialization; refusing pickle fallback."
@@ -287,13 +279,71 @@ class RedisSaver(RedisBlobMixin, MemorySaver):
         with self._mirror_lock:
             self._enforce_memory_bounds_locked()
 
+    def _checkpoint_channel_versions(
+        self, storage_entry: object
+    ) -> set[tuple[str, str | int | float]]:
+        if not isinstance(storage_entry, (tuple, list)) or not storage_entry:
+            return set()
+        try:
+            checkpoint = self.serde.loads_typed(storage_entry[0])
+        except (TypeError, ValueError, KeyError, RuntimeError):
+            return set()
+        if not isinstance(checkpoint, dict):
+            return set()
+        versions = checkpoint.get("channel_versions")
+        if not isinstance(versions, dict):
+            return set()
+        return {(str(channel), version) for channel, version in versions.items()}
+
+    def _retained_channel_versions(
+        self,
+        thread_id: str,
+        checkpoint_ns: str,
+        latest_versions: ChannelVersions,
+    ) -> set[tuple[str, str | int | float]]:
+        """Union of channel versions referenced by retained local checkpoints and the latest write."""
+        active: set[tuple[str, str | int | float]] = {
+            (str(channel), version) for channel, version in latest_versions.items()
+        }
+        with self._mirror_lock:
+            checkpoints = self.storage.get(thread_id, {}).get(checkpoint_ns, {})
+            for entry in checkpoints.values():
+                active.update(self._checkpoint_channel_versions(entry))
+        return active
+
+    def _prune_local_blobs_locked(
+        self,
+        thread_id: str,
+        checkpoint_ns: str,
+        checkpoints: Mapping[str, object],
+    ) -> None:
+        """Drop local blobs no longer referenced by any retained checkpoint."""
+        active: set[tuple[str, str | int | float]] = set()
+        for entry in checkpoints.values():
+            active.update(self._checkpoint_channel_versions(entry))
+        stale_keys = [
+            key
+            for key in self.blobs
+            if key[0] == thread_id
+            and key[1] == checkpoint_ns
+            and (str(key[2]), key[3]) not in active
+        ]
+        for key in stale_keys:
+            del self.blobs[key]
+
     def _enforce_memory_bounds_locked(self) -> None:
         for thread_id, namespaces in list(self.storage.items()):
             for checkpoint_ns, checkpoints in list(namespaces.items()):
+                trimmed = False
                 while len(checkpoints) > _MAX_LOCAL_CHECKPOINTS_PER_THREAD:
                     oldest_id = next(iter(checkpoints))
                     checkpoints.pop(oldest_id, None)
                     self.writes.pop((thread_id, checkpoint_ns, oldest_id), None)
+                    trimmed = True
+                if trimmed:
+                    self._prune_local_blobs_locked(
+                        thread_id, checkpoint_ns, checkpoints
+                    )
         while len(self.storage) > _MAX_LOCAL_THREADS:
             thread_id = next(iter(self.storage))
             del self.storage[thread_id]
@@ -327,42 +377,35 @@ class RedisSaver(RedisBlobMixin, MemorySaver):
         if self._redis_client is not None:
             try:
                 effective_ttl = int(config["configurable"].get("checkpoint_ttl") or self.ttl)
-                supports_pipeline = self._supports_pipeline(self._redis_client)
-                pipe = self._redis_client.pipeline() if supports_pipeline else None
-                target = pipe if pipe is not None else self._redis_client
+                pipe = self._redis_client.pipeline()
                 payload, blobs = self._checkpoint_payload(
                     thread_id,
                     checkpoint_ns,
                     checkpoint_id,
                     new_versions,
                     checkpoint,
-                    inline_all=not self._supports_blob_hash(target),
                 )
                 if payload is not None:
                     r_key = self._redis_key(thread_id, checkpoint_ns, checkpoint_id)
                     idx_key = self._thread_index_key(thread_id, checkpoint_ns)
                     blob_key = self._blobs_key(thread_id, checkpoint_ns)
-                    if pipe is not None:
-                        pipe.set(r_key, payload, ex=effective_ttl)
-                        pipe.sadd(idx_key, checkpoint_id)
-                        pipe.expire(idx_key, effective_ttl)
-                        self._persist_blobs_sync(
-                            self._redis_client, pipe, blob_key, blobs, effective_ttl
-                        )
-                        pipe.execute()
-                    else:
-                        self._redis_client.set(r_key, payload, ex=effective_ttl)
-                        self._redis_client.sadd(idx_key, checkpoint_id)
-                        self._redis_client.expire(idx_key, effective_ttl)
-                        self._persist_blobs_sync(
-                            self._redis_client, None, blob_key, blobs, effective_ttl
-                        )
+                    pipe.set(r_key, payload, ex=effective_ttl)
+                    pipe.sadd(idx_key, checkpoint_id)
+                    pipe.expire(idx_key, effective_ttl)
+                    self._persist_blobs_sync(
+                        self._redis_client, pipe, blob_key, blobs, effective_ttl
+                    )
+                    pipe.execute()
                     self._prune_blobs_sync(
                         self._redis_client,
                         blob_key,
-                        checkpoint.get("channel_versions", {}),
+                        self._retained_channel_versions(
+                            thread_id,
+                            checkpoint_ns,
+                            checkpoint.get("channel_versions", {}),
+                        ),
                     )
-            except Exception as e:
+            except _BEST_EFFORT_ERRORS as e:
                 self._record_persist_error("put", e, "redis", thread_id, checkpoint_id)
                 if is_strict_env(self.settings):
                     raise RuntimeError(
@@ -406,44 +449,35 @@ class RedisSaver(RedisBlobMixin, MemorySaver):
         if self._async_redis_client is not None:
             try:
                 effective_ttl = int(config["configurable"].get("checkpoint_ttl") or self.ttl)
-                supports_pipeline = self._supports_pipeline(self._async_redis_client)
-                pipe = (
-                    self._async_redis_client.pipeline() if supports_pipeline else None
-                )
-                target = pipe if pipe is not None else self._async_redis_client
+                pipe = self._async_redis_client.pipeline()
                 payload, blobs = self._checkpoint_payload(
                     thread_id,
                     checkpoint_ns,
                     checkpoint_id,
                     new_versions,
                     checkpoint,
-                    inline_all=not self._supports_blob_hash(target),
                 )
                 if payload is not None:
                     r_key = self._redis_key(thread_id, checkpoint_ns, checkpoint_id)
                     idx_key = self._thread_index_key(thread_id, checkpoint_ns)
                     blob_key = self._blobs_key(thread_id, checkpoint_ns)
-                    if pipe is not None:
-                        pipe.set(r_key, payload, ex=effective_ttl)
-                        pipe.sadd(idx_key, checkpoint_id)
-                        pipe.expire(idx_key, effective_ttl)
-                        await self._persist_blobs_async(
-                            self._async_redis_client, pipe, blob_key, blobs, effective_ttl
-                        )
-                        await pipe.execute()
-                    else:
-                        await self._async_redis_client.set(r_key, payload, ex=effective_ttl)
-                        await self._async_redis_client.sadd(idx_key, checkpoint_id)
-                        await self._async_redis_client.expire(idx_key, effective_ttl)
-                        await self._persist_blobs_async(
-                            self._async_redis_client, None, blob_key, blobs, effective_ttl
-                        )
+                    pipe.set(r_key, payload, ex=effective_ttl)
+                    pipe.sadd(idx_key, checkpoint_id)
+                    pipe.expire(idx_key, effective_ttl)
+                    await self._persist_blobs_async(
+                        self._async_redis_client, pipe, blob_key, blobs, effective_ttl
+                    )
+                    await pipe.execute()
                     await self._prune_blobs_async(
                         self._async_redis_client,
                         blob_key,
-                        checkpoint.get("channel_versions", {}),
+                        self._retained_channel_versions(
+                            thread_id,
+                            checkpoint_ns,
+                            checkpoint.get("channel_versions", {}),
+                        ),
                     )
-            except Exception as e:
+            except _BEST_EFFORT_ERRORS as e:
                 self._record_persist_error("aput", e, "redis-async", thread_id, checkpoint_id)
                 if is_strict_env(self.settings):
                     raise RuntimeError(
@@ -483,7 +517,7 @@ class RedisSaver(RedisBlobMixin, MemorySaver):
                     self._writes_payload(thread_id, checkpoint_ns, checkpoint_id),
                     ex=effective_ttl,
                 )
-            except Exception as e:
+            except _BEST_EFFORT_ERRORS as e:
                 self._record_persist_error("put_writes", e, "redis", thread_id, checkpoint_id)
                 if is_strict_env(self.settings):
                     raise RuntimeError(
@@ -521,7 +555,7 @@ class RedisSaver(RedisBlobMixin, MemorySaver):
                     self._writes_payload(thread_id, checkpoint_ns, checkpoint_id),
                     ex=effective_ttl,
                 )
-            except Exception as e:
+            except _BEST_EFFORT_ERRORS as e:
                 self._record_persist_error("aput_writes", e, "redis-async", thread_id, checkpoint_id)
                 if is_strict_env(self.settings):
                     raise RuntimeError(
@@ -619,30 +653,30 @@ class RedisSaver(RedisBlobMixin, MemorySaver):
         cleaned = 0
         if self._async_redis_client is not None:
             try:
-                scan_fn = getattr(self._async_redis_client, "scan_iter", None)
-                if callable(scan_fn):
-                    for pattern in self._index_patterns():
-                        async for raw_index in scan_fn(match=pattern, count=200):
-                            index_key = raw_index.decode("utf-8") if isinstance(raw_index, bytes) else str(raw_index)
-                            members = await self._async_redis_client.smembers(index_key) or set()
-                            for raw_checkpoint_id in list(members):
-                                checkpoint_id = (
-                                    raw_checkpoint_id.decode("utf-8")
-                                    if isinstance(raw_checkpoint_id, bytes)
-                                    else str(raw_checkpoint_id)
-                                )
-                                keys = self._checkpoint_keys_for_index(index_key, checkpoint_id)
-                                if keys is None:
-                                    continue
-                                checkpoint_key, writes_key = keys
-                                ttl_left = int(await self._async_redis_client.ttl(checkpoint_key))
-                                checkpoint_age = self.ttl - ttl_left if ttl_left >= 0 else self.ttl
-                                if ttl_left == -2 or checkpoint_age >= max_idle_seconds:
-                                    await self._async_redis_client.delete(checkpoint_key, writes_key)
-                                    await self._async_redis_client.srem(index_key, raw_checkpoint_id)
-                            if not await self._async_redis_client.smembers(index_key):
-                                await self._async_redis_client.delete(index_key)
-                                cleaned += 1
+                for pattern in self._index_patterns():
+                    async for raw_index in self._async_redis_client.scan_iter(
+                        match=pattern, count=200
+                    ):
+                        index_key = raw_index.decode("utf-8") if isinstance(raw_index, bytes) else str(raw_index)
+                        members = await self._async_redis_client.smembers(index_key) or set()
+                        for raw_checkpoint_id in list(members):
+                            checkpoint_id = (
+                                raw_checkpoint_id.decode("utf-8")
+                                if isinstance(raw_checkpoint_id, bytes)
+                                else str(raw_checkpoint_id)
+                            )
+                            keys = self._checkpoint_keys_for_index(index_key, checkpoint_id)
+                            if keys is None:
+                                continue
+                            checkpoint_key, writes_key = keys
+                            ttl_left = int(await self._async_redis_client.ttl(checkpoint_key))
+                            checkpoint_age = self.ttl - ttl_left if ttl_left >= 0 else self.ttl
+                            if ttl_left == -2 or checkpoint_age >= max_idle_seconds:
+                                await self._async_redis_client.delete(checkpoint_key, writes_key)
+                                await self._async_redis_client.srem(index_key, raw_checkpoint_id)
+                        if not await self._async_redis_client.smembers(index_key):
+                            await self._async_redis_client.delete(index_key)
+                            cleaned += 1
             except _BEST_EFFORT_ERRORS as exc:
                 logger.warning("Error during async Redis checkpoint cleanup: %s", exc)
         return cleaned + purge_empty_local_threads(self.storage)
@@ -720,7 +754,7 @@ class RedisSaver(RedisBlobMixin, MemorySaver):
                             self._enforce_memory_bounds()
                             return result
                 return None
-            except Exception as e:
+            except _BEST_EFFORT_ERRORS as e:
                 self._record_persist_error("get_tuple", e, "redis", thread_id, str(checkpoint_id))
 
         return super().get_tuple(config)
@@ -792,7 +826,7 @@ class RedisSaver(RedisBlobMixin, MemorySaver):
                             self._enforce_memory_bounds()
                             return result
                 return None
-            except Exception as e:
+            except _BEST_EFFORT_ERRORS as e:
                 self._record_persist_error(
                     "aget_tuple", e, "redis-async", thread_id, str(checkpoint_id)
                 )
@@ -857,7 +891,7 @@ class RedisSaver(RedisBlobMixin, MemorySaver):
                 keys.extend(iter_redis_keys(self._redis_client, pattern, count=200))
             if keys:
                 self._redis_client.delete(*keys)
-        except Exception as exc:
+        except _BEST_EFFORT_ERRORS as exc:
             self._record_persist_error("delete_thread", exc, "redis", thread_id, "")
             if is_strict_env(self.settings):
                 raise RuntimeError(
@@ -878,14 +912,14 @@ class RedisSaver(RedisBlobMixin, MemorySaver):
                 f"{self.key_prefix}:blobs:{self._namespace()}:{esc_tid}:*",
             )
             keys: list[Any] = []
-            scan_fn = getattr(self._async_redis_client, "scan_iter", None)
-            if callable(scan_fn):
-                for pattern in patterns:
-                    async for raw_key in scan_fn(match=pattern, count=200):
-                        keys.append(raw_key)
+            for pattern in patterns:
+                async for raw_key in self._async_redis_client.scan_iter(
+                    match=pattern, count=200
+                ):
+                    keys.append(raw_key)
             if keys:
                 await self._async_redis_client.delete(*keys)
-        except Exception as exc:
+        except _BEST_EFFORT_ERRORS as exc:
             self._record_persist_error("adelete_thread", exc, "redis-async", thread_id, "")
             if is_strict_env(self.settings):
                 raise RuntimeError(
@@ -900,9 +934,7 @@ class RedisSaver(RedisBlobMixin, MemorySaver):
         """
         if self._redis_client is not None:
             try:
-                close = getattr(self._redis_client, "close", None)
-                if close is not None:
-                    close()
+                self._redis_client.close()
             except _BEST_EFFORT_ERRORS as e:
                 logger.debug("Error closing sync RedisSaver client: %s", e)
             finally:

@@ -23,6 +23,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
+import psycopg
+
 from src.agentic.core.config import get_settings, is_strict_env
 from src.agentic.core.execution_context import cost_allocation_tags
 from src.agentic.memory.long_term import MemoryEntry, get_long_term_store
@@ -59,35 +61,22 @@ _THREAD_ENUMERATION_SQL = (
     "SELECT DISTINCT thread_id FROM checkpoints "
     "WHERE (metadata->>'user_id' = %s OR metadata->>'owner_id' = %s)"
 )
-_STALE_THREAD_SUBQUERY = (
-    "SELECT thread_id FROM checkpoints GROUP BY thread_id "
-    "HAVING MAX(created_at) < NOW() - (%s * INTERVAL '1 second')"
+# A thread is stale when none of its checkpoints is newer than the retention
+# cutoff. Expressed as an anti-join over the created_at and thread_id indexes
+# instead of GROUP BY/HAVING MAX(created_at), which had to aggregate every row
+# of the checkpoints table on each retention run.
+_STALE_THREADS_SUBQUERY = (
+    "(SELECT thread_id FROM checkpoints "
+    "EXCEPT "
+    "SELECT thread_id FROM checkpoints "
+    "WHERE created_at >= NOW() - (%s * INTERVAL '1 second'))"
 )
 _COUNT_STALE_THREADS_SQL = (
-    "SELECT COUNT(*) FROM ("
-    "SELECT thread_id FROM checkpoints GROUP BY thread_id "
-    "HAVING MAX(created_at) < NOW() - (%s * INTERVAL '1 second')"
-    ") AS stale_threads"
+    "SELECT COUNT(*) FROM " + _STALE_THREADS_SUBQUERY + " AS stale_threads"
 )
 _DELETE_STALE_SQL: dict[str, str] = {
-    "checkpoint_writes": (
-        "DELETE FROM checkpoint_writes WHERE thread_id IN ("
-        "SELECT thread_id FROM checkpoints GROUP BY thread_id "
-        "HAVING MAX(created_at) < NOW() - (%s * INTERVAL '1 second')"
-        ")"
-    ),
-    "checkpoint_blobs": (
-        "DELETE FROM checkpoint_blobs WHERE thread_id IN ("
-        "SELECT thread_id FROM checkpoints GROUP BY thread_id "
-        "HAVING MAX(created_at) < NOW() - (%s * INTERVAL '1 second')"
-        ")"
-    ),
-    "checkpoints": (
-        "DELETE FROM checkpoints WHERE thread_id IN ("
-        "SELECT thread_id FROM checkpoints GROUP BY thread_id "
-        "HAVING MAX(created_at) < NOW() - (%s * INTERVAL '1 second')"
-        ")"
-    ),
+    table: f"DELETE FROM {table} WHERE thread_id IN " + _STALE_THREADS_SUBQUERY
+    for table in ("checkpoint_writes", "checkpoint_blobs", "checkpoints")
 }
 # Keep RTBF identifier validation aligned with the auth layer: federated
 # subjects such as ``auth0|123`` contain ``|`` and must remain erasable.
@@ -151,6 +140,13 @@ def _validate_identifier(value: str, label: str) -> str:
     if not isinstance(value, str) or not value or not _IDENTIFIER.fullmatch(value):
         raise ValueError(f"Invalid {label}: must be 1-255 safe identifier characters.")
     return value
+def _is_missing_created_at_error(exc: BaseException) -> bool:
+    """Return True for PostgreSQL undefined-column (42703) errors."""
+    if getattr(exc, "sqlstate", None) == "42703":
+        return True
+    return type(exc).__name__ == "UndefinedColumn"
+
+
 def cleanup_stale_postgres_checkpoints(
     max_idle_seconds: int,
     *,
@@ -159,8 +155,10 @@ def cleanup_stale_postgres_checkpoints(
 ) -> int:
     """Delete all checkpoint rows for threads inactive beyond the retention window.
     The stale set is derived exclusively from the server-managed ``created_at``
-    column. Table names and SQL are static; only the bounded retention value is
-    parameterised. If PostgreSQL is unavailable the operation fails closed.
+    column (added by Alembic migration ``002_checkpoint_retention``). Table
+    names and SQL are static; only the bounded retention value is parameterised.
+    If PostgreSQL is unavailable or the schema is missing the column the
+    operation fails closed with an explicit error instead of silently skipping.
     """
     if not 3600 <= max_idle_seconds <= 86400 * 365:
         raise ValueError("max_idle_seconds must be between 3600 and 31536000")
@@ -168,7 +166,15 @@ def cleanup_stale_postgres_checkpoints(
     if active_pool is None:
         raise PurgeBackendUnavailable("PostgreSQL checkpoint backend is unavailable")
     with active_pool.connection() as conn, conn.cursor() as cur:
-        cur.execute(_COUNT_STALE_THREADS_SQL, (max_idle_seconds,))
+        try:
+            cur.execute(_COUNT_STALE_THREADS_SQL, (max_idle_seconds,))
+        except psycopg.Error as exc:
+            if _is_missing_created_at_error(exc):
+                raise PurgeBackendUnavailable(
+                    "checkpoints.created_at is missing; apply Alembic migration "
+                    "002_checkpoint_retention before enabling checkpoint retention."
+                ) from exc
+            raise
         row = cur.fetchone()
         stale_threads = int(row[0] if row else 0)
         if dry_run or stale_threads == 0:
@@ -580,21 +586,17 @@ async def _purge_redis_phase(
         logger.exception("Data purge failed for pending approval store.")
 
     if not dry_run:
-        import inspect
-
         registry = get_thread_registry()
         forget_fn = getattr(registry, "forget_local", None)
         if callable(forget_fn):
             public_ids = {t for t in target_threads if not t.startswith("thread:")}
             if public_thread_id:
                 public_ids.add(public_thread_id)
-            res = forget_fn(
+            await forget_fn(
                 owner_id=user_id if thread_id is None and tenant_id is None else None,
                 thread_ids=public_ids or None,
                 tenant_id=tenant_id,
             )
-            if inspect.isawaitable(res):
-                await res
 
 
 async def _purge_long_term_and_auxiliary(

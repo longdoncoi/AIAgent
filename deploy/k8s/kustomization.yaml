@@ -25,6 +25,7 @@ resources:
   - rag-storage.yaml
   - mcp-scratch-storage.yaml
   - temporal-worker.yaml
+  - chat-worker.yaml
   - pod-disruption-budgets.yaml
   - istio-security.yaml
   - otel-collector.yaml

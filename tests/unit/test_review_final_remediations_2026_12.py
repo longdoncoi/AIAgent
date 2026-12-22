@@ -272,6 +272,7 @@ async def test_semantic_guardrail_uses_fallback_and_opens_circuit(
 ) -> None:
     settings = Settings(
         environment="test",
+        semantic_guardrail_suspicious_only=False,
         semantic_guardrail_failure_threshold=2,
         semantic_guardrail_circuit_cooldown_seconds=60.0,
         semantic_guardrail_fallback_alias="backup-llm",
@@ -291,8 +292,8 @@ async def test_semantic_guardrail_uses_fallback_and_opens_circuit(
     second = await manager.check_semantic_safety(text + " again")
     third = await manager.check_semantic_safety(text + " third")
 
-    assert first[0] is True and "fallback" in first[1].lower()
-    assert second[0] is True
+    assert first[0] is False and "unavailable" in first[1].lower()
+    assert second[0] is False
     # First two calls try both the dedicated judge and fallback alias; the
     # third is short-circuited by the open circuit without touching the LLM.
     assert calls == [
@@ -301,7 +302,7 @@ async def test_semantic_guardrail_uses_fallback_and_opens_circuit(
         "guardrail-llm",
         "backup-llm",
     ]
-    assert third[0] is True and "circuit" in third[1].lower()
+    assert third[0] is False and "circuit" in third[1].lower()
 
 @pytest.mark.asyncio
 async def test_transient_approval_resume_is_requeued_with_backoff() -> None:
@@ -562,15 +563,26 @@ async def test_mcp_server_enforces_agent_allowlist_server_side() -> None:
     )
 
 
-def test_redis_saver_pipeline_detection_requires_a_callable_pipeline() -> None:
+def test_redis_saver_put_requires_a_real_pipeline() -> None:
     from src.agentic.memory.redis_saver import RedisSaver
-
-    class _WithPipeline:
-        def pipeline(self) -> object:
-            return object()
 
     class _WithoutPipeline:
         pass
 
-    assert RedisSaver._supports_pipeline(_WithPipeline()) is True
-    assert RedisSaver._supports_pipeline(_WithoutPipeline()) is False
+    saver = RedisSaver(redis_url="")
+    saver._redis_client = _WithoutPipeline()
+    cfg = {"configurable": {"thread_id": "t-no-pipe", "checkpoint_ns": ""}}
+    with pytest.raises(AttributeError):
+        saver.put(
+            cfg,
+            {
+                "v": 1,
+                "id": "001",
+                "ts": "2026-12-21T00:00:00Z",
+                "channel_values": {"messages": ["hi"]},
+                "channel_versions": {"messages": 1},
+                "versions_seen": {},
+            },
+            {"step": 1},
+            {"messages": 1},
+        )

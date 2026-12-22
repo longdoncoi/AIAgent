@@ -34,12 +34,42 @@ def test_redis_saver_uses_hmget_and_prunes_stale_blobs(
     hgetall_calls: list[str] = []
     hmget_calls: list[tuple[str, list[str]]] = []
 
+    class _FakePipe:
+        def __init__(self) -> None:
+            self.ops: list[tuple[str, str, Any]] = []
+
+        def set(self, key: str, value: Any, ex: int | None = None) -> _FakePipe:
+            self.ops.append(("set", key, value))
+            return self
+
+        def sadd(self, key: str, member: str) -> _FakePipe:
+            self.ops.append(("sadd", key, member))
+            return self
+
+        def expire(self, key: str, ttl: int) -> _FakePipe:
+            self.ops.append(("expire", key, ttl))
+            return self
+
+        def hset(self, key: str, mapping: dict[str, Any]) -> _FakePipe:
+            self.ops.append(("hset", key, dict(mapping)))
+            return self
+
+        def execute(self) -> list[bool]:
+            for op, key, value in self.ops:
+                if op == "set":
+                    kv[key] = value
+                elif op == "sadd":
+                    sets.setdefault(key, set()).add(value)
+                elif op == "hset":
+                    hashes.setdefault(key, {}).update(value)
+            return [True] * len(self.ops)
+
     class _FakeRedis:
         def ping(self) -> bool:
             return True
 
-        def pipeline(self):
-            return None
+        def pipeline(self) -> _FakePipe:
+            return _FakePipe()
 
         def set(self, key: str, value: Any, ex: int | None = None) -> bool:
             kv[key] = value
@@ -81,6 +111,9 @@ def test_redis_saver_uses_hmget_and_prunes_stale_blobs(
         def hgetall(self, key: str) -> dict[str, Any]:
             hgetall_calls.append(key)
             return dict(hashes.get(key, {}))
+
+        def close(self) -> None:
+            return None
 
     monkeypatch.setattr(
         "src.agentic.memory.redis_saver.init_redis_clients",

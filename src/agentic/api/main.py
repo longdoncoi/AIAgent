@@ -21,6 +21,7 @@ from src.agentic.core.context import REQUEST_ID_VAR
 from src.agentic.core.providers import (
     register_audit_event_recorder,
     register_chat_job_purger,
+    register_docstore_purger,
     register_local_agent_graph_provider,
     register_postgres_pool_provider,
     register_prompt_cache_provider,
@@ -74,6 +75,12 @@ def _record_registered_audit_event(**kwargs: object) -> str:
     return record_audit_event(**kwargs)  # type: ignore[arg-type]
 
 
+def _purge_registered_docstore(**kwargs: object) -> int:
+    from src.agentic.rag.docstore import purge_docstore_for_partition
+
+    return purge_docstore_for_partition(**kwargs)  # type: ignore[arg-type]
+
+
 def _get_registered_rag_cache() -> object:
     from src.agentic.cache.rag_cache import get_rag_cache
 
@@ -105,6 +112,7 @@ def _get_registered_coding_graph() -> object:
 
 
 register_audit_event_recorder(_record_registered_audit_event)
+register_docstore_purger(_purge_registered_docstore)
 register_rag_cache_provider(_get_registered_rag_cache)
 register_prompt_cache_provider(_get_registered_prompt_cache)
 register_local_agent_graph_provider("chat", _get_registered_chat_graph)
@@ -116,7 +124,7 @@ async def _run_retention_cleanup(stop_event: asyncio.Event) -> None:
     """Periodically prune expired long-term memories and stale Postgres checkpoints."""
     while not stop_event.is_set():
         settings = get_settings()
-        interval = max(60, int(getattr(settings, "data_retention_interval_seconds", 3600)))
+        interval = max(60, int(settings.data_retention_interval_seconds))
         try:
             await asyncio.wait_for(stop_event.wait(), timeout=float(interval))
             break
@@ -125,20 +133,29 @@ async def _run_retention_cleanup(stop_event: asyncio.Event) -> None:
         try:
             from src.agentic.memory.long_term import get_long_term_store
 
-            ltm_days = int(getattr(settings, "ltm_retention_days", 90))
+            ltm_days = int(settings.ltm_retention_days)
             await asyncio.to_thread(get_long_term_store().delete_older_than, ltm_days)
         except (ImportError, OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
-            logger.debug("Scheduled LTM retention cleanup skipped/failed: %s", exc)
-        if getattr(settings, "use_postgres_checkpoint", False):
+            logger.warning("Scheduled LTM retention cleanup skipped/failed: %s", exc)
+        if settings.use_postgres_checkpoint:
             try:
                 from src.agentic.memory.data_lifecycle import cleanup_stale_postgres_checkpoints
 
-                cp_seconds = int(getattr(settings, "checkpoint_retention_seconds", 7 * 24 * 3600))
+                cp_seconds = int(settings.checkpoint_retention_seconds)
                 await asyncio.to_thread(
                     cleanup_stale_postgres_checkpoints, max_idle_seconds=cp_seconds
                 )
             except (OSError, RuntimeError, ValueError, sqlite3.Error, psycopg.Error) as exc:
-                logger.debug("Scheduled Postgres checkpoint cleanup skipped/failed: %s", exc)
+                # Retention failures (for example a database missing the
+                # checkpoints.created_at column that the retention query needs)
+                # must be visible in logs and metrics, not silently swallowed.
+                logger.warning("Scheduled Postgres checkpoint cleanup failed: %s", exc)
+                try:
+                    from src.agentic.observability.metrics import OBSERVABILITY_ERRORS_TOTAL
+
+                    OBSERVABILITY_ERRORS_TOTAL.labels(component="checkpoint_retention").inc()
+                except (ImportError, RuntimeError, TypeError, ValueError):
+                    logger.debug("Could not record checkpoint retention failure metric", exc_info=True)
 
 
 @asynccontextmanager
@@ -194,7 +211,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         logger.info("Supervisor LangGraph initialized and cached in app.state.")
 
         async_worker_pool = None
-        if settings.chat_queue_enabled:
+        if settings.chat_queue_enabled and settings.service_role == "all":
             from src.agentic.api.queue import get_chat_queue
             from src.agentic.api.queue_worker import ChatAsyncWorkerPool
             from src.agentic.safety.guardrails import get_guardrails
@@ -234,6 +251,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             ("MCP sessions & tool clients", _close_mcp_and_tool_clients),
             ("Temporal clients", _close_temporal_clients),
             ("Qdrant clients", _close_qdrant_clients),
+            ("billing ledger", _flush_billing_ledger),
             ("checkpointer", _close_checkpointer),
             ("thread registry", _close_thread_registry),
             ("Redis pools", aclose_redis_pools),
@@ -296,6 +314,12 @@ async def _shutdown_tracing() -> None:
     from src.agentic.observability.tracing import shutdown_tracing
 
     await asyncio.to_thread(shutdown_tracing)
+
+
+async def _flush_billing_ledger() -> None:
+    from src.agentic.observability.billing_ledger import flush_billing_ledger
+
+    await asyncio.to_thread(flush_billing_ledger)
 
 
 async def _close_checkpointer() -> None:

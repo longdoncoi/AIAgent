@@ -15,7 +15,7 @@ from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 Environment = Literal["development", "test", "staging", "production"]
-ServiceRole = Literal["all", "api", "agent", "mcp", "maintenance"]
+ServiceRole = Literal["all", "api", "worker", "agent", "mcp", "maintenance"]
 
 
 class Settings(BaseSettings):
@@ -104,6 +104,11 @@ class Settings(BaseSettings):
     postgres_uri: str = "postgresql://postgres:postgres@localhost:5432/agentic_db"
     postgres_migration_uri: str | None = None
     auto_run_migrations: bool = False
+    # Billing ledger: Postgres for chargeback; "local" is a dev/test buffer only.
+    billing_ledger_backend: Literal["auto", "postgres", "local"] = "auto"
+    billing_ledger_batch_size: int = Field(default=200, ge=1, le=5000)
+    billing_ledger_flush_interval_seconds: float = Field(default=5.0, gt=0.0, le=300.0)
+    llm_billing_price_table_path: Path | None = None
     enforce_rag_rbac: bool = False
     use_postgres_checkpoint: bool = False  # Set true if postgres is active; fallback to MemorySaver
     use_redis_checkpoint: bool = False  # Set true if Redis checkpointer is active
@@ -338,7 +343,7 @@ class Settings(BaseSettings):
     # Optional secondary judge alias used when the primary alias is failing.
     semantic_guardrail_fallback_alias: str | None = None
     semantic_guardrail_suspicious_only: bool = Field(
-        default=False,
+        default=True,
         description="Skip the semantic judge LLM hop for clearly benign queries when True.",
     )
     # Open the judge circuit after this many consecutive failures and skip the
@@ -532,14 +537,22 @@ class Settings(BaseSettings):
             and not self.is_strict_environment
         ):
             self.allow_sample_rag_data = True
+        # When JWKS is configured, never keep HS256 in the default allowlist
+        # even in non-strict environments. Explicit overrides remain untouched
+        # so strict validation and decode_bearer_jwt still fail closed.
+        if (
+            self.jwt_jwks_url
+            and "jwt_allowed_algorithms" not in self.model_fields_set
+        ):
+            self.jwt_allowed_algorithms = ["RS256", "ES256"]
         # Fail-closed: Never auto-enable host code execution even in development
         if self.is_strict_environment:
             _apply_strict_defaults(self)
             _validate_strict_secrets(self)
             api_roles = {"all", "api"}
-            authenticated_roles = {"all", "api", "agent", "mcp"}
-            model_roles = {"all", "api", "agent"}
-            database_roles = {"all", "api", "maintenance"}
+            authenticated_roles = {"all", "api", "worker", "agent", "mcp"}
+            model_roles = {"all", "api", "worker", "agent"}
+            database_roles = {"all", "api", "worker", "maintenance"}
             if self.service_role in api_roles:
                 if not self.allowed_origins:
                     raise ValueError(
@@ -610,7 +623,7 @@ class Settings(BaseSettings):
                     )
                 self.jwt_algorithm = jwt_algorithm
                 self.jwt_allowed_algorithms = sorted(allowed_jwt_algorithms)
-            if self.service_role in {"all", "api", "maintenance"}:
+            if self.service_role in {"all", "api", "worker", "maintenance"}:
                 insecure_keys = {
                     "agentic-secret-key-change-in-production-2026",
                     "secret",
@@ -630,7 +643,7 @@ class Settings(BaseSettings):
                         raise ValueError(
                             "Production Inviolable Violated: checkpoint_hmac_previous_secrets cannot use insecure placeholders or match s2s_internal_token."
                         )
-            if self.service_role in api_roles and not self.approval_private_key:
+            if self.service_role in {"all", "api", "worker"} and not self.approval_private_key:
                 raise ValueError(
                     "Production Inviolable Violated: approval_private_key must be explicitly configured for the API/supervisor."
                 )
@@ -704,7 +717,7 @@ class Settings(BaseSettings):
                                 )
             if (
                 self.enable_qdrant
-                and self.service_role in {"all", "api", "agent"}
+                and self.service_role in {"all", "api", "worker", "agent"}
                 and not self.qdrant_api_key
             ):
                 raise ValueError(
@@ -741,7 +754,6 @@ class Settings(BaseSettings):
             if self.service_role in {"all", "api"}:
                 if not self.trusted_proxies:
                     import logging
-
                     logging.getLogger(__name__).warning(
                         "trusted_proxies is empty in %s mode; API startup will fail closed.",
                         self.environment,
@@ -751,7 +763,6 @@ class Settings(BaseSettings):
                         "Production Inviolable Violated: ip_rate_limit_per_minute must exceed "
                         "rate_limit_per_minute."
                     )
-
             # Durable security state (HITL nonces, thread ownership, checkpoints)
             # must live on a dedicated noeviction Redis. Sharing the evictable
             # cache instance silently destroys approvals and data-purge indexes.
@@ -777,7 +788,6 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "Production Inviolable Violated: redis_state_url must be distinct from redis_url (state Redis requires noeviction)."
                 )
-
             # Auto-resolve internal Kubernetes cluster DNS service names if unchanged from default localhost
             mcp_suffix = "mcp" if self.mcp_transport == "streamable-http" else "sse"
             if self.a2a_chat_agent_url == "http://localhost:9100/a2a":
@@ -888,10 +898,21 @@ def _apply_strict_defaults(settings: "Settings") -> None:
     # Host Docker is not a trusted isolation boundary; strict
     # environments must use the Kubernetes sandbox (or fail closed).
     settings.enable_docker_sandbox = False
+    # Production/staging must never use the pod-local disk index. If a Qdrant
+    # API key is configured, force Qdrant on even when an override attempted to
+    # disable it; ingestion additionally fails closed in strict environments
+    # when Qdrant is unavailable.
+    if settings.qdrant_api_key:
+        settings.enable_qdrant = True
 
 
 def _validate_strict_secrets(settings: "Settings") -> None:
     """Reject insecure secrets and unsafe deployment switches in strict envs."""
+    if settings.billing_ledger_backend == "local":
+        raise ValueError(
+            "Production Inviolable Violated: billing_ledger_backend cannot be "
+            "'local' in production/staging; billing events must be durable."
+        )
     insecure_keys = [
         "agentic-secret-key-change-in-production-2026",
         "secret",
@@ -899,7 +920,7 @@ def _validate_strict_secrets(settings: "Settings") -> None:
         "default",
     ]
     api_roles = {"all", "api"}
-    authenticated_roles = {"all", "api", "agent", "mcp"}
+    authenticated_roles = {"all", "api", "worker", "agent", "mcp"}
 
     if settings.service_role in api_roles and settings.jwt_secret_key in insecure_keys:
         raise ValueError(
@@ -923,7 +944,7 @@ def _validate_strict_secrets(settings: "Settings") -> None:
             "Production Inviolable Violated: require_authentication must be True in production environment."
         )
     if (
-        settings.service_role in api_roles
+        settings.service_role in {"all", "api", "worker"}
         and not settings.use_postgres_checkpoint
         and not settings.use_redis_checkpoint
     ):
@@ -949,7 +970,7 @@ def _validate_strict_secrets(settings: "Settings") -> None:
         raise ValueError(
             "Production Inviolable Violated: fast_heuristic_planner is forbidden in production."
         )
-    if settings.service_role in {"all", "api", "agent"} and not settings.use_remote_mcp:
+    if settings.service_role in {"all", "api", "worker", "agent"} and not settings.use_remote_mcp:
         raise ValueError(
             "Production Inviolable Violated: MCP tools must use remote protocol servers."
         )

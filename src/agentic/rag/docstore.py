@@ -70,21 +70,17 @@ def sync_docstore_to_redis(
             )
             for nid, node in docs.items()
         }
-        existing_raw: dict[object, object] = {}
-        hgetall = getattr(client, "hgetall", None)
-        if callable(hgetall):
-            existing_raw = hgetall(redis_key) or {}
+        existing_raw: dict[object, object] = client.hgetall(redis_key) or {}
         existing_ids = {
             key.decode("utf-8") if isinstance(key, bytes) else str(key)
             for key in existing_raw
         }
         stale_ids = existing_ids - set(mapping)
-        hdel = getattr(client, "hdel", None)
-        if stale_ids and callable(hdel):
-            hdel(redis_key, *sorted(stale_ids))
+        if stale_ids:
+            client.hdel(redis_key, *sorted(stale_ids))
         if mapping:
             client.hset(redis_key, mapping=mapping)
-        elif hasattr(client, "delete"):
+        else:
             client.delete(redis_key)
     except (OSError, RuntimeError, ValueError, TypeError) as exc:
         if settings.is_strict_environment:
@@ -116,25 +112,18 @@ def load_docstore_entries(
 ) -> tuple[list[dict[str, Any]], bool]:
     """Read up to ``max_entries`` docstore records and report truncation.
 
-    Redis clients use ``HSCAN`` so a large corpus is never materialized in one
-    response. Minimal test doubles without ``hscan_iter`` fall back to
-    ``HGETALL`` with the same bounded slice.
+    Redis ``HSCAN`` streams the hash incrementally so a large corpus is never
+    materialized in one response.
     """
     client = _cache_client(settings)
     if client is None:
         return [], False
     redis_key = docstore_redis_key(persist_dir)
     raw_items: list[tuple[object, object]] = []
-    if hasattr(client, "hscan_iter"):
-        for item in client.hscan_iter(
-            redis_key, count=min(max_entries + 1, 500)
-        ):
-            raw_items.append(item)
-            if len(raw_items) > max_entries:
-                break
-    else:
-        raw_map = client.hgetall(redis_key) or {}
-        raw_items = list(raw_map.items())[: max_entries + 1]
+    for item in client.hscan_iter(redis_key, count=min(max_entries + 1, 500)):
+        raw_items.append(item)
+        if len(raw_items) > max_entries:
+            break
     entries: list[dict[str, Any]] = []
     for _, raw_val in raw_items[:max_entries]:
         text_val = raw_val.decode("utf-8") if isinstance(raw_val, bytes) else str(raw_val)
@@ -206,21 +195,17 @@ def purge_docstore_for_partition(
             client = None
 
     if client is not None:
-        hash_keys: list[str] = []
-        if hasattr(client, "scan_iter"):
-            hash_keys = [
-                k.decode("utf-8") if isinstance(k, bytes) else str(k)
-                for k in client.scan_iter(match="agentic:rag:docstore:v1:*", count=100)
-            ]
+        hash_keys = [
+            k.decode("utf-8") if isinstance(k, bytes) else str(k)
+            for k in client.scan_iter(match="agentic:rag:docstore:v1:*", count=100)
+        ]
         default_key = docstore_redis_key(persist_dir)
         if default_key not in hash_keys:
             hash_keys.append(default_key)
         for hkey in hash_keys:
-            raw_items: list[tuple[object, object]] = []
-            if hasattr(client, "hscan_iter"):
-                raw_items = list(client.hscan_iter(hkey, count=500))
-            elif hasattr(client, "hgetall"):
-                raw_items = list((client.hgetall(hkey) or {}).items())
+            raw_items: list[tuple[object, object]] = list(
+                client.hscan_iter(hkey, count=500)
+            )
             matching_fields: list[str] = []
             for raw_field, raw_val in raw_items:
                 field_id = raw_field.decode("utf-8") if isinstance(raw_field, bytes) else str(raw_field)
@@ -238,7 +223,7 @@ def purge_docstore_for_partition(
                 ):
                     matching_fields.append(field_id)
                     deleted_ids.add(field_id)
-            if matching_fields and not dry_run and hasattr(client, "hdel"):
+            if matching_fields and not dry_run:
                 client.hdel(hkey, *matching_fields)
 
     if deleted_ids and not dry_run:

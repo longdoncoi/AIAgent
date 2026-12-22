@@ -80,6 +80,14 @@ def register_chat_job_purger(
     _chat_job_purger = provider
 
 
+def _fail_if_strict(message: str) -> None:
+    """Fail closed in strict environments when a lifecycle provider is missing."""
+    from src.agentic.core.config import get_settings, is_strict_env
+
+    if is_strict_env(get_settings()):
+        raise RuntimeError(message)
+
+
 async def purge_registered_chat_jobs(
     owner_id: str,
     tenant_id: str | None,
@@ -87,6 +95,7 @@ async def purge_registered_chat_jobs(
 ) -> int:
     """Purge owned chat jobs when the API queue provider is initialized."""
     if _chat_job_purger is None:
+        _fail_if_strict("Chat job purge provider is not registered.")
         return 0
     return await _chat_job_purger(owner_id, tenant_id, dry_run)
 
@@ -129,6 +138,7 @@ def register_audit_event_recorder(recorder: Callable[..., str]) -> None:
 def record_registered_audit_event(**kwargs: typing.Any) -> str:
     """Record an audit event via the registered safety recorder, or return ''."""
     if _audit_event_recorder is None:
+        _fail_if_strict("Audit event recorder provider is not registered.")
         return ""
     return _audit_event_recorder(**kwargs)
 
@@ -168,5 +178,6 @@ def register_docstore_purger(purger: Callable[..., int]) -> None:
 def purge_registered_docstore(**kwargs: typing.Any) -> int:
     """Purge the RAG docstore partition via the registered purger, or return 0."""
     if _docstore_purger is None:
+        _fail_if_strict("RAG docstore purge provider is not registered.")
         return 0
     return _docstore_purger(**kwargs)

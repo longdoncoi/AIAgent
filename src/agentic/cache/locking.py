@@ -71,13 +71,7 @@ def release_owned_lock(
         return
     if client is not None:
         try:
-            eval_fn = getattr(client, "eval", None)
-            if callable(eval_fn):
-                res = eval_fn(_RELEASE_SCRIPT, 1, key_prefix + key, token)
-                if not isinstance(res, (int, bool)):
-                    client.delete(key_prefix + key)
-            else:
-                client.delete(key_prefix + key)
+            client.eval(_RELEASE_SCRIPT, 1, key_prefix + key, token)
         except Exception:
             # Best effort: the lock has a TTL and will expire on its own.
             pass

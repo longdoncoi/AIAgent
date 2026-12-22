@@ -217,18 +217,15 @@ class MCPClientManager:
 
         ``pyproject.toml`` mandates ``mcp>=2.0.0``, and ``Settings.mcp_transport``
         defaults to ``"streamable-http"``. Legacy SSE via ``mcp.client.sse``
-        (which remains supported in ``mcp>=2.0.0``) is intentionally kept for
-        explicit ``/sse`` URLs, ``MCP_TRANSPORT=sse``, and legacy test stubs
-        that omit ``mcp_transport`` on custom settings objects.
+        (which remains supported in ``mcp>=2.0.0``) is kept for explicit
+        ``/sse`` URLs and ``MCP_TRANSPORT=sse``.
         """
         path = urlsplit(url).path.rstrip("/")
         if path.endswith("/sse"):
             return False
         if path.endswith("/mcp"):
             return True
-        # Compatibility default: Settings.mcp_transport is always "streamable-http",
-        # while minimal test stubs without that attribute route via legacy SSE.
-        return getattr(self.settings, "mcp_transport", "sse") == "streamable-http"
+        return self.settings.mcp_transport == "streamable-http"
 
     @staticmethod
     def _session_security_key(headers: dict[str, str]) -> tuple[tuple[str, str], ...]:

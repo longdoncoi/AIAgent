@@ -100,7 +100,7 @@ def run_database_migrations(
     should_verify = (
         verify_reachability
         if verify_reachability is not None
-        else not bool(getattr(settings, "migration_skip_reachability_check", False))
+        else not settings.migration_skip_reachability_check
     )
     if should_verify and not _is_db_reachable(target_uri):
         raise RuntimeError(

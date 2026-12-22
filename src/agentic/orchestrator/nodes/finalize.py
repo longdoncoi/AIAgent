@@ -7,6 +7,7 @@ from typing import Any
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from src.agentic.cache.kv_cache import optimize_messages_for_kv_cache
+from src.agentic.core.config import get_settings, is_strict_env
 from src.agentic.llm.gateway import get_llm
 from src.agentic.memory.consolidation import consolidate_session_memory
 from src.agentic.observability.metrics import MANUAL_REVIEW_REQUIRED_TOTAL
@@ -68,7 +69,7 @@ async def wait_all_background_tasks(timeout: float = 5.0) -> None:
         )
 
 
-def _consolidate_and_build_result(
+async def _consolidate_and_build_result(
     *,
     state: AgentState,
     goal: str,
@@ -83,21 +84,27 @@ def _consolidate_and_build_result(
     if requires_review:
         review_reason = state.degraded_reason or "reflection_unresolved"
         MANUAL_REVIEW_REQUIRED_TOTAL.labels(reason=review_reason).inc()
-        track_background_task(
-            asyncio.to_thread(
-                record_audit_event,
-                event_type="manual_review_required",
-                actor_id=str(state.metadata.get("user_id") or "system"),
-                thread_id=thread_id,
-                decision="queued",
-                details={
-                    "tenant_id": str(state.metadata.get("tenant_id") or ""),
-                    "reason": review_reason,
-                    "step_count": len(state.plan.steps) if state.plan else 0,
-                },
-            ),
-            task_name=f"audit_manual_review_{thread_id}",
+        audit_coro = asyncio.to_thread(
+            record_audit_event,
+            event_type="manual_review_required",
+            actor_id=str(state.metadata.get("user_id") or "system"),
+            thread_id=thread_id,
+            decision="queued",
+            details={
+                "tenant_id": str(state.metadata.get("tenant_id") or ""),
+                "reason": review_reason,
+                "step_count": len(state.plan.steps) if state.plan else 0,
+            },
         )
+        if is_strict_env(get_settings()):
+            # Fail-closed: the audit record must be durable before the run is
+            # handed back, rather than racing process shutdown in a task.
+            await audit_coro
+        else:
+            track_background_task(
+                audit_coro,
+                task_name=f"audit_manual_review_{thread_id}",
+            )
     if not is_all_failed and not requires_review and not citation_failure:
         track_background_task(
             consolidate_session_memory(
@@ -145,7 +152,7 @@ async def fast_finalize_node(state: AgentState) -> dict[str, Any]:
     step = state.plan.steps[0]
     raw_answer = step.output or ""
     sanitized_answer = await asyncio.to_thread(get_guardrails().sanitize_output, raw_answer)
-    return _consolidate_and_build_result(
+    return await _consolidate_and_build_result(
         state=state,
         goal=state.plan.goal,
         sanitized_answer=sanitized_answer,
@@ -280,7 +287,7 @@ async def finalize_node(state: AgentState) -> dict[str, Any]:
             + format_citations(list(citations_by_key.values()))
         )
 
-    return _consolidate_and_build_result(
+    return await _consolidate_and_build_result(
         state=state,
         goal=goal,
         sanitized_answer=sanitized_answer,

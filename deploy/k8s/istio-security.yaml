@@ -61,6 +61,7 @@ spec:
         - source:
             principals:
               - "cluster.local/ns/agentic-platform/sa/agentic-api-sa"
+              - "cluster.local/ns/agentic-platform/sa/agentic-chat-worker-sa"
               - "cluster.local/ns/agentic-platform/sa/agentic-temporal-worker-sa"
       to:
         - operation:

@@ -23,6 +23,19 @@ from src.agentic.safety.guardrails import get_guardrails
 logger = logging.getLogger(__name__)
 
 _A2A_PROTECTED_POST_PATHS = frozenset({"/", "/a2a", "/a2a/tasks", "/a2a/tasks/stream"})
+_MAX_SAFE_MESSAGE_INSTRUCTION_CHARS = 8_000
+_MAX_SAFE_MESSAGE_CONTEXT_CHARS = 4_000
+_MAX_SAFE_MESSAGE_PRIOR_STEPS_CHARS = 4_000
+
+
+def _truncate_section(text: str, limit: int) -> str:
+    """Bound one untrusted prompt section while leaving an explicit marker."""
+    if len(text) <= limit:
+        return text
+    marker = "\n...[truncated]"
+    if limit <= len(marker):
+        return text[:limit]
+    return text[: limit - len(marker)] + marker
 
 ASGIApp = Callable[[dict[str, object], Callable[..., Awaitable[object]], Callable[[dict[str, object]], Awaitable[None]]], Awaitable[None]]
 ASGISend = Callable[[dict[str, object]], Awaitable[None]]
@@ -166,13 +179,22 @@ def build_execution_context(
 
 
 async def build_safe_message(request: A2ATaskRequest) -> HumanMessage:
-    """Sanitize every untrusted field before it enters the sub-agent prompt."""
+    """Sanitize and bound every untrusted field before it enters the prompt."""
     guardrails = get_guardrails()
-    parts = [await asyncio.to_thread(guardrails.sanitize_input, request.payload.instruction)]
+    bounded_instruction = _truncate_section(
+        request.payload.instruction, _MAX_SAFE_MESSAGE_INSTRUCTION_CHARS
+    )
+    parts = [await asyncio.to_thread(guardrails.sanitize_input, bounded_instruction)]
     if request.payload.context:
         raw_context = dict(request.payload.context)
         prior_steps = raw_context.pop("prior_steps", None)
         safe_context = await asyncio.to_thread(guardrails.sanitize_context, raw_context)
+        if safe_context:
+            serialized_context = _truncate_section(
+                json.dumps(safe_context, ensure_ascii=False, default=str),
+                _MAX_SAFE_MESSAGE_CONTEXT_CHARS,
+            )
+            parts.append("\nAdditional Context: " + serialized_context)
         if prior_steps is not None:
             serialized_steps = json.dumps(prior_steps, ensure_ascii=False, default=str)
             safe_serialized = serialized_steps.replace(
@@ -182,15 +204,13 @@ async def build_safe_message(request: A2ATaskRequest) -> HumanMessage:
                 "<<<END_UNTRUSTED_PRIOR_STEP_OUTPUTS>>>",
                 "[[END_UNTRUSTED_PRIOR_STEP_OUTPUTS]]",
             )
-            safe_context["prior_steps"] = (
-                "<<<UNTRUSTED_PRIOR_STEP_OUTPUTS>>>\n"
+            safe_serialized = _truncate_section(
+                safe_serialized, _MAX_SAFE_MESSAGE_PRIOR_STEPS_CHARS
+            )
+            parts.append(
+                "\nPrior Step Outputs:\n<<<UNTRUSTED_PRIOR_STEP_OUTPUTS>>>\n"
                 + safe_serialized
                 + "\n<<<END_UNTRUSTED_PRIOR_STEP_OUTPUTS>>>"
-            )
-        if safe_context:
-            parts.append(
-                "\nAdditional Context: "
-                + json.dumps(safe_context, ensure_ascii=False, default=str)
             )
     return HumanMessage(content="".join(parts))
 

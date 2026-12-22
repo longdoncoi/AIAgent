@@ -26,6 +26,7 @@ _MCP_MODULES = frozenset(
 
 
 _TEMPORAL_MODULES = frozenset({"src.agentic.workflows.worker"})
+_WORKER_MODULES = frozenset({"src.agentic.api.worker_main"})
 
 
 def _abort(message: str) -> NoReturn:
@@ -53,10 +54,10 @@ def _load_main(module_name: str, allowed: frozenset[str]) -> ModuleType:
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    """Launch an allowlisted Agent, MCP, or Temporal worker without invoking a shell."""
+    """Launch an allowlisted Agent, MCP, Temporal, or Chat worker without invoking a shell."""
     args = list(sys.argv[1:] if argv is None else argv)
-    if len(args) != 1 or args[0] not in {"agent", "mcp", "temporal"}:
-        _abort("usage: python -m src.agentic.runtime_entrypoint {agent|mcp|temporal}")
+    if len(args) != 1 or args[0] not in {"agent", "mcp", "temporal", "worker"}:
+        _abort("usage: python -m src.agentic.runtime_entrypoint {agent|mcp|temporal|worker}")
 
     if args[0] == "agent":
         module_name = os.environ.get("AGENT_MODULE", "src.agentic.agents.chat.server")
@@ -73,9 +74,13 @@ def main(argv: Sequence[str] | None = None) -> None:
             _abort(f"MCP_TRANSPORT must be 'streamable-http' or 'sse', got: {transport}")
         module = _load_main(module_name, _MCP_MODULES)
         sys.argv = [module_name, "--port", str(port), "--transport", transport]
-    else:
+    elif args[0] == "temporal":
         module_name = os.environ.get("TEMPORAL_WORKER_MODULE", "src.agentic.workflows.worker")
         module = _load_main(module_name, _TEMPORAL_MODULES)
+        sys.argv = [module_name]
+    else:
+        module_name = os.environ.get("CHAT_WORKER_MODULE", "src.agentic.api.worker_main")
+        module = _load_main(module_name, _WORKER_MODULES)
         sys.argv = [module_name]
 
     module.main()

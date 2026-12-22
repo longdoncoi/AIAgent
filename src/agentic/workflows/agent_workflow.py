@@ -31,7 +31,7 @@ def _step_timeout_from_metadata(
             # Never grant a fresh 300s window after the dispatcher's deadline.
             return max(1.0, float(deadline_at) - time.time())
     settings = get_settings()
-    overrides = getattr(settings, "a2a_step_timeout_overrides", None) or {}
+    overrides = settings.a2a_step_timeout_overrides or {}
     override = overrides.get(target_agent)
     if override is not None and float(override) > 0:
         return float(override)

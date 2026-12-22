@@ -13,16 +13,16 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from typing import Any
+from typing import TYPE_CHECKING
 
 from src.agentic.core.redaction import redact_credentials
+
+if TYPE_CHECKING:
+    from redis import Redis as RedisClient
 
 logger = logging.getLogger(__name__)
 
 _RECONNECT_INTERVAL_SECONDS = 30.0
-
-# Redis clients are duck-typed across real, fake, and async test doubles.
-RedisClient = Any
 
 
 class RAGRedisBackend:
@@ -40,8 +40,8 @@ class RAGRedisBackend:
         self.state_url = state_url
         self.enabled = enabled
         self.reconnect_interval = reconnect_interval
-        self.cache_client: RedisClient = None
-        self.state_client: RedisClient = None
+        self.cache_client: RedisClient | None = None
+        self.state_client: RedisClient | None = None
         self._lock = threading.Lock()
         self._last_cache_attempt = 0.0
         self._last_state_attempt = 0.0
@@ -58,7 +58,7 @@ class RAGRedisBackend:
         """True when invalidation metadata must live on its own Redis."""
         return bool(self.enabled and self.state_url and self.state_url != self.cache_url)
 
-    def _connect(self, url: str, *, label: str) -> RedisClient:
+    def _connect(self, url: str, *, label: str) -> RedisClient | None:
         """Build and ping one Redis client; never raise to the caller."""
         try:
             # Imported lazily so tests can patch the factory and so an unused
@@ -86,7 +86,7 @@ class RAGRedisBackend:
             )
             return None
 
-    def ensure_cache(self) -> RedisClient:
+    def ensure_cache(self) -> RedisClient | None:
         """Return the L2 client, retrying a failed connection with backoff.
 
         A pod that started while Redis was down must not stay L1-only forever:
@@ -106,7 +106,7 @@ class RAGRedisBackend:
             self.cache_client = self._connect(self.cache_url, label="L2")
             return self.cache_client
 
-    def ensure_state(self) -> RedisClient:
+    def ensure_state(self) -> RedisClient | None:
         """Return the dedicated state client, reconnecting lazily."""
         if self.state_client is not None:
             return self.state_client
@@ -123,7 +123,7 @@ class RAGRedisBackend:
             self.state_client = self._connect(state_url, label="state")
             return self.state_client
 
-    def invalidation_client(self) -> RedisClient:
+    def invalidation_client(self) -> RedisClient | None:
         """Return the client that owns the generation counter.
 
         No fallback to the evictable L2 client is allowed when a distinct state

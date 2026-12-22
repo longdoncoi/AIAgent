@@ -553,6 +553,9 @@ def test_redis_blob_hash_uses_signed_scalar_values() -> None:
         def hset(self, _key: str, *, mapping: dict[str, Any]) -> None:
             written.update(mapping)
 
+        def expire(self, _key: str, _ttl: int) -> None:
+            return None
+
     saver = RedisSaver(redis_url="")
     saver._persist_blobs_sync(
         _Client(), None, "blobs-key", {("a", 1): ("msgpack", b"payload")}, 60

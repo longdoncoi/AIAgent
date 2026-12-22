@@ -289,8 +289,8 @@ def _prepare_reranked_results(
     if reranker_mode == "neural" and reranked:
         max_score = max(float(item.score or 0.0) for item in reranked)
         settings = get_settings()
-        min_score = float(getattr(settings, "rag_min_score_threshold", 0.05))
-        min_keep_cfg = float(getattr(settings, "rag_min_keep_threshold", 0.02))
+        min_score = float(settings.rag_min_score_threshold)
+        min_keep_cfg = float(settings.rag_min_keep_threshold)
         if max_score < min_score:
             return f"{NO_CONTEXT_MARKER} for query: '{query}'.", False
         min_keep = min_keep_cfg if max_score >= 0.05 else max_score * 0.5

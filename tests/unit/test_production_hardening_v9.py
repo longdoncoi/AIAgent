@@ -24,9 +24,9 @@ from fastapi import HTTPException
 from langchain_core.messages import HumanMessage
 
 from src.agentic.api.routes.approvals import resume_hitl_endpoint
-from src.agentic.cache.redaction import redact_pii
 from src.agentic.core.config import Settings
 from src.agentic.core.errors import ConfigurationError, GuardrailViolation
+from src.agentic.core.redaction import redact_pii
 from src.agentic.core.schemas import ApprovalRequest, Decision
 from src.agentic.observability.metrics import HITL_PENDING_APPROVALS
 from src.agentic.orchestrator.nodes.hitl import hitl_node

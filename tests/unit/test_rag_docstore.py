@@ -206,18 +206,14 @@ def test_load_docstore_entries_scans_with_bounded_truncation(
     assert truncated is True
 
 
-def test_load_docstore_entries_falls_back_to_hgetall(
+def test_load_docstore_entries_requires_hscan_iter(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     client = _FakeClient({b"node": json.dumps({"text": "fallback"}).encode()})
     monkeypatch.setattr("src.agentic.core.redis.get_redis_client", lambda _url: client)
 
-    entries, truncated = load_docstore_entries(
-        tmp_path, max_entries=10, settings=_settings()
-    )
-
-    assert entries == [{"text": "fallback"}]
-    assert truncated is False
+    with pytest.raises(AttributeError):
+        load_docstore_entries(tmp_path, max_entries=10, settings=_settings())
 
 
 def test_load_docstore_entries_without_shared_client() -> None:

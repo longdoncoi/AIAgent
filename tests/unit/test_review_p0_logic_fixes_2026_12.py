@@ -166,6 +166,7 @@ class _FakeRedis:
 
     def __init__(self) -> None:
         self.store: dict[str, Any] = {}
+        self.lists: dict[str, list[Any]] = {}
         self.published: list[tuple[str, str]] = []
 
     def ping(self) -> bool:
@@ -196,6 +197,19 @@ class _FakeRedis:
     def publish(self, channel: str, message: str) -> int:
         self.published.append((channel, message))
         return 1
+
+    def rpush(self, key: str, value: Any) -> int:
+        self.lists.setdefault(key, []).append(value)
+        return len(self.lists[key])
+
+    def ltrim(self, key: str, start: int, end: int) -> bool:
+        items = self.lists.get(key, [])
+        self.lists[key] = items[start:] if end == -1 else items[start : end + 1]
+        return True
+
+    def lrange(self, key: str, start: int, end: int) -> list[Any]:
+        items = self.lists.get(key, [])
+        return items[start:] if end == -1 else items[start : end + 1]
 
     def scan_iter(self, match: str | None = None, count: int | None = None) -> Any:
         for key in list(self.store):
@@ -400,9 +414,11 @@ def test_invalidation_manager_scopes_source_owner_and_generation(
     client.store[RAG_INVALIDATION_GENERATION_KEY] = 3
     assert cache.check_invalidation_generation() == 3
 
-    client.incr = lambda _key: (_ for _ in ()).throw(RuntimeError("redis write failed"))
+    from redis.exceptions import RedisError
+
+    client.incr = lambda _key: (_ for _ in ()).throw(RedisError("redis write failed"))
     assert cache._invalidation.publish_invalidation("doc-3", "other.md") is None
-    client.get = lambda _key: (_ for _ in ()).throw(RuntimeError("redis read failed"))
+    client.get = lambda _key: (_ for _ in ()).throw(RedisError("redis read failed"))
     assert cache.check_invalidation_generation() is None
 
 

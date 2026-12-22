@@ -1,8 +1,8 @@
-# ARCHITECTURE.md — Kiến Trúc Tham Chiếu Hệ Thống Agentic AI Doanh Nghiệp (Enterprise Reference Architecture)
+# Architecture.md — Kiến Trúc Tham Chiếu Hệ Thống Agentic AI Doanh Nghiệp (Enterprise Reference Architecture)
 
 > **Tài liệu đặc tả kiến trúc chính thức** của dự án `agentic-platform`.  
 > Hệ thống Multi-Agent Doanh Nghiệp Phân Cấp: LangGraph Orchestrator · Sub-Agents A2A · MCP Tools · LlamaIndex RAG · LiteLLM / vLLM / llama.cpp · Caching đa tầng · Temporal · Kubernetes.  
-> **Phiên bản**: `v2.0.0-PROD` · **Cập nhật**: 19/11/2026
+> **Phiên bản**: `v2.0.0-PROD` · **Cập nhật**: 22/12/2026
 
 ---
 
@@ -114,7 +114,7 @@ agentic-platform/
 ├── .env.example                   # Biến môi trường mẫu cho hạ tầng và credentials
 ├── README.md                      # Hướng dẫn khởi động nhanh dự án
 ├── AGENTS.md                      # Đặc tả hệ thống Multi-Agent của nền tảng (Product Specs)
-├── ARCHITECTURE.md                # Tài liệu kiến trúc tham chiếu chuẩn của toàn hệ sinh thái
+├── Architecture.md                # Tài liệu kiến trúc tham chiếu chuẩn của toàn hệ sinh thái
 │
 ├── .context/                      # Ngữ cảnh & chỉ dẫn cốt lõi cho AI Coding Agent (agent-instructions.md)
 ├── .skills/                       # Kho kịch bản thực thi tác vụ (Procedural Runbooks)
@@ -136,23 +136,48 @@ agentic-platform/
 │       └── coding_agent.md        # Prompt lập trình & gỡ lỗi
 │
 ├── src/agentic/
+│   ├── runtime_entrypoint.py      # Entrypoint runtime chung cho API/worker/agent/MCP
+│   │
 │   ├── core/                      # Kernel dùng chung, KHÔNG phụ thuộc tầng khác
+│   │   ├── architecture_contract.py # Ràng buộc phụ thuộc phân tầng kiến trúc
+│   │   ├── citations.py           # Chuẩn hóa & bảo toàn khối [CITATIONS]
 │   │   ├── config.py              # Pydantic Settings quản lý biến môi trường
+│   │   ├── context.py             # Request-ID & correlation ContextVar
+│   │   ├── crypto.py              # Tiện ích ký/băm mật mã dùng chung
+│   │   ├── deadline.py            # Run deadline & lease-lost cancellation helper
 │   │   ├── errors.py              # Hệ thống mã lỗi: AgentError, GuardrailViolation...
-│   │   └── schemas.py             # DTO chuẩn: ChatRequest, Decision, Step...
+│   │   ├── execution_context.py   # ToolExecutionContext & ContextVar phân quyền
+│   │   ├── lexical.py             # Tokenizer/chuẩn hóa từ vựng dùng chung
+│   │   ├── providers.py           # Hook đăng ký provider xuyên tầng tránh cycle
+│   │   ├── qdrant.py              # Quản lý sync/async Qdrant client pool
+│   │   ├── redaction.py           # Tiện ích redact PII & credentials dùng chung
+│   │   ├── redis.py               # Client pool & key scan helper cho Redis
+│   │   ├── retry_budget.py        # Ngân sách retry theo request
+│   │   ├── schemas.py             # DTO chuẩn: ChatRequest, Decision, Step...
+│   │   └── tool_approval.py       # Digest & helper kiểm định tool-call approval
 │   │
 │   ├── api/                       # L1 Interface
+│   │   ├── chat_runner.py         # Điều phối chạy chat/SSE tách biệt route HTTP
+│   │   ├── deps.py                # Dependency injection: Auth JWT/JWKS, graph state
 │   │   ├── main.py                # FastAPI lifecycle, middleware, CORS, routers
-│   │   ├── deps.py                # Dependency injection: Auth JWT, graph state
-│   │   ├── middleware.py          # Prometheus metrics, Request-ID, IP tracking
+│   │   ├── middleware.py          # Prometheus metrics, Request-ID, rate limit, IP tracking
+│   │   ├── queue.py               # ChatExecutionQueue điều phối tải & slot Redis
+│   │   ├── queue_jobs.py          # Vòng đời claim/renew/pop/ack job bất đồng bộ
+│   │   ├── queue_scripts.py       # Lua scripts nguyên tử cho hàng đợi Redis
+│   │   ├── queue_types.py         # Kiểu dữ liệu & ngoại lệ dùng chung cho queue
+│   │   ├── queue_worker.py        # ChatAsyncWorkerPool xử lý job & HITL resume
+│   │   ├── worker_main.py         # Entrypoint pod worker độc lập (SERVICE_ROLE=worker)
 │   │   └── routes/
-│   │       ├── chat.py            # Endpoint chat non-streaming & SSE token streaming
+│   │       ├── admin.py           # Endpoint quản trị, RTBF purge & retention
 │   │       ├── approvals.py       # Endpoint tiếp nhận quyết định duyệt HITL
+│   │       ├── chat.py            # Endpoint chat non-streaming & SSE token streaming
+│   │       ├── chat_jobs.py       # Endpoint truy vấn trạng thái job & queue stats
 │   │       └── health.py          # Liveness, readiness, health check endpoints
 │   │
 │   ├── orchestrator/              # L2 Supervisor (LangGraph Engine)
 │   │   ├── state.py               # AgentState, Plan, Step schema và reducer
-│   │   ├── graph.py               # Lắp ráp StateGraph điều phối tổng
+│   │   ├── graph.py               # Lắp ráp StateGraph điều phối tổng & fast-path
+│   │   ├── hitl_state_machine.py  # Máy trạng thái HITL & chuyển pha duyệt
 │   │   └── nodes/
 │   │       ├── planner.py         # Lập DAG kế hoạch bước thực thi
 │   │       ├── dispatch.py        # Điều phối song song (Fan-out) và tuần tự
@@ -162,57 +187,94 @@ agentic-platform/
 │   │
 │   ├── agents/                    # L3 Chuyên gia Sub-agents
 │   │   ├── base.py                # Vòng lặp ReAct chuẩn (`build_react_graph`)
-│   │   ├── chat/                  # ChatAgent: Đàm thoại thông thường (Port 9100)
-│   │   ├── rag/                   # RAGAgent: Tra cứu chính sách nội bộ (Port 9101)
-│   │   └── coding/                # CodingAgent: Sinh code & sandbox test (Port 9102)
+│   │   ├── chat/                  # ChatAgent: graph.py & server.py (Port 9100)
+│   │   ├── rag/                   # RAGAgent: graph.py & server.py (Port 9101)
+│   │   └── coding/                # CodingAgent: graph.py & server.py (Port 9102)
 │   │
 │   ├── a2a/                       # Giao thức Official A2A SDK (`a2a-sdk` JSON-RPC 2.0)
-│   │   ├── client.py              # A2A JSON-RPC 2.0 client chính (HTTP pooling) + helper SDK discovery/interop (`A2ACardResolver`, `ClientFactory`)
-│   │   ├── executor.py            # `A2AAgentExecutor`, `DefaultRequestHandler`, `A2AStarletteApplication`, `RedisTaskStore` (+ `/a2a/tasks` compat)
-│   │   ├── cards.py               # `a2a.types.AgentCard` / `AgentSkill` & discovery routes (`/.well-known/agent-card.json`, `/.well-known/agent.json`)
-│   │   └── identity.py            # Ký & xác thực envelope Ed25519 (`_identity`) cho ngữ cảnh phân quyền A2A
+│   │   ├── _idempotency.py        # Scope & gia hạn khóa idempotency Redis
+│   │   ├── cards.py               # `a2a.types.AgentCard` / `AgentSkill` & discovery routes
+│   │   ├── client.py              # A2A JSON-RPC 2.0 client (HTTP pooling) + SDK interop
+│   │   ├── executor.py            # `A2AAgentExecutor` & luồng thực thi JSON-RPC/SSE
+│   │   ├── executor_helpers.py    # DTO, S2S auth middleware & builder ngữ cảnh an toàn
+│   │   ├── identity.py            # Ký & xác thực envelope Ed25519 (`_identity`)
+│   │   ├── messages.py            # Tiện ích nhận diện/chuẩn hóa tool-call message
+│   │   ├── server.py              # Wiring HTTP `A2AStarletteApplication` & legacy compat
+│   │   ├── sse.py                 # Helper truyền phát SSE cho tác tử A2A
+│   │   ├── task_store.py          # `RedisTaskStore` cô lập theo tenant
+│   │   └── tenant.py              # Helper kiểm soát ranh giới tenant A2A
 │   │
 │   ├── tools/                     # L4 Official `mcp` v2 (`MCPServer` / `FastMCP`) Tools
 │   │   ├── mcp_client.py          # Client Streamable-HTTP (`httpx2`) + compatibility SSE fallback, Allowlist
 │   │   └── servers/
 │   │       ├── code_exec_server.py # MCP Port 9001: Chạy Python/Bash trong sandbox
 │   │       ├── repo_server.py      # MCP Port 9002: Thao tác tệp, symbol, git diff
+│   │       ├── security.py         # Auth S2S, tenant binding & host allowlist MCP
 │   │       └── web_search_server.py# MCP Port 9003: Tìm kiếm thông tin ngoài web
 │   │
 │   ├── rag/                       # L5 LlamaIndex + Knowledge Graph
-│   │   ├── ingestion.py           # Ingest tài liệu, Hierarchical Node Parsing
-│   │   ├── retriever.py           # Hybrid search: Qdrant Dense + BM25 Lexical
-│   │   ├── kg.py                  # Quản lý Knowledge Graph Neo4j / NetworkX
+│   │   ├── docstore.py            # Docstore rebuildable mirror & RTBF purge helper
+│   │   ├── embedding.py           # Cấu hình embedding provider & cache kiểm tra
 │   │   ├── fusion.py              # Thuật toán Reciprocal Rank Fusion (RRF)
+│   │   ├── ingest_persist.py      # Ghi nhận manifest & persist index cục bộ/Qdrant
+│   │   ├── ingestion.py           # Ingest tài liệu, Hierarchical Node Parsing
+│   │   ├── kg.py                  # Quản lý Knowledge Graph Neo4j / NetworkX
+│   │   ├── local_store.py         # Đọc/ghi storage context local an toàn
+│   │   ├── metrics.py             # Prometheus metrics cho truy xuất RAG
 │   │   ├── reranker.py            # Cross-Encoder (BAAI/bge-reranker-v2-m3, đa ngữ)
+│   │   ├── retriever.py           # Hybrid search: Qdrant Dense + BM25 Lexical
+│   │   ├── security_metadata.py   # Gắn & kiểm định metadata ACL/tenant cho node
 │   │   └── tools.py               # search_policy() bất đồng bộ cho RAGAgent
 │   │
 │   ├── memory/                    # L6 Quản lý Trạng Thái & Bộ Nhớ
-│   │   ├── short_term.py          # PostgresSaver (PgBouncer pool), context trimming
-│   │   ├── redis_saver.py         # Distributed Redis Checkpointer với HMAC-SHA256
-│   │   ├── long_term.py           # Bộ nhớ Semantic, Episodic, Procedural
+│   │   ├── approval_store.py      # Lưu trữ bền vững yêu cầu duyệt HITL pending
+│   │   ├── checkpoint_codec.py    # Mã hóa & xác thực HMAC cho checkpoint
+│   │   ├── checkpoint_maintenance.py # Dọn dẹp retention & kiểm tra bảng checkpoint
 │   │   ├── consolidation.py       # Đúc kết kinh nghiệm sau mỗi phiên làm việc
-│   │   └── migrations.py          # Khởi tạo và kiểm tra schema database
+│   │   ├── data_lifecycle.py      # Quy trình xóa RTBF xuyên suốt các store
+│   │   ├── long_term.py           # Bộ nhớ Semantic, Episodic, Procedural
+│   │   ├── migrations.py          # Khởi tạo và kiểm tra schema database (Alembic)
+│   │   ├── redis_blob_mixin.py    # Lưu/hydrate/prune hash blob của `RedisSaver`
+│   │   ├── redis_clients.py       # Kết nối sync/async Redis cho checkpointer
+│   │   ├── redis_keys.py          # Chuẩn hóa khóa Redis & escape glob
+│   │   ├── redis_saver.py         # Distributed Redis Checkpointer với HMAC-SHA256
+│   │   ├── rtbf_keys.py           # Enumerate khóa checkpoint phục vụ RTBF
+│   │   ├── short_term.py          # PostgresSaver (PgBouncer pool), context trimming
+│   │   └── thread_registry.py     # Quản lý sở hữu thread & lease chống xung đột
 │   │
 │   ├── cache/                     # Hệ Thống Bộ Đệm Đa Tầng (Multi-Tier Caching)
-│   │   ├── rag_cache.py           # Two-Tier L1 Memory + L2 Redis Semantic Query Cache
+│   │   ├── kv_cache.py            # Tối ưu hóa GPU KV-Cache & Prefix Caching
+│   │   ├── locking.py             # Khóa phân tán/cục bộ tránh thundering herd
 │   │   ├── prompt_cache.py        # Two-Tier L1 Memory + L2 Redis Exact Completion Cache
-│   │   └── kv_cache.py            # Tối ưu hóa GPU KV-Cache & Prefix Caching
+│   │   ├── rag_cache.py           # Two-Tier L1 Memory + L2 Redis Semantic Query Cache
+│   │   ├── rag_cache_support.py   # Kiểm định quantifier, scope & redaction cho RAG cache
+│   │   ├── rag_cache_utils.py     # Hàm băm, chuẩn hóa khóa & tính toán vector cache
+│   │   ├── rag_invalidation.py    # Poller/event log invalidation liên pod
+│   │   ├── rag_redis_backend.py   # Backend Redis L2 cho RAG cache
+│   │   └── semantic_index.py      # Chỉ mục tương đồng ngữ nghĩa L1 cho cache
 │   │
 │   ├── llm/                       # L7 Model Gateway Client (OpenAI-compatible HTTP API, không dùng LiteLLM SDK)
-│   │   └── gateway.py             # get_llm(): ChatOpenAI trỏ LiteLLM Proxy, Circuit Breaker, token metrics
+│   │   ├── cost_metering.py       # Tính toán cost/allocation tag cho telemetry & FinOps
+│   │   └── gateway.py             # get_llm(): ChatOpenAI cache + LiteLLM Proxy + Circuit Breaker
 │   │
 │   ├── safety/                    # L8 An Ninh & Phòng Vệ
-│   │   ├── guardrails.py          # Quét PII, Obfuscation, Prompt Injection, StreamGuard
+│   │   ├── approvals.py           # Ký/kiểm định Ed25519 grant duyệt tool-call 2 pha
+│   │   ├── audit.py               # Nhật ký audit hash-chained bất biến
+│   │   ├── guardrails.py          # Quét PII, Obfuscation, Prompt Injection, Crisis Support, StreamGuard
 │   │   └── policy.py              # Thẩm định quyền gọi tool và đánh giá risk level
 │   │
 │   ├── observability/             # L9 Giám Sát Phân Tán
-│   │   ├── tracing.py             # OpenTelemetry TracerProvider & OTLP exporter
+│   │   ├── billing_ledger.py      # Ledger chi phí batch ghi Postgres (Alembic-managed)
 │   │   ├── langsmith_tracer.py    # LangSmith tracing, dataset sync, runtime feedback
-│   │   └── metrics.py             # Prometheus metrics: token, latency, hitl count
+│   │   ├── logging.py             # Structured JSON logging & correlation fields
+│   │   ├── metrics.py             # Prometheus metrics: token, latency, hitl count
+│   │   ├── metrics_auth.py        # Xác thực scrape endpoint `/metrics`
+│   │   └── tracing.py             # OpenTelemetry TracerProvider & OTLP exporter
 │   │
 │   └── workflows/                 # L10 Durable Workflows (Temporal)
 │       ├── agent_workflow.py      # Workflow điều phối các tác vụ kéo dài
+│       ├── client.py              # Helper khởi tạo Temporal client
+│       ├── payload_codec.py       # Mã hóa/giải mã payload Temporal an toàn
 │       ├── rag_workflow.py        # Workflow Ingestion đồng bộ dữ liệu nền
 │       └── worker.py              # Background worker lắng nghe hàng đợi Temporal
 │
@@ -453,7 +515,7 @@ Khi vLLM phản hồi thành công, `ModelCircuitBreaker` sẽ tự động chuy
 
 Hệ thống triển khai 3 tầng cache đồng bộ nhằm giảm tải truy vấn và tối ưu thời gian phản hồi:
 
-1. **RAG Semantic & Query Cache (`src/agentic/cache/rag_cache.py`, `src/agentic/cache/redaction.py`)**:
+1. **RAG Semantic & Query Cache (`src/agentic/cache/rag_cache.py`, `src/agentic/core/redaction.py`)**:
    - Kiến trúc Two-Tier: Tier 1 (L1) In-Memory LRU cục bộ trong từng pod và Tier 2 (L2) Distributed Redis Cache dùng chung toàn cluster (`redis-cache` + `redis-state` invalidation counter).
    - Tự động lazy-resolve embedding neural qua `_active_embed_fn()` khi `configure_embedding_model()` chạy sau import; chặn khớp mờ bằng vector trigram ở `staging`/`production` hoặc khi `require_embedding_service=True`; đối chiếu `_quantifier_tokens` (số, ngày, phiên bản) chống cache hit nhầm ngữ cảnh số liệu; hỗ trợ chia sẻ cache an toàn theo `tenant_id`/`department`/`user_roles` (hạ về `private_scope` nếu node chỉ cấp quyền theo `owner_id`) và redact PII đồng nhất L1/L2 mà vẫn bảo toàn nguyên vẹn khối `[CITATIONS]...[/CITATIONS]`.
    - TTL mặc định 3600 giây; tự động giải phóng vùng nhớ theo chính sách LRU khi đạt ngưỡng giới hạn.

@@ -6,6 +6,11 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from pydantic import ValidationError
 
+from src.agentic.core.execution_context import (
+    ToolExecutionContext,
+    reset_tool_execution_context,
+    set_tool_execution_context,
+)
 from src.agentic.memory.redis_saver import RedisSaver
 from src.agentic.memory.thread_registry import (
     ThreadOwnershipError,
@@ -13,11 +18,6 @@ from src.agentic.memory.thread_registry import (
     ThreadRegistryUnavailable,
 )
 from src.agentic.orchestrator.state import Plan, Step
-from src.agentic.tools.execution_context import (
-    ToolExecutionContext,
-    reset_tool_execution_context,
-    set_tool_execution_context,
-)
 from src.agentic.tools.mcp_client import MCPClientManager
 
 

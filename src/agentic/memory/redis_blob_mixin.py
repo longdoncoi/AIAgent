@@ -8,13 +8,14 @@ the review budget while preserving all public ``RedisSaver`` behaviour.
 from __future__ import annotations
 
 import base64
-import inspect
 import json
 import logging
 import threading
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from typing import Any
+
+from redis.exceptions import RedisError
 
 from src.agentic.memory.redis_keys import escape_glob
 
@@ -119,15 +120,8 @@ class RedisBlobMixin:
         if not mapping:
             return
         target = pipe if pipe is not None else client
-        if not callable(getattr(target, "hset", None)):
-            # Lightweight test doubles may implement only the commands they
-            # exercise; the inlined payload still carries this checkpoint's
-            # blobs, so skipping the hash is safe for them.
-            return
         target.hset(blob_key, mapping=mapping)
-        expire = getattr(target, "expire", None)
-        if callable(expire):
-            expire(blob_key, ttl)
+        target.expire(blob_key, ttl)
 
     async def _persist_blobs_async(
         self,
@@ -143,18 +137,14 @@ class RedisBlobMixin:
         }
         if not mapping:
             return
-        target = pipe if pipe is not None else client
-        hset = getattr(target, "hset", None)
-        if not callable(hset):
-            return
-        result = hset(blob_key, mapping=mapping)
-        if inspect.isawaitable(result):
-            await result
-        expire = getattr(target, "expire", None)
-        if callable(expire):
-            result = expire(blob_key, ttl)
-            if inspect.isawaitable(result):
-                await result
+        if pipe is not None:
+            # redis-py async pipelines queue commands synchronously and only
+            # ``execute()`` is awaitable.
+            pipe.hset(blob_key, mapping=mapping)
+            pipe.expire(blob_key, ttl)
+        else:
+            await client.hset(blob_key, mapping=mapping)
+            await client.expire(blob_key, ttl)
 
     def _decode_and_store_blobs(
         self,
@@ -207,13 +197,11 @@ class RedisBlobMixin:
                 fields = self._missing_blob_fields(thread_id, checkpoint_ns, channel_versions)
                 if not fields:
                     return
-                hmget = getattr(client, "hmget", None)
-                if callable(hmget):
-                    values = hmget(blob_key, fields) or []
-                    self._decode_and_store_blobs(
-                        thread_id, checkpoint_ns, zip(fields, values, strict=False)
-                    )
-                    return
+                values = client.hmget(blob_key, fields) or []
+                self._decode_and_store_blobs(
+                    thread_id, checkpoint_ns, zip(fields, values, strict=False)
+                )
+                return
             raw = client.hgetall(blob_key) or {}
         except (OSError, RuntimeError, ValueError, TypeError):
             logger.debug("Blob hydration skipped", exc_info=True)
@@ -236,13 +224,11 @@ class RedisBlobMixin:
                 fields = self._missing_blob_fields(thread_id, checkpoint_ns, channel_versions)
                 if not fields:
                     return
-                hmget = getattr(client, "hmget", None)
-                if callable(hmget):
-                    values = await hmget(blob_key, fields) or []
-                    self._decode_and_store_blobs(
-                        thread_id, checkpoint_ns, zip(fields, values, strict=False)
-                    )
-                    return
+                values = await client.hmget(blob_key, fields) or []
+                self._decode_and_store_blobs(
+                    thread_id, checkpoint_ns, zip(fields, values, strict=False)
+                )
+                return
             raw = await client.hgetall(blob_key) or {}
         except (OSError, RuntimeError, ValueError, TypeError):
             logger.debug("Async blob hydration skipped", exc_info=True)
@@ -252,13 +238,17 @@ class RedisBlobMixin:
     def _stale_blob_fields(
         self,
         raw_fields: Iterable[str | bytes],
-        active_versions: Mapping[str, str | int | float],
+        active_versions: Mapping[str, str | int | float] | set[tuple[str, str | int | float]],
     ) -> list[str | bytes]:
         threshold = max(64, len(active_versions) * 4)
         field_list = list(raw_fields)
         if len(field_list) <= threshold:
             return []
-        active_set = {(str(ch), ver) for ch, ver in active_versions.items()}
+        active_set = (
+            active_versions
+            if isinstance(active_versions, set)
+            else {(str(ch), ver) for ch, ver in active_versions.items()}
+        )
         stale: list[str | bytes] = []
         for field in field_list:
             try:
@@ -275,39 +265,33 @@ class RedisBlobMixin:
         self,
         client: Any,
         blob_key: str,
-        active_versions: Mapping[str, str | int | float],
+        active_versions: Mapping[str, str | int | float] | set[tuple[str, str | int | float]],
     ) -> None:
-        if client is None or not active_versions:
-            return
-        hkeys = getattr(client, "hkeys", None)
-        hdel = getattr(client, "hdel", None)
-        if not (callable(hkeys) and callable(hdel)):
+        if client is None:
             return
         try:
-            stale = self._stale_blob_fields(hkeys(blob_key) or [], active_versions)
+            stale = self._stale_blob_fields(
+                client.hkeys(blob_key) or [], active_versions
+            )
             if stale:
-                hdel(blob_key, *stale)
-        except (OSError, RuntimeError, ValueError, TypeError):
+                client.hdel(blob_key, *stale)
+        except (RedisError, OSError, RuntimeError, ValueError, TypeError):
             logger.debug("Sync blob pruning skipped", exc_info=True)
 
     async def _prune_blobs_async(
         self,
         client: Any,
         blob_key: str,
-        active_versions: Mapping[str, str | int | float],
+        active_versions: Mapping[str, str | int | float] | set[tuple[str, str | int | float]],
     ) -> None:
-        if client is None or not active_versions:
-            return
-        hkeys = getattr(client, "hkeys", None)
-        hdel = getattr(client, "hdel", None)
-        if not (callable(hkeys) and callable(hdel)):
+        if client is None:
             return
         try:
-            raw_fields = await hkeys(blob_key) or []
+            raw_fields = await client.hkeys(blob_key) or []
             stale = self._stale_blob_fields(raw_fields, active_versions)
             if stale:
-                await hdel(blob_key, *stale)
-        except (OSError, RuntimeError, ValueError, TypeError):
+                await client.hdel(blob_key, *stale)
+        except (RedisError, OSError, RuntimeError, ValueError, TypeError):
             logger.debug("Async blob pruning skipped", exc_info=True)
 
     def _hydrate_thread_sync(self, thread_id: str, checkpoint_ns: str | None) -> None:
@@ -366,7 +350,7 @@ class RedisBlobMixin:
                                     self._verify_and_deserialize(writes_payload, binding=w_key),
                                 )
                 self._hydrate_blobs_sync(self._redis_client, thread_id, ns_val)
-        except Exception as exc:
+        except (RedisError, OSError, RuntimeError, ValueError, TypeError) as exc:
             self._record_persist_error("list", exc, "redis", thread_id, "")
 
     async def _hydrate_thread_async(
@@ -386,18 +370,18 @@ class RedisBlobMixin:
                     f"{self.key_prefix}:index:{self._namespace()}:"
                     f"{escape_glob(thread_id)}:"
                 )
-                scan_fn = getattr(self._async_redis_client, "scan_iter", None)
-                if callable(scan_fn):
-                    async for raw_key in scan_fn(match=f"{prefix}*", count=200):
-                        key_str = (
-                            raw_key.decode("utf-8")
-                            if isinstance(raw_key, bytes)
-                            else str(raw_key)
-                        )
-                        ns_val = (
-                            key_str[len(prefix):] if key_str.startswith(prefix) else ""
-                        )
-                        ns_keys.append((ns_val, raw_key))
+                async for raw_key in self._async_redis_client.scan_iter(
+                    match=f"{prefix}*", count=200
+                ):
+                    key_str = (
+                        raw_key.decode("utf-8")
+                        if isinstance(raw_key, bytes)
+                        else str(raw_key)
+                    )
+                    ns_val = (
+                        key_str[len(prefix):] if key_str.startswith(prefix) else ""
+                    )
+                    ns_keys.append((ns_val, raw_key))
 
             for ns_val, idx_key in ns_keys:
                 members = await self._async_redis_client.smembers(idx_key) or ()
@@ -427,7 +411,7 @@ class RedisBlobMixin:
                 await self._hydrate_blobs_async(
                     self._async_redis_client, thread_id, ns_val
                 )
-        except Exception as exc:
+        except (RedisError, OSError, RuntimeError, ValueError, TypeError) as exc:
             self._record_persist_error("alist", exc, "redis-async", thread_id, "")
 
     @staticmethod
@@ -492,13 +476,3 @@ class RedisBlobMixin:
             if isinstance(writes_map, dict):
                 writes_map[(thread_id, checkpoint_ns, checkpoint_id)] = data
         return True
-
-    @staticmethod
-    def _supports_pipeline(client: object) -> bool:
-        """True when ``client`` exposes a callable ``pipeline`` method."""
-        return callable(getattr(client, "pipeline", None))
-
-    @staticmethod
-    def _supports_blob_hash(client: object) -> bool:
-        """True when the command surface can persist the per-thread blob hash."""
-        return callable(getattr(client, "hset", None))

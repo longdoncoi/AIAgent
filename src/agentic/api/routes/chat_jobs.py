@@ -9,7 +9,7 @@ from typing import cast
 
 from fastapi import APIRouter, Depends, HTTPException
 
-from src.agentic.api.deps import get_current_user, get_guardrails_dep, require_scope
+from src.agentic.api.deps import get_current_user, get_guardrails_dep, require_role, require_scope
 from src.agentic.api.queue import (
     JobNotFoundError,
     JobOwnershipError,
@@ -139,7 +139,7 @@ async def chat_async_status_endpoint(
 
 @router.get("/queue/stats")
 async def chat_queue_stats_endpoint(
-    _user: dict[str, object] = Depends(get_current_user),
+    _user: dict[str, object] = Depends(require_role(["admin", "supervisor"])),
 ) -> dict[str, int]:
     """Return live chat queue depth and active execution capacity."""
     try:

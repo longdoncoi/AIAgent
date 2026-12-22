@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import random
 import time
 import uuid
 from collections import deque
@@ -344,9 +345,18 @@ class ChatExecutionQueue(QueueJobMixin):
             return await self._redis_try_acquire(ticket_id)
         return await self._local_try_acquire(ticket_id, include_position=include_position)
 
-    async def _wait_step(self, ticket_id: str, step_timeout: float) -> None:
+    async def _wait_step(
+        self, ticket_id: str, step_timeout: float, *, attempt: int = 0
+    ) -> None:
         if self._use_redis():
-            await asyncio.sleep(min(0.1, step_timeout))
+            # Redis waiters poll a Lua script; an unjittered 100ms spin across
+            # hundreds of waiters hammers the authoritative state instance.
+            # Exponential backoff with equal jitter cuts eval load while
+            # keeping wake-up latency low for newly freed slots.
+            ceiling = min(1.0, 0.05 * (2 ** min(attempt, 16)))
+            delay = min(step_timeout, ceiling * (0.5 + 0.5 * random.random()))
+            if delay > 0:
+                await asyncio.sleep(delay)
             return
         ev = self._local_wait_events.get(ticket_id)
         if ev is None:
@@ -366,6 +376,7 @@ class ChatExecutionQueue(QueueJobMixin):
             timeout_seconds if timeout_seconds is not None else self._wait_timeout
         )
         start = time.monotonic()
+        attempt = 0
         try:
             while True:
                 status, _pos = await self._try_acquire_once(ticket_id, include_position=False)
@@ -382,7 +393,8 @@ class ChatExecutionQueue(QueueJobMixin):
                 if remaining <= 0:
                     CHAT_QUEUE_REJECTIONS_TOTAL.labels(reason="queue_timeout").inc()
                     raise QueueTimeoutError("Timed out waiting in chat execution queue.")
-                await self._wait_step(ticket_id, min(0.25, remaining))
+                await self._wait_step(ticket_id, remaining, attempt=attempt)
+                attempt += 1
         except BaseException:
             await self._release_ticket(ticket_id)
             raise
@@ -398,6 +410,7 @@ class ChatExecutionQueue(QueueJobMixin):
         start = time.monotonic()
         last_heartbeat = 0.0
         acquired = False
+        attempt = 0
         try:
             while True:
                 status, pos = await self._try_acquire_once(ticket_id)
@@ -420,7 +433,10 @@ class ChatExecutionQueue(QueueJobMixin):
                 if remaining <= 0:
                     CHAT_QUEUE_REJECTIONS_TOTAL.labels(reason="queue_timeout").inc()
                     raise QueueTimeoutError("Timed out waiting in chat execution queue.")
-                await self._wait_step(ticket_id, min(self._heartbeat_interval, remaining))
+                await self._wait_step(
+                    ticket_id, min(self._heartbeat_interval, remaining), attempt=attempt
+                )
+                attempt += 1
         finally:
             if not acquired:
                 await self._release_ticket(ticket_id)

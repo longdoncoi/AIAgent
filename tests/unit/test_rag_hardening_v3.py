@@ -31,8 +31,14 @@ from src.agentic.cache.rag_cache import (
     RAG_INVALIDATION_LATEST_KEY,
     RAGCache,
 )
-from src.agentic.cache.redaction import redact_pii
+from src.agentic.cache.rag_cache_support import RAG_INVALIDATION_GLOBAL_KEY
 from src.agentic.core.config import get_settings
+from src.agentic.core.execution_context import (
+    ToolExecutionContext,
+    reset_tool_execution_context,
+    set_tool_execution_context,
+)
+from src.agentic.core.redaction import redact_pii
 from src.agentic.rag import reranker as reranker_module
 from src.agentic.rag.embedding import probe_embedding_model
 from src.agentic.rag.ingestion import (
@@ -51,11 +57,6 @@ from src.agentic.rag.tools import (
     _build_effective_filters,
     search_policy,
     validate_citations,
-)
-from src.agentic.tools.execution_context import (
-    ToolExecutionContext,
-    reset_tool_execution_context,
-    set_tool_execution_context,
 )
 
 
@@ -79,6 +80,7 @@ class FakeRedis:
 
     def __init__(self) -> None:
         self.store: dict[str, str] = {}
+        self.lists: dict[str, list[str]] = {}
 
     def ping(self) -> bool:
         return True
@@ -116,6 +118,22 @@ class FakeRedis:
 
     def publish(self, channel: str, message: str) -> int:
         return 1
+
+    def mget(self, keys: list[str]) -> list[str | None]:
+        return [self.store.get(key) for key in keys]
+
+    def rpush(self, key: str, value: str) -> int:
+        self.lists.setdefault(key, []).append(value)
+        return len(self.lists[key])
+
+    def ltrim(self, key: str, start: int, end: int) -> bool:
+        items = self.lists.get(key, [])
+        self.lists[key] = items[start:] if end == -1 else items[start : end + 1]
+        return True
+
+    def lrange(self, key: str, start: int, end: int) -> list[str]:
+        items = self.lists.get(key, [])
+        return items[start:] if end == -1 else items[start : end + 1]
 
     def pipeline(self) -> FakePipeline:
         return FakePipeline(self)
@@ -393,7 +411,7 @@ def test_node_ids_are_valid_uuid5_and_stable() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_remote_invalidation_deletes_l2_values() -> None:
+def test_remote_invalidation_fences_l2_values() -> None:
     redis_client = FakeRedis()
     cache = _cache_with_redis(redis_client)
 
@@ -403,6 +421,7 @@ def test_remote_invalidation_deletes_l2_values() -> None:
 
     # Another replica advances the shared generation and publishes the event.
     redis_client.incr(RAG_INVALIDATION_GENERATION_KEY)
+    redis_client.incr(RAG_INVALIDATION_GLOBAL_KEY)
     redis_client.set(
         RAG_INVALIDATION_LATEST_KEY,
         json.dumps({"doc_id": "d1", "file_path": "policy.md", "generation": 1}),
@@ -410,7 +429,8 @@ def test_remote_invalidation_deletes_l2_values() -> None:
     generation = cache.check_invalidation_generation()
 
     assert generation == 1
-    assert redis_client.store.get(keys[0]) is None
+    # L2 values are fenced lazily by generation rather than scanned/deleted.
+    assert keys[0] in redis_client.store
     assert cache.get("stale query", top_k=3) is None
 
 

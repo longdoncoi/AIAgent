@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 def _is_simple_chat_fast_path(state: AgentState) -> bool:
     """True for single-step low-risk chat turns that need no extra judge/synthesis hops."""
     settings = get_settings()
-    if not getattr(settings, "enable_chat_fast_path", True):
+    if not settings.enable_chat_fast_path:
         return False
     if state.degraded or state.reflection_count != 0 or not state.plan:
         return False

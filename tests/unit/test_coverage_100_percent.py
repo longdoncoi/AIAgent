@@ -690,6 +690,7 @@ async def test_guardrails_and_streaming_output_guard():
         gm._check_obfuscated_injection("dGVzdA==")
 
     # 2. check_semantic_safety safe branch (line 220)
+    gm.settings = Settings(environment="test", semantic_guardrail_suspicious_only=False)
     mock_llm = MagicMock()
     mock_llm.with_structured_output.return_value.ainvoke = AsyncMock(
         return_value={"verdict": "SAFE", "reason": ""}

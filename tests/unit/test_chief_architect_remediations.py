@@ -246,7 +246,7 @@ async def test_rtbf_purge_targets_redis_state_and_cache(tmp_path: Path, monkeypa
         list_threads=AsyncMock(return_value=["t1"]),
         threads_for_owner=AsyncMock(return_value=["t1"]),
         scoped_thread_id=lambda tid, uid: f"thread:{uid}:{tid}",
-        forget_local=MagicMock(),
+        forget_local=AsyncMock(),
     )
     fake_store = SimpleNamespace(list_by_user=lambda _u: [], delete_by_user=lambda _u: 0)
 
@@ -500,11 +500,17 @@ async def test_rag_and_prompt_cache_l2_invalidation_and_tracing_coverage() -> No
     store: dict[str, str] = {}
 
     class _FakeRedis:
+        def __init__(self) -> None:
+            self.lists: dict[str, list[str]] = {}
+
         def ping(self) -> bool:
             return True
 
         def get(self, k: str) -> str | None:
             return store.get(k)
+
+        def mget(self, keys: list[str]) -> list[str | None]:
+            return [store.get(k) for k in keys]
 
         def set(self, k: str, v: str, nx: bool = False, ex: int | None = None) -> bool:
             if nx and k in store:
@@ -519,6 +525,19 @@ async def test_rag_and_prompt_cache_l2_invalidation_and_tracing_coverage() -> No
 
         def publish(self, _ch: str, _msg: str) -> int:
             return 1
+
+        def rpush(self, k: str, v: str) -> int:
+            self.lists.setdefault(k, []).append(v)
+            return len(self.lists[k])
+
+        def ltrim(self, k: str, start: int, end: int) -> bool:
+            items = self.lists.get(k, [])
+            self.lists[k] = items[start:] if end == -1 else items[start : end + 1]
+            return True
+
+        def lrange(self, k: str, start: int, end: int) -> list[str]:
+            items = self.lists.get(k, [])
+            return items[start:] if end == -1 else items[start : end + 1]
 
         def delete(self, *keys: str) -> int:
             return sum(1 for k in keys if store.pop(k, None) is not None)
@@ -630,7 +649,6 @@ async def test_worker_health_server_and_k8s_remediation_invariants() -> None:
 async def test_rag_cache_prompt_cache_and_tracing_branches() -> None:
     from src.agentic.cache.prompt_cache import PromptCache
     from src.agentic.cache.rag_cache import (
-        RAG_CACHE_KEY_PREFIX,
         RAG_INVALIDATION_GENERATION_KEY,
         RAG_INVALIDATION_LATEST_KEY,
         RAGCache,
@@ -640,12 +658,21 @@ async def test_rag_cache_prompt_cache_and_tracing_branches() -> None:
     store: dict[str, Any] = {}
 
     class _BytesRedis:
+        def __init__(self) -> None:
+            self.lists: dict[str, list[str]] = {}
+
         def ping(self) -> bool:
             return True
 
         def get(self, k: Any) -> Any:
             key = k.decode("utf-8") if isinstance(k, (bytes, bytearray)) else k
             return store.get(key)
+
+        def mget(self, keys: list[Any]) -> list[Any]:
+            return [
+                store.get(k.decode("utf-8") if isinstance(k, (bytes, bytearray)) else k)
+                for k in keys
+            ]
 
         def set(self, k: str, v: Any, nx: bool = False, ex: int | None = None) -> bool:
             if nx and k in store:
@@ -662,6 +689,19 @@ async def test_rag_cache_prompt_cache_and_tracing_branches() -> None:
 
         def publish(self, _ch: str, _msg: str) -> int:
             return 1
+
+        def rpush(self, k: str, v: str) -> int:
+            self.lists.setdefault(k, []).append(v)
+            return len(self.lists[k])
+
+        def ltrim(self, k: str, start: int, end: int) -> bool:
+            items = self.lists.get(k, [])
+            self.lists[k] = items[start:] if end == -1 else items[start : end + 1]
+            return True
+
+        def lrange(self, k: str, start: int, end: int) -> list[str]:
+            items = self.lists.get(k, [])
+            return items[start:] if end == -1 else items[start : end + 1]
 
         def delete(self, *keys: Any) -> int:
             removed = 0
@@ -715,10 +755,7 @@ async def test_rag_cache_prompt_cache_and_tracing_branches() -> None:
     assert rc.invalidate_by_source("handbook.md") >= 2
     assert rc.invalidate_by_source("") == 0
 
-    # Exercise generation advancement L2 pruning (legacy/old survive/newer survive) + callback exception
-    store[RAG_CACHE_KEY_PREFIX + "legacy_bad_json"] = b"not-json"
-    store[RAG_CACHE_KEY_PREFIX + "gen1_old"] = json.dumps({"generation": 1, "result": "old"}).encode("utf-8")
-    store[RAG_CACHE_KEY_PREFIX + "gen9_new"] = json.dumps({"generation": 9, "result": "new"}).encode("utf-8")
+    # Exercise generation advancement with malformed latest event + callback exception
     store[RAG_INVALIDATION_LATEST_KEY] = "{bad-json"
     store[RAG_INVALIDATION_GENERATION_KEY] = "5"
 
@@ -728,9 +765,7 @@ async def test_rag_cache_prompt_cache_and_tracing_branches() -> None:
     rc.register_invalidation_callback(_boom_cb)
     rc._invalidation_generation = 0
     assert rc.check_invalidation_generation() == 5
-    assert RAG_CACHE_KEY_PREFIX + "legacy_bad_json" not in store
-    assert RAG_CACHE_KEY_PREFIX + "gen1_old" not in store
-    assert RAG_CACHE_KEY_PREFIX + "gen9_new" in store
+    assert rc._invalidation_generation == 5
     rc.clear()
     assert rc.stats["invalidation_generation"] == 5
 
@@ -857,11 +892,39 @@ async def test_redis_saver_async_sync_roundtrip_tamper_and_cleanup() -> None:
 
     sync_store: dict[str, Any] = {}
     sync_sets: dict[str, set[str]] = {}
+    sync_hashes: dict[str, dict[str, Any]] = {}
     ttls: dict[str, int] = {}
+
+    class _SyncPipe:
+        def __init__(self, owner: _SyncFakeRedis) -> None:
+            self._owner = owner
+            self._ops: list[Any] = []
+
+        def set(self, k: str, v: Any, ex: int | None = None) -> _SyncPipe:
+            self._ops.append(lambda: self._owner.set(k, v, ex=ex))
+            return self
+
+        def sadd(self, k: str, v: str) -> _SyncPipe:
+            self._ops.append(lambda: self._owner.sadd(k, v))
+            return self
+
+        def expire(self, k: str, ex: int) -> _SyncPipe:
+            self._ops.append(lambda: self._owner.expire(k, ex))
+            return self
+
+        def hset(self, k: str, mapping: dict[str, Any] | None = None, **_kw: Any) -> _SyncPipe:
+            self._ops.append(lambda: self._owner.hset(k, mapping or {}))
+            return self
+
+        def execute(self) -> list[Any]:
+            return [op() for op in self._ops]
 
     class _SyncFakeRedis:
         def ping(self) -> bool:
             return True
+
+        def pipeline(self) -> _SyncPipe:
+            return _SyncPipe(self)
 
         def set(self, k: str, v: Any, ex: int | None = None) -> bool:
             sync_store[k] = v
@@ -871,6 +934,29 @@ async def test_redis_saver_async_sync_roundtrip_tamper_and_cleanup() -> None:
 
         def get(self, k: str) -> Any:
             return sync_store.get(k)
+
+        def hset(self, k: str, mapping: dict[str, Any] | None = None, **_kw: Any) -> int:
+            sync_hashes.setdefault(k, {}).update(mapping or {})
+            return len(mapping or {})
+
+        def hkeys(self, k: str) -> list[str]:
+            return list(sync_hashes.get(k, {}).keys())
+
+        def hdel(self, k: str, *fields: str) -> int:
+            bucket = sync_hashes.get(k, {})
+            removed = 0
+            for field in fields:
+                if field in bucket:
+                    del bucket[field]
+                    removed += 1
+            return removed
+
+        def hmget(self, k: str, fields: list[str]) -> list[Any]:
+            bucket = sync_hashes.get(k, {})
+            return [bucket.get(field) for field in fields]
+
+        def hgetall(self, k: str) -> dict[str, Any]:
+            return dict(sync_hashes.get(k, {}))
 
         def sadd(self, k: str, v: str) -> int:
             sync_sets.setdefault(k, set()).add(v)
@@ -903,15 +989,57 @@ async def test_redis_saver_async_sync_roundtrip_tamper_and_cleanup() -> None:
         def close(self) -> None:
             return None
 
+    class _AsyncPipe:
+        def __init__(self, backing: _SyncFakeRedis) -> None:
+            self._b = backing
+            self._ops: list[Any] = []
+
+        def set(self, k: str, v: Any, ex: int | None = None) -> _AsyncPipe:
+            self._ops.append(lambda: self._b.set(k, v, ex=ex))
+            return self
+
+        def sadd(self, k: str, v: str) -> _AsyncPipe:
+            self._ops.append(lambda: self._b.sadd(k, v))
+            return self
+
+        def expire(self, k: str, ex: int) -> _AsyncPipe:
+            self._ops.append(lambda: self._b.expire(k, ex))
+            return self
+
+        def hset(self, k: str, mapping: dict[str, Any] | None = None, **_kw: Any) -> _AsyncPipe:
+            self._ops.append(lambda: self._b.hset(k, mapping or {}))
+            return self
+
+        async def execute(self) -> list[Any]:
+            return [op() for op in self._ops]
+
     class _AsyncFakeRedis:
         def __init__(self, backing: _SyncFakeRedis) -> None:
             self._b = backing
+
+        def pipeline(self) -> _AsyncPipe:
+            return _AsyncPipe(self._b)
 
         async def set(self, k: str, v: Any, ex: int | None = None) -> bool:
             return self._b.set(k, v, ex=ex)
 
         async def get(self, k: str) -> Any:
             return self._b.get(k)
+
+        async def hset(self, k: str, mapping: dict[str, Any] | None = None, **_kw: Any) -> int:
+            return self._b.hset(k, mapping)
+
+        async def hkeys(self, k: str) -> list[str]:
+            return self._b.hkeys(k)
+
+        async def hdel(self, k: str, *fields: str) -> int:
+            return self._b.hdel(k, *fields)
+
+        async def hmget(self, k: str, fields: list[str]) -> list[Any]:
+            return self._b.hmget(k, fields)
+
+        async def hgetall(self, k: str) -> dict[str, Any]:
+            return self._b.hgetall(k)
 
         async def sadd(self, k: str, v: str) -> int:
             return self._b.sadd(k, v)

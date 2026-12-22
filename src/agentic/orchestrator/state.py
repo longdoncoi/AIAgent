@@ -5,13 +5,26 @@ from typing import Annotated, Any, Literal
 
 from langchain_core.messages import BaseMessage, HumanMessage
 from langgraph.graph.message import add_messages
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 # Bounded self-correction budget shared by the Reflector node and the graph router.
 MAX_REFLECTION_ATTEMPTS = 2
 # Hard cap on planner fan-out. A model must never be able to create an
 # unbounded number of paid sub-agent calls from one user request.
 MAX_PLAN_STEPS = 12
+# Bound step outputs persisted into checkpoints and forwarded to sub-agents.
+MAX_STEP_OUTPUT_CHARS = 8_000
+_TRUNCATION_MARKER = "\n...[truncated]"
+
+
+def truncate_with_marker(text: str, limit: int = MAX_STEP_OUTPUT_CHARS) -> str:
+    """Truncate text to ``limit`` characters, preserving an explicit marker."""
+    if len(text) <= limit:
+        return text
+    marker = _TRUNCATION_MARKER
+    if limit <= len(marker):
+        return text[:limit]
+    return text[: limit - len(marker)] + marker
 
 
 class PlannerStep(BaseModel):
@@ -45,6 +58,8 @@ class PlannerPlan(BaseModel):
 class Step(BaseModel):
     """Represents a single granular task in the execution plan."""
 
+    model_config = ConfigDict(validate_assignment=True)
+
     id: str = Field(..., description="Unique step identifier (e.g. step_1)")
     description: str = Field(..., description="Summary of the action to perform")
     agent: Literal["chat", "rag", "coding"] = Field(..., description="Sub-agent responsible")
@@ -60,6 +75,13 @@ class Step(BaseModel):
     depends_on: list[str] = Field(
         default_factory=list, description="IDs of prerequisite steps before this step can run"
     )
+
+    @field_validator("output")
+    @classmethod
+    def _bound_output(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return truncate_with_marker(value)
 
     @property
     def public_status(self) -> Literal["pending", "completed", "failed", "interrupted"]:
@@ -156,6 +178,13 @@ class AgentState(BaseModel):
     last_turn_human_message_id: str | None = None
     thread_id: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("final_answer")
+    @classmethod
+    def _bound_final_answer(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return truncate_with_marker(value)
 
 
 def build_turn_input(

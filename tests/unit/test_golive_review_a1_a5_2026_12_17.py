@@ -13,7 +13,7 @@ import pytest
 from fastapi import HTTPException
 
 from src.agentic.a2a.client import A2AClient, A2ACommunicationError
-from src.agentic.api.queue import ChatExecutionQueue, JobOwnershipError, set_chat_queue
+from src.agentic.api.queue import ChatExecutionQueue, JobOwnershipError
 from src.agentic.api.routes.admin import _pin_workflow_control_payload
 from src.agentic.api.routes.approvals import resume_hitl_endpoint
 from src.agentic.api.routes.chat import _finalize_stream_output
@@ -228,13 +228,15 @@ async def test_a3_approver_can_poll_approval_job_status_and_disabled_queue_is_sa
 
 
 @pytest.mark.asyncio
-async def test_a3_inline_resume_handles_lease_lost_and_deadline_exceeded() -> None:
+async def test_a3_inline_resume_handles_lease_lost_and_deadline_exceeded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Inline HITL resume must pass lease_lost and enforce run_with_deadline."""
     fake_queue = MagicMock()
     fake_queue.uses_distributed_backend.return_value = False
     fake_queue.acquire_slot = AsyncMock(return_value="slot-1")
     fake_queue.release_slot = AsyncMock()
-    set_chat_queue(fake_queue)
+    monkeypatch.setattr("src.agentic.api.queue._chat_queue", fake_queue)
 
     fake_registry = MagicMock()
     fake_registry.owner = AsyncMock(return_value="alice")

@@ -33,7 +33,7 @@ def compute_idempotency_lock_ttl(request: A2ATaskRequest) -> int:
     deadline = request.metadata.get("deadline_at") if isinstance(request.metadata, dict) else None
     remaining = float(deadline) - time.time() if isinstance(deadline, (int, float)) else 0.0
     budget = max(remaining, float(settings.a2a_call_timeout_seconds))
-    overrides = getattr(settings, "a2a_step_timeout_overrides", None) or {}
+    overrides = settings.a2a_step_timeout_overrides or {}
     override = overrides.get(request.target_agent)
     if override is not None:
         budget = max(budget, float(override))

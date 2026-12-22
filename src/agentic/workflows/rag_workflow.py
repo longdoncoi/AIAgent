@@ -39,10 +39,7 @@ async def ingest_delta_document_activity(event_data: dict[str, Any]) -> dict[str
     content = str(event_data.get("content", ""))
 
     file_path = str(event_data.get("file_path", f"delta_{doc_id}.md"))
-    configured_data_dir = getattr(settings, "data_dir", None)
-    if configured_data_dir is None:
-        configured_data_dir = Path(settings.project_root) / "data"
-    data_dir = Path(configured_data_dir)
+    data_dir = Path(settings.data_dir)
     raw_root = (data_dir / "raw").resolve()
     index_dir = data_dir / "index"
     target = (raw_root / file_path).resolve()

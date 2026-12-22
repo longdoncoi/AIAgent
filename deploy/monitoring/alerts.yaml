@@ -174,3 +174,27 @@ groups:
         annotations:
           summary: "RAG retrieval degraded or neural reranker fell back"
           description: "Dense/lexical/reranker subsystem is degraded; check Qdrant, embedding service, and neural reranker."
+
+      # 10. Scheduled checkpoint retention failures
+      - alert: CheckpointRetentionFailed
+        expr: |
+          increase(agent_observability_errors_total{component="checkpoint_retention"}[1h]) > 0
+        for: 0m
+        labels:
+          severity: warning
+          tier: l6-memory
+        annotations:
+          summary: "Scheduled PostgreSQL checkpoint retention failed"
+          description: "Verify Alembic migration 002_checkpoint_retention is applied and PostgreSQL is healthy."
+
+      # 11. Durable billing ledger write/buffer failures
+      - alert: BillingLedgerErrors
+        expr: |
+          increase(agent_observability_errors_total{component="billing_ledger"}[15m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+          tier: finops
+        annotations:
+          summary: "Billing ledger encountered write failures or buffer overflow"
+          description: "Inspect agent_billing_ledger table migrations (006_billing_ledger) and PostgreSQL pool health."

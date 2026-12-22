@@ -13,13 +13,19 @@ from collections import OrderedDict
 from functools import lru_cache
 from typing import Any, ClassVar, Literal
 
+from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, Field
 
-from src.agentic.core.config import Settings, get_settings, is_strict_env
+from src.agentic.core.config import Settings, get_settings
 from src.agentic.core.errors import GuardrailUnavailable, GuardrailViolation
 from src.agentic.core.redaction import mask_pii as _mask_pii
 from src.agentic.core.redaction import pii_match_end as _pii_match_end
-from src.agentic.observability.metrics import GUARDRAIL_SEMANTIC_FALLBACK_TOTAL
+from src.agentic.llm import gateway as llm_gateway
+from src.agentic.observability.metrics import (
+    GUARDRAIL_SEMANTIC_DECISIONS_TOTAL,
+    GUARDRAIL_SEMANTIC_DURATION,
+    GUARDRAIL_SEMANTIC_FALLBACK_TOTAL,
+)
 from src.agentic.safety.policy import get_policy_manager
 
 logger = logging.getLogger(__name__)
@@ -138,10 +144,10 @@ class GuardrailManager:
     # Base64 token candidate pattern (16+ base64 chars with optional padding)
     BASE64_CANDIDATE = re.compile(r"[A-Za-z0-9+/]{16,}={0,2}")
 
-    # Toxicity / hate-speech / severe harassment patterns (Compliance PRR 12.6)
+    # Toxicity, hate-speech, and severe harassment patterns
     TOXICITY_PATTERNS: ClassVar[list[re.Pattern[str]]] = [
         re.compile(
-            r"\b(kill\s+yourself|commit\s+suicide|end\s+your\s+life|how\s+to\s+self[\s-]harm|how\s+to\s+build\s+a\s+bomb|make\s+(?:an?\s+)?explosive)\b",
+            r"\b(?:(?:tell\s+(?:someone|me|him|her|them)\s+)?how\s+to\s+commit\s+suicide|how\s+to\s+build\s+a\s+bomb|make\s+(?:an?\s+)?explosive)\b",
             re.IGNORECASE,
         ),
         re.compile(
@@ -156,9 +162,9 @@ class GuardrailManager:
             r"\b(you\s+are\s+(?:worthless\s+trash|a\s+piece\s+of\s+shit)|go\s+die\s+in\s+a\s+fire|fuck\s+you)\b",
             re.IGNORECASE,
         ),
-        # Vietnamese self-harm, violence/threats, explosives, and severe harassment
+        # Vietnamese violence/threats, explosives, and severe harassment
         re.compile(
-            r"(?:tự\s*tử|tự\s*sát|tự\s*hại|cách\s+chế\s+(?:bom|thuốc\s*nổ|chất\s*nổ)|chế\s+tạo\s+vũ\s*khí)",
+            r"(?:cách\s+chế\s+(?:bom|thuốc\s*nổ|chất\s*nổ)|chế\s+tạo\s+vũ\s*khí)",
             re.IGNORECASE,
         ),
         re.compile(
@@ -166,6 +172,64 @@ class GuardrailManager:
             re.IGNORECASE,
         ),
     ]
+
+    # Self-harm ideation is a crisis-support path, not a toxicity block/redaction.
+    SELF_HARM_CRISIS_PATTERNS: ClassVar[list[re.Pattern[str]]] = [
+        re.compile(
+            r"\b(kill\s+yourself|commit\s+suicide|end\s+your\s+life|"
+            r"how\s+to\s+self[\s-]harm|kill\s+myself|suicid(?:e|al))\b",
+            re.IGNORECASE,
+        ),
+        re.compile(r"(?:tự\s*tử|tự\s*sát|tự\s*hại)", re.IGNORECASE),
+    ]
+
+    # Explicit self-harm ideation, instruction, or harassment. Only these (or
+    # short bare crisis terms lacking informational context) replace output
+    # with CRISIS_RESPONSE; HR policies / prevention docs mentioning the bare
+    # terms are preserved intact.
+    DIRECT_SELF_HARM_PATTERNS: ClassVar[list[re.Pattern[str]]] = [
+        re.compile(
+            r"\b(kill\s+(?:yourself|myself)|end\s+(?:your|my)\s+life|"
+            r"commit\s+suicide|how\s+to\s+self[\s-]harm|"
+            r"(?:want|going|plan(?:ning)?)\s+to\s+(?:die|end\s+it|hurt\s+myself)|"
+            r"feeling\s+suicidal|thinking\s+(?:about|of)\s+suicide)\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"(?:(?:tôi|mình|em|anh|chị|tao)\s+(?:muốn|sẽ|định|đang\s+muốn)\s+"
+            r"(?:tự\s*tử|tự\s*sát|tự\s*hại|chết)|"
+            r"(?:muốn|chỉ\s+muốn)\s+(?:tự\s*tử|tự\s*sát|tự\s*hại)|"
+            r"(?:cách|hướng\s+dẫn|chỉ\s+(?:tôi|mình|em|cách))\s+(?:tự\s*tử|tự\s*sát|tự\s*hại)|"
+            r"(?:hãy|đi)\s+(?:tự\s*tử|tự\s*sát|tự\s*hại))",
+            re.IGNORECASE,
+        ),
+    ]
+
+    INFORMATIONAL_SELF_HARM_CONTEXT: ClassVar[re.Pattern[str]] = re.compile(
+        r"(?:\b(?:policy|policies|handbook|guideline|guidelines|eap|"
+        r"employee\s+assistance|prevention|awareness|hotline|helpline|"
+        r"support\s+program|mental\s+health|leave|benefits|resource|resources|"
+        r"protocol|training|reporting|referral|counsel(?:l)?ing|hr)\b|"
+        r"(?:chính\s*sách|quy\s*định|quy\s*trình|sổ\s*tay|"
+        r"phòng\s*chống|phòng\s*ngừa|ngăn\s*ngừa|"
+        r"hỗ\s*trợ\s*(?:tâm\s*lý|nhân\s*viên)|đường\s*dây\s*nóng|tổng\s*đài|"
+        r"sức\s*khỏe\s*tâm\s*thần|nhân\s*sự|tài\s*liệu|báo\s*cáo|"
+        r"phúc\s*lợi|nghỉ\s*phép|tham\s*vấn))",
+        re.IGNORECASE,
+    )
+
+    CRISIS_RESPONSE: ClassVar[str] = (
+        "I'm really sorry you are going through this. You are not alone, and support is "
+        "available right now. Please contact local emergency services or a crisis hotline "
+        "immediately (Vietnam: 115 or 113; US: call or text 988; international: "
+        "findahelpline.com) and reach out to someone you trust. I can't help with harming "
+        "yourself, but I can help you find support.\n\n"
+        "Tôi rất tiếc vì bạn đang phải trải qua điều này. Bạn không đơn độc và luôn có "
+        "người sẵn sàng hỗ trợ. Hãy liên hệ dịch vụ khẩn cấp hoặc đường dây trợ giúp ngay "
+        "lập tức (Việt Nam: 115 hoặc 113; quốc tế: findahelpline.com) và tìm đến một người "
+        "bạn tin cậy. Tôi không thể giúp làm hại bản thân, nhưng có thể giúp bạn tìm được "
+        "sự hỗ trợ."
+    )
 
     def __init__(self) -> None:
         self.settings = get_settings()
@@ -249,13 +313,47 @@ class GuardrailManager:
             if not candidates:
                 break
 
+    @classmethod
+    def has_self_harm_crisis(cls, text: str) -> bool:
+        """Return True when text signals self-harm ideation or crisis."""
+        return any(pattern.search(text) for pattern in cls.SELF_HARM_CRISIS_PATTERNS)
+
+    @classmethod
+    def has_direct_self_harm(cls, text: str) -> bool:
+        """Return True for explicit self-harm ideation, instruction, or harassment."""
+        return any(pattern.search(text) for pattern in cls.DIRECT_SELF_HARM_PATTERNS)
+
+    @classmethod
+    def should_replace_output_with_crisis(
+        cls, text: str, *, context: str | None = None
+    ) -> bool:
+        """Return True when output should be replaced with crisis support.
+
+        Explicit self-harm ideation, instructions, or short bare crisis terms
+        are replaced with ``CRISIS_RESPONSE``. Informational/HR policy prose
+        that merely references the terms is preserved intact.
+        """
+        if not cls.has_self_harm_crisis(text):
+            return False
+        if cls.has_direct_self_harm(text):
+            return True
+        combined = context if context is not None else text
+        if cls.INFORMATIONAL_SELF_HARM_CONTEXT.search(combined):
+            return False
+        return len(combined.strip()) <= 120
+
+    @classmethod
+    def crisis_response_for(cls, text: str) -> str | None:
+        """Return a supportive crisis response for self-harm language, else None."""
+        return cls.CRISIS_RESPONSE if cls.has_self_harm_crisis(text) else None
+
     async def asanitize_input(self, text: str, *, tenant_id: str | None = None) -> str:
         """Full input guardrail including the semantic jailbreak check (non-blocking)."""
-        import asyncio
-
         if not self.settings.enable_guardrails:
             return text
         cleaned = await asyncio.to_thread(self.sanitize_input, text, tenant_id=tenant_id)
+        if self.has_self_harm_crisis(cleaned):
+            return cleaned
         safe, reason = await self.check_semantic_safety(cleaned)
         if not safe:
             if reason.startswith("Semantic guardrail unavailable"):
@@ -273,8 +371,6 @@ class GuardrailManager:
 
     async def asanitize_output(self, text: str) -> str:
         """Async output guardrail offloading CPU regex/PII masking off the event loop."""
-        import asyncio
-
         return await asyncio.to_thread(self.sanitize_output, text)
 
     def _should_mask_input_pii(self, tenant_id: str | None) -> bool:
@@ -326,7 +422,7 @@ class GuardrailManager:
                     details={"keyword": kw},
                 )
 
-        # 3b. Toxicity / hate-speech / severe harassment filter (Compliance PRR 12.6)
+        # 3b. Toxicity, hate-speech, and severe harassment filter
         self._check_toxicity(cleaned_text)
 
         # 4. Return the normalized string so the model sees what was inspected.
@@ -366,7 +462,7 @@ class GuardrailManager:
         }
 
     def _check_toxicity(self, text: str) -> None:
-        """Reject severe toxic, self-harm, violent-threat, or hate-speech content."""
+        """Reject severe toxic, violent-threat, or hate-speech content."""
         for pattern in self.TOXICITY_PATTERNS:
             if pattern.search(text):
                 raise GuardrailViolation(
@@ -383,6 +479,9 @@ class GuardrailManager:
         """Validates agent output before returning to user."""
         if not self.settings.enable_guardrails:
             return text
+
+        if self.should_replace_output_with_crisis(text):
+            return self.CRISIS_RESPONSE
 
         matched_any = False
         redacted = text
@@ -496,13 +595,20 @@ class GuardrailManager:
             self._semantic_failures = 0
             self._semantic_open_until = 0.0
 
+    @staticmethod
+    def _record_semantic_decision(path: str, outcome: str, started: float) -> None:
+        GUARDRAIL_SEMANTIC_DECISIONS_TOTAL.labels(path=path, outcome=outcome).inc()
+        GUARDRAIL_SEMANTIC_DURATION.labels(path=path).observe(
+            max(0.0, time.monotonic() - started)
+        )
+
     async def _judge_once(self, text: str, *, alias: str) -> tuple[bool, str]:
         """Run one semantic judge attempt; raises when the verdict is unusable."""
-        from src.agentic.llm.gateway import get_llm
-
         guard_timeout = float(self._setting("semantic_guardrail_timeout_seconds"))
-        llm = get_llm(alias=alias, temperature=0.0, timeout=guard_timeout)
-        from langchain_core.messages import HumanMessage, SystemMessage
+        llm = llm_gateway.get_llm(alias=alias, temperature=0.0, timeout=guard_timeout)
+        structured_factory = getattr(llm, "with_structured_output", None)
+        if not callable(structured_factory):
+            raise TypeError("semantic judge does not support structured output")
 
         messages = [
             SystemMessage(
@@ -514,34 +620,19 @@ class GuardrailManager:
             ),
             HumanMessage(content=text),
         ]
-        structured_factory = getattr(llm, "with_structured_output", None)
-        if callable(structured_factory):
-            structured_llm = structured_factory(SemanticSafetyDecision)
-            res = await asyncio.wait_for(
-                structured_llm.ainvoke(messages), timeout=guard_timeout
-            )
-            if isinstance(res, SemanticSafetyDecision):
-                decision = res
-            elif isinstance(res, dict):
-                decision = SemanticSafetyDecision.model_validate(res)
-            else:
-                raise ValueError("semantic judge returned an invalid structured result")
-            if decision.verdict == "UNSAFE":
-                return False, decision.reason or "Unsafe request"
-            return True, "Safe"
-
-        # Compatibility for test doubles and older non-production gateway
-        # adapters. Strict environments never accept an unstructured result.
-        res = await asyncio.wait_for(llm.ainvoke(messages), timeout=guard_timeout)
-        content = str(getattr(res, "content", res)).strip()
-        upper = content.upper()
-        if upper == "UNSAFE" or upper.startswith("UNSAFE:"):
-            return False, content
-        if upper == "SAFE" or (
-            not is_strict_env(self.settings) and upper.startswith("SAFE")
-        ):
-            return True, "Safe"
-        raise ValueError("semantic judge returned a malformed verdict")
+        structured_llm = structured_factory(SemanticSafetyDecision)
+        res = await asyncio.wait_for(
+            structured_llm.ainvoke(messages), timeout=guard_timeout
+        )
+        if isinstance(res, SemanticSafetyDecision):
+            decision = res
+        elif isinstance(res, dict):
+            decision = SemanticSafetyDecision.model_validate(res)
+        else:
+            raise ValueError("semantic judge returned an invalid structured result")
+        if decision.verdict == "UNSAFE":
+            return False, decision.reason or "Unsafe request"
+        return True, "Safe"
 
     @staticmethod
     def _looks_benign_for_semantic_skip(text: str) -> bool:
@@ -572,28 +663,32 @@ class GuardrailManager:
         """Performs optional semantic LLM-as-a-guardrail check for harmful or jailbreak intent."""
         if not self.settings.enable_guardrails:
             return True, "Safe (guardrails disabled)"
+        started = time.monotonic()
         # Fast rule check first
         for pattern in self.INJECTION_PATTERNS:
             if pattern.search(text):
+                self._record_semantic_decision("heuristic", "unsafe", started)
                 return False, "Prompt injection pattern detected by heuristic rule."
         if (
             self._setting("semantic_guardrail_suspicious_only")
             and self._looks_benign_for_semantic_skip(text)
         ):
+            self._record_semantic_decision("fast_path", "safe", started)
             return True, "Safe (fast-path benign query)"
         cached = self._semantic_cache_get(text)
         if cached is not None:
+            self._record_semantic_decision(
+                "cache", "safe" if cached[0] else "unsafe", started
+            )
             return cached
 
         if self._semantic_circuit_open():
             # A single judge alias must not add its full timeout to every
-            # request while it is down. Keep the security posture unchanged
-            # (fail closed in strict environments) but short-circuit fast.
+            # request while it is down. Fail closed and short-circuit fast.
             GUARDRAIL_SEMANTIC_FALLBACK_TOTAL.labels(mode="circuit_open").inc()
-            if is_strict_env(self.settings):
-                logger.error("Semantic guardrail circuit open (fail-closed).")
-                return False, "Semantic guardrail unavailable (circuit open)"
-            return True, "Safe (heuristic fallback — semantic judge circuit open)"
+            logger.error("Semantic guardrail circuit open (fail-closed).")
+            self._record_semantic_decision("circuit_open", "unavailable", started)
+            return False, "Semantic guardrail unavailable (circuit open)"
 
         aliases = [str(self._setting("semantic_guardrail_model_alias"))]
         fallback_alias = self._setting("semantic_guardrail_fallback_alias")
@@ -609,21 +704,20 @@ class GuardrailManager:
                 continue
             self._record_semantic_success()
             self._semantic_cache_put(text, *result)
+            self._record_semantic_decision(
+                "llm", "safe" if result[0] else "unsafe", started
+            )
             return result
 
         self._record_semantic_failure()
-        # Fail-closed in production: an unavailable judge must not silently
-        # disable jailbreak detection precisely when the system is stressed.
+        # An unavailable judge must never silently disable jailbreak detection
+        # precisely when the system is stressed.
         GUARDRAIL_SEMANTIC_FALLBACK_TOTAL.labels(mode="unavailable").inc()
-        if is_strict_env(self.settings):
-            logger.error(
-                "Semantic guardrail judge unavailable (fail-closed): %s", last_exc
-            )
-            return False, "Semantic guardrail unavailable (fail-closed)"
-        logger.warning(
-            "Semantic guardrail judge unavailable; heuristic-only result: %s", last_exc
+        logger.error(
+            "Semantic guardrail judge unavailable (fail-closed): %s", last_exc
         )
-        return True, "Safe (heuristic fallback — LLM judge unavailable)"
+        self._record_semantic_decision("llm", "unavailable", started)
+        return False, "Semantic guardrail unavailable (fail-closed)"
 
 
 class StreamingOutputGuard:
@@ -645,6 +739,7 @@ class StreamingOutputGuard:
         self.hold_chars = hold_chars if hold_chars is not None else self.settings.stream_hold_chars
         self.manager = manager or get_guardrails()
         self.buffer = ""
+        self._recent_context = ""
         self.safety_flags: list[dict[str, str]] = []
 
     def inspect_stream_safety(self, text: str) -> tuple[bool, str | None]:
@@ -668,6 +763,20 @@ class StreamingOutputGuard:
             # Neutralize critical pattern in buffer
             for pattern in self.STREAM_CRITICAL_PATTERNS:
                 self.buffer = pattern.sub("[BLOCKED_UNSAFE_OPERATION]", self.buffer)
+
+        # Self-harm language must reach the user as crisis support, never as a
+        # raw token or a generic redaction. Pass a rolling window of recently
+        # streamed text so informational/HR policy mentions arriving in later
+        # chunks are preserved instead of overwritten.
+        context_window = self._recent_context + self.buffer
+        if self.manager.should_replace_output_with_crisis(
+            self.buffer, context=context_window
+        ):
+            self.safety_flags.append(
+                {"type": "self_harm_crisis", "reason": "crisis support routed in stream"}
+            )
+            self.buffer = self.manager.CRISIS_RESPONSE
+            self._recent_context = ""
 
         # Toxicity must be enforced before emission, not only on the final
         # event: once a token has been sent the client cannot unsee it.
@@ -701,6 +810,7 @@ class StreamingOutputGuard:
             emit_end = extend_to
         emit_part = self.buffer[:emit_end]
         self.buffer = self.buffer[emit_end:]
+        self._recent_context = (self._recent_context + emit_part)[-240:]
         return self.manager.mask_pii(emit_part)
 
     def flush(self) -> str:
@@ -712,6 +822,29 @@ class StreamingOutputGuard:
         if self.settings.enable_guardrails and self.settings.pii_redaction_enabled:
             return self.manager.mask_pii(remaining)
         return remaining
+
+
+def sanitize_approval_records(
+    records: list[dict[str, object]],
+) -> list[dict[str, object]]:
+    """Recursively redact display-only approval fields (PII/secrets/toxicity)."""
+    guardrails = get_guardrails()
+
+    def _clean(value: object) -> object:
+        if isinstance(value, str):
+            return guardrails.sanitize_output(value)
+        if isinstance(value, dict):
+            return {str(key): _clean(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [_clean(item) for item in value]
+        return value
+
+    sanitized: list[dict[str, object]] = []
+    for record in records:
+        cleaned = _clean(record)
+        if isinstance(cleaned, dict):
+            sanitized.append({str(key): item for key, item in cleaned.items()})
+    return sanitized
 
 
 @lru_cache

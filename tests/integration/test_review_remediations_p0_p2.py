@@ -27,7 +27,6 @@ from src.agentic.a2a.executor import A2AAgentExecutor, A2ATaskPayload, A2ATaskRe
 from src.agentic.agents.base import build_react_graph
 from src.agentic.api.deps import get_current_user
 from src.agentic.cache.rag_cache import RAGCache
-from src.agentic.cache.redaction import redact_pii
 from src.agentic.core.config import Settings
 from src.agentic.core.errors import ToolCallApprovalRequired
 from src.agentic.core.execution_context import (
@@ -35,6 +34,7 @@ from src.agentic.core.execution_context import (
     reset_tool_execution_context,
     set_tool_execution_context,
 )
+from src.agentic.core.redaction import redact_pii
 from src.agentic.llm.gateway import TokenMetricsCallbackHandler, _circuit_breaker
 from src.agentic.memory.data_lifecycle import purge_user_data
 from src.agentic.memory.redis_saver import RedisSaver

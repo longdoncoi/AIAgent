@@ -515,8 +515,8 @@ class HybridRetriever:
             return True
         docs = getattr(getattr(self._storage_context, "docstore", None), "docs", None)
         if not isinstance(docs, Mapping):
-            # Test doubles and custom docstores do not expose a concrete mapping;
-            # let the normal constructor/retrieval exception path handle them.
+            # Custom docstores without a concrete node mapping are handled by
+            # the normal constructor/retrieval exception path.
             return True
         # This check is O(corpus) and used to run on every retrieval. Cache the
         # verdict for a short window keyed by the docstore generation so normal

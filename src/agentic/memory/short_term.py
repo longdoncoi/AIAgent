@@ -2,7 +2,6 @@
 
 import atexit
 import contextlib
-import inspect
 import logging
 from typing import Any, cast
 
@@ -174,9 +173,7 @@ async def initialize_checkpointer() -> BaseCheckpointSaver[Any]:
                     open=False,
                 )
                 await pool.open()
-                wait_result = pool.wait()
-                if inspect.isawaitable(wait_result):
-                    await wait_result
+                await pool.wait()
                 saver = AsyncPostgresSaver(conn=cast(Any, pool))
                 if settings.auto_run_migrations or not is_strict_env(settings):
                     await saver.setup()

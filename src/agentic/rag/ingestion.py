@@ -26,6 +26,15 @@ from llama_index.core.storage.docstore import SimpleDocumentStore
 
 from src.agentic.core.config import get_settings
 from src.agentic.rag.docstore import delete_docstore_nodes_from_redis
+from src.agentic.rag.ingest_persist import (
+    delete_point_ids as _delete_point_ids,
+)
+from src.agentic.rag.ingest_persist import (
+    persist_ingest_index,
+)
+from src.agentic.rag.ingest_persist import (
+    refuse_pod_local_index_in_strict as _refuse_pod_local_index_in_strict,
+)
 from src.agentic.rag.local_store import (
     atomic_persist_storage_context as _atomic_persist_storage_context,
 )
@@ -370,19 +379,6 @@ def _content_hash(
     return hashlib.sha256(f"{scope}\x00{text}".encode()).hexdigest()
 
 
-def _delete_point_ids(vector_store: Any | None, point_ids: list[str]) -> bool:
-    """Delete stale Qdrant points by ID; returns False if deletion failed."""
-    if vector_store is None or not point_ids:
-        return True
-    try:
-        vector_store.delete_nodes(node_ids=point_ids)
-        logger.info("Deleted %s stale vector points on re-ingest.", len(point_ids))
-        return True
-    except Exception as exc:
-        logger.warning("Could not delete stale vector points: %s", exc)
-        return False
-
-
 def _drain_pending_delete_ids(manifest: dict[str, Any], current_ids: list[str]) -> list[str]:
     """Combine current stale IDs with any prior failed deletions from manifest."""
     raw_pending = manifest.pop("pending_delete_ids", [])
@@ -650,6 +646,8 @@ def _ingest_single_document_locked(
             "Qdrant is enabled but the vector store is unavailable; refusing to "
             "ingest without dense vectors."
         )
+    if qdrant_store is None:
+        _refuse_pod_local_index_in_strict(settings)
     storage_context = (
         StorageContext.from_defaults(docstore=docstore, vector_store=qdrant_store)
         if qdrant_store is not None
@@ -830,10 +828,6 @@ def _ingest_documents_locked(
 
     leaf_nodes = deduplicate_leaf_nodes(get_leaf_nodes(nodes), effective_tenant)
 
-    # Setup docstore and storage context
-    docstore = SimpleDocumentStore()
-    docstore.add_documents(nodes)
-
     from src.agentic.rag.retriever import get_qdrant_vector_store
 
     qdrant_store = get_qdrant_vector_store()
@@ -842,6 +836,22 @@ def _ingest_documents_locked(
             "Qdrant is enabled but the vector store is unavailable; refusing to "
             "ingest without dense vectors."
         )
+
+    # Setup docstore and storage context. In local mode, load any existing
+    # docstore first so documents previously CDC-ingested from outside
+    # data_dir keep their parent/docstore nodes across full rescans.
+    docstore_path = persist_dir / "docstore.json"
+    if qdrant_store is None and docstore_path.exists():
+        try:
+            docstore = SimpleDocumentStore.from_persist_dir(
+                persist_dir=str(persist_dir)
+            )
+        except (OSError, ValueError, KeyError, RuntimeError, TypeError):
+            docstore = SimpleDocumentStore()
+    else:
+        docstore = SimpleDocumentStore()
+    docstore.add_documents(nodes)
+
     if qdrant_store is not None:
         storage_context = StorageContext.from_defaults(
             docstore=docstore, vector_store=qdrant_store
@@ -850,7 +860,11 @@ def _ingest_documents_locked(
             "Using QdrantVectorStore with HNSW on-disk mmap and INT8 Scalar Quantization for ingestion."
         )
     else:
-        storage_context = StorageContext.from_defaults(docstore=docstore)
+        _refuse_pod_local_index_in_strict(settings)
+        # Reuse the persisted local index (vectors + index store) instead of a
+        # fresh StorageContext: a fresh context starts with an empty vector
+        # store, so persisting it would erase every unchanged file's vectors.
+        storage_context = load_local_storage_context(persist_dir, docstore=docstore)
 
     # Embedding model configuration -- shared with retrieval, fail-closed in production.
     from src.agentic.rag.embedding import configure_embedding_model
@@ -928,18 +942,18 @@ def _ingest_documents_locked(
         for node in leaf_nodes
         if _document_source_key(node.metadata) not in unchanged_sources
     ]
-    if nodes_to_embed:
-        _ = VectorStoreIndex(
-            nodes_to_embed,
-            storage_context=storage_context,
-            insert_batch_size=settings.ingestion_batch_size,
-        )
-
-    _atomic_persist_storage_context(storage_context, persist_dir)
-    # New vectors are durable before stale IDs are removed, avoiding a window
-    # where a source disappears from the index during a re-ingest.
     all_stale_ids = _drain_pending_delete_ids(manifest, stale_ids)
-    if not _delete_point_ids(qdrant_store, all_stale_ids):
+    if qdrant_store is None and stale_ids:
+        _prune_docstore_nodes(docstore, stale_ids)
+    if not persist_ingest_index(
+        storage_context=storage_context,
+        persist_dir=persist_dir,
+        qdrant_store=qdrant_store,
+        nodes_to_embed=nodes_to_embed,
+        stale_ids=all_stale_ids,
+        batch_size=settings.ingestion_batch_size,
+        index_factory=VectorStoreIndex,
+    ):
         _record_pending_delete_ids(manifest, all_stale_ids)
     _save_manifest(persist_dir, manifest)
 

@@ -6,7 +6,8 @@ import logging
 import time
 import typing
 import uuid
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Mapping
+from contextlib import suppress
 from contextvars import Token
 from typing import NamedTuple
 
@@ -16,7 +17,10 @@ from starlette.background import BackgroundTask
 
 from src.agentic.api.chat_runner import (
     build_chat_response,
+    build_crisis_response,
+    build_crisis_sse_events,
     build_turn_execution_payload,
+    crisis_answer_for,
 )
 from src.agentic.api.deps import get_graph, get_guardrails_dep, require_scope
 from src.agentic.api.queue import (
@@ -221,6 +225,10 @@ async def chat_endpoint(
             detail=f"{gv.message} (rule: {gv.rule})",
         ) from gv
 
+    crisis_answer = crisis_answer_for(guardrails, clean_query)
+    if crisis_answer:
+        return build_crisis_response(thread_id=thread_id, owner_id=owner_id, answer=crisis_answer)
+
     settings = get_settings()
     chat_queue = get_chat_queue()
     slot_ticket: QueueTicket | None = None
@@ -376,6 +384,10 @@ async def _prepare_chat_stream(
             }
 
         return EventSourceResponse(err_gen())
+
+    crisis_answer = crisis_answer_for(guardrails, clean_query)
+    if not ownership_error and crisis_answer:
+        return EventSourceResponse(build_crisis_sse_events(thread_id=thread_id, answer=crisis_answer))
 
     return _StreamSetup(
         registry=registry,
@@ -592,38 +604,51 @@ async def _finalize_stream_output(
     return emitted, first_token_emitted
 
 
+_STREAM_LEASE_LOST_ERROR = "Thread ownership was lost during execution; the result was discarded."
+
+
 async def _bounded_graph_events(
     graph: typing.Any,
     initial_input: dict[str, object],
     *,
     config: dict[str, object],
     lease_lost: asyncio.Event | None,
-) -> AsyncIterator[dict[str, typing.Any]]:
+) -> AsyncGenerator[dict[str, typing.Any], None]:
     """Yield graph events under a total deadline and the live thread lease.
 
-    A streaming run otherwise has no upper bound: a stalled provider can keep a
-    worker and lease alive forever, and a worker that already lost the lease can
-    still stream a result for a thread another replica now owns.
+    The deadline is enforced around graph pulls rather than around ``yield``:
+    wrapping a yield in ``asyncio.timeout`` lets the timeout fire while the
+    consumer is executing outside the generator, leaking cancellation into
+    unrelated request work. Every exit path explicitly closes the upstream
+    event stream so its ``finally`` blocks run deterministically.
     """
     timeout = float(get_settings().graph_execution_timeout_seconds)
+    deadline = time.monotonic() + timeout
+    stream = graph.astream_events(initial_input, config=config, version="v2").__aiter__()
+    aclose = getattr(stream, "aclose", None)
     try:
-        async with asyncio.timeout(timeout):
-            async for event in graph.astream_events(
-                initial_input, config=config, version="v2"
-            ):
-                if lease_lost is not None and lease_lost.is_set():
-                    raise ExecutionLeaseLost(
-                        "thread lease lost during streaming execution"
-                    )
-                yield event
+        while True:
+            if lease_lost is not None and lease_lost.is_set():
+                raise ExecutionLeaseLost(_STREAM_LEASE_LOST_ERROR)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            try:
+                async with asyncio.timeout(remaining):
+                    event = await stream.__anext__()
+            except StopAsyncIteration:
+                break
+            if lease_lost is not None and lease_lost.is_set():
+                raise ExecutionLeaseLost(_STREAM_LEASE_LOST_ERROR)
+            yield event
     except ExecutionLeaseLost:
-        yield {
-            "__stream_error__": (
-                "Thread ownership was lost during execution; the result was discarded."
-            )
-        }
+        yield {"__stream_error__": _STREAM_LEASE_LOST_ERROR}
     except TimeoutError:
         yield {"__stream_error__": "Agent execution timed out."}
+    finally:
+        if callable(aclose):
+            with suppress(Exception):
+                await aclose()
 
 
 async def _stream_event_generator(
@@ -646,16 +671,17 @@ async def _stream_event_generator(
 ) -> AsyncIterator[dict[str, object]]:
     """Stream SSE events for a queued chat execution."""
     allocation_token = set_tool_execution_context(
-            ToolExecutionContext(
-                agent_name="supervisor",
-                step_id="orchestration",
-                owner_id=owner_id,
-                client_id=str(user.get("client_id") or "unattributed"),
-                department=str(user.get("department") or "public"),
-                tenant_id=tenant_id,
-            )
+        ToolExecutionContext(
+            agent_name="supervisor",
+            step_id="orchestration",
+            owner_id=owner_id,
+            client_id=str(user.get("client_id") or "unattributed"),
+            department=str(user.get("department") or "public"),
+            tenant_id=tenant_id,
         )
+    )
     stream_guard = StreamingOutputGuard(manager=guardrails)
+    bounded_events: AsyncGenerator[dict[str, typing.Any], None] | None = None
     stream_start_time = request_start_time if request_start_time is not None else time.perf_counter()
     first_token_emitted = False
     saw_rag_step = False
@@ -734,9 +760,10 @@ async def _stream_event_generator(
         lease_lost = slot_state.get("lease_lost")
         if not isinstance(lease_lost, asyncio.Event):
             lease_lost = None
-        async for event in _bounded_graph_events(
+        bounded_events = _bounded_graph_events(
             graph, initial_input, config=config, lease_lost=lease_lost
-        ):
+        )
+        async for event in bounded_events:
             stream_error = event.get("__stream_error__")
             if stream_error:
                 yield {
@@ -937,6 +964,8 @@ async def _stream_event_generator(
             ),
         }
     finally:
+        if bounded_events is not None:
+            await bounded_events.aclose()
         _reset_execution_context(allocation_token)
         heartbeat = slot_state.get("lease_heartbeat")
         if isinstance(heartbeat, asyncio.Task):

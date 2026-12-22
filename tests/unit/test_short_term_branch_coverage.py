@@ -116,11 +116,7 @@ async def test_initialize_checkpointer_pooled_strict_skips_schema_setup() -> Non
     cfg = _settings(environment="production", auto_run_migrations=False)
     pool = MagicMock()
     pool.open = AsyncMock()
-
-    async def _pool_ready() -> None:
-        return None
-
-    pool.wait = MagicMock(return_value=_pool_ready())
+    pool.wait = AsyncMock()
     saver = SimpleNamespace(setup=AsyncMock())
 
     with (

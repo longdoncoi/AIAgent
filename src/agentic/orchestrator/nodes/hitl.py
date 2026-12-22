@@ -10,6 +10,7 @@ from typing import Any
 
 from langgraph.errors import GraphInterrupt
 from langgraph.types import interrupt
+from redis.exceptions import RedisError
 
 from src.agentic.memory.approval_store import count_pending_approvals
 from src.agentic.observability.metrics import HITL_APPROVALS_TOTAL, HITL_PENDING_APPROVALS
@@ -22,16 +23,95 @@ logger = logging.getLogger(__name__)
 
 _PENDING_APPROVAL_KEYS: dict[str, float] = {}
 _PENDING_APPROVAL_LOCK = threading.Lock()
+# Local bound only: the durable Redis slot marker below owns correctness, so a
+# local entry expiring must never decrement the shared count (that is exactly
+# what leaked +1 whenever a resume happened on another pod or after this TTL).
 _PENDING_GAUGE_TTL_SECONDS = 3600.0
 _PENDING_REDIS_KEY = "agentic:metrics:hitl:pending"
+_PENDING_SLOT_PREFIX = "agentic:metrics:hitl:slot:"
 
 
 def _prune_expired_pending_locked(now: float) -> int:
-    """Drop expired pending keys so cross-pod resumes never leak the gauge."""
+    """Drop expired local slot entries (bounded local cache only)."""
     expired = [k for k, exp in _PENDING_APPROVAL_KEYS.items() if exp <= now]
     for k in expired:
         _PENDING_APPROVAL_KEYS.pop(k, None)
     return len(expired)
+
+
+def _slot_ttl_seconds() -> int:
+    try:
+        from src.agentic.core.config import get_settings
+
+        return max(
+            int(_PENDING_GAUGE_TTL_SECONDS),
+            int(getattr(get_settings(), "approval_pending_ttl_seconds", 604800)),
+        )
+    except (ImportError, RuntimeError, TypeError, ValueError):
+        return int(_PENDING_GAUGE_TTL_SECONDS)
+
+
+def _slot_key(pending_key: str) -> str:
+    return f"{_PENDING_SLOT_PREFIX}{hashlib.sha256(pending_key.encode('utf-8')).hexdigest()}"
+
+
+def _slot_redis_client() -> Any | None:
+    """Return the durable state Redis client used for pending approval records."""
+    from src.agentic.core.config import get_settings
+    from src.agentic.core.redis import get_redis_client
+
+    settings = get_settings()
+    state_url = settings.redis_state_url
+    if not state_url:
+        return None
+    return get_redis_client(state_url)
+
+
+def _claim_pending_slot(pending_key: str) -> bool:
+    """Claim the cluster-wide pending slot; True only for the caller that creates it.
+
+    LangGraph replays the node on resume, often on a different pod, and
+    ``save_pending_approval`` writes a durable record per approval. A cluster-wide
+    Redis ``SET NX`` marker keyed by the pending identity makes the +1 increment
+    idempotent across pods and across long reviewer waits.
+    """
+    now = time.monotonic()
+    with _PENDING_APPROVAL_LOCK:
+        _prune_expired_pending_locked(now)
+        if pending_key in _PENDING_APPROVAL_KEYS:
+            return False
+    claimed = True
+    try:
+        client = _slot_redis_client()
+    except (ImportError, OSError, RedisError, RuntimeError, TypeError, ValueError):
+        logger.debug("HITL pending slot Redis unavailable", exc_info=True)
+        client = None
+    if client is not None:
+        try:
+            claimed = bool(
+                client.set(_slot_key(pending_key), b"1", nx=True, ex=_slot_ttl_seconds())
+            )
+        except (OSError, RedisError, RuntimeError, TypeError, ValueError):
+            # Fall back to the process-local guard; the exported gauge is read
+            # from durable pending records, so it stays accurate regardless.
+            logger.debug("HITL pending slot claim failed", exc_info=True)
+    with _PENDING_APPROVAL_LOCK:
+        if len(_PENDING_APPROVAL_KEYS) >= 8192:
+            _PENDING_APPROVAL_KEYS.clear()
+        _PENDING_APPROVAL_KEYS[pending_key] = time.monotonic() + _PENDING_GAUGE_TTL_SECONDS
+    return claimed
+
+
+def _release_pending_slot(pending_key: str) -> None:
+    """Release the local entry and the cluster-wide Redis slot marker."""
+    with _PENDING_APPROVAL_LOCK:
+        _PENDING_APPROVAL_KEYS.pop(pending_key, None)
+    try:
+        client = _slot_redis_client()
+        if client is not None:
+            client.delete(_slot_key(pending_key))
+    except (ImportError, OSError, RedisError, RuntimeError, TypeError, ValueError):
+        logger.debug("HITL pending slot release failed", exc_info=True)
 
 
 def _record_pending_delta(delta: int) -> None:
@@ -51,7 +131,7 @@ def _record_pending_delta(delta: int) -> None:
             if hasattr(client, "expire"):
                 ttl_seconds = max(
                     int(_PENDING_GAUGE_TTL_SECONDS),
-                    int(getattr(settings, "approval_pending_ttl_seconds", 604800)),
+                    int(settings.approval_pending_ttl_seconds),
                 )
                 client.expire(_PENDING_REDIS_KEY, ttl_seconds)
             HITL_PENDING_APPROVALS.set(value)
@@ -69,8 +149,15 @@ def _read_shared_pending_approvals() -> float:
 
     Setting the gauge only on the pod that handled the approval left every
     other pod reporting a stale value until its next HITL event. A scrape-time
-    callback makes all replicas export the same shared counter.
+    callback makes all replicas export the same value, and the durable pending
+    approval records (``count_pending_approvals``) are the source of truth. The
+    Redis delta counter is only a fallback: it must never override the durable
+    count because increment/decrement bookkeeping can drift.
     """
+    try:
+        return float(max(0, count_pending_approvals()))
+    except (ImportError, OSError, RedisError, RuntimeError, TypeError, ValueError):
+        logger.debug("Durable HITL pending count unavailable", exc_info=True)
     try:
         from src.agentic.core.config import get_settings
         from src.agentic.core.redis import get_redis_client
@@ -82,7 +169,6 @@ def _read_shared_pending_approvals() -> float:
             raw = client.get(_PENDING_REDIS_KEY)
             if raw is not None:
                 return max(0.0, float(raw))
-            return float(count_pending_approvals())
     except Exception:
         logger.debug("Shared HITL pending metric read unavailable", exc_info=True)
     return max(0.0, float(HITL_PENDING_APPROVALS._value.get()))
@@ -234,11 +320,9 @@ async def hitl_node(state: AgentState) -> dict[str, Any]:
     )
     now_mono = time.monotonic()
     with _PENDING_APPROVAL_LOCK:
-        expired_count = _prune_expired_pending_locked(now_mono)
-        already_pending = pending_key in _PENDING_APPROVAL_KEYS
-    if expired_count:
-        await asyncio.to_thread(_record_pending_delta, -expired_count)
-    if not already_pending:
+        _prune_expired_pending_locked(now_mono)
+    newly_claimed = await asyncio.to_thread(_claim_pending_slot, pending_key)
+    if newly_claimed:
         await asyncio.to_thread(_record_pending_delta, 1)
     decremented = False
     try:
@@ -303,23 +387,14 @@ async def hitl_node(state: AgentState) -> dict[str, Any]:
                 high_risk_step = next(s for s in updated_steps if s.id == high_risk_step.id)
                 step_fp = compute_step_fingerprint(high_risk_step)
                 input_modified = True
-        with _PENDING_APPROVAL_LOCK:
-            _PENDING_APPROVAL_KEYS.pop(pending_key, None)
+        await asyncio.to_thread(_release_pending_slot, pending_key)
         # The gauge was incremented once when this interrupt was raised;
         # resume always releases exactly that one slot.
         await asyncio.to_thread(_record_pending_delta, -1)
         decremented = True
     except GraphInterrupt:
-        # GraphInterrupt is the expected pause signal; record pending key once so
-        # LangGraph node replay on resume does not double-increment the gauge.
-        with _PENDING_APPROVAL_LOCK:
-            now_mono = time.monotonic()
-            expired_count = _prune_expired_pending_locked(now_mono)
-            if len(_PENDING_APPROVAL_KEYS) >= 8192:
-                _PENDING_APPROVAL_KEYS.clear()
-            _PENDING_APPROVAL_KEYS[pending_key] = now_mono + _PENDING_GAUGE_TTL_SECONDS
-        if expired_count:
-            await asyncio.to_thread(_record_pending_delta, -expired_count)
+        # GraphInterrupt is the expected pause signal; the slot was already
+        # claimed before ``interrupt()`` so replay cannot double-count it.
         pending_record = {
             **interrupt_payload,
             "thread_id": str(state.thread_id or state.metadata.get("thread_id") or ""),
@@ -338,7 +413,7 @@ async def hitl_node(state: AgentState) -> dict[str, Any]:
                     "Pending approvals require a verified tenant context"
                 ) from None
             pending_record["tenant_id"] = str(
-                getattr(settings, "rag_default_tenant_id", "public") or "public"
+                settings.rag_default_tenant_id or "public"
             ).strip().lower()
         from src.agentic.memory.approval_store import save_pending_approval
 
@@ -347,15 +422,13 @@ async def hitl_node(state: AgentState) -> dict[str, Any]:
         except Exception:
             # Durable state failed after the gauge was incremented; release
             # both the local key and the shared count before propagating.
-            with _PENDING_APPROVAL_LOCK:
-                _PENDING_APPROVAL_KEYS.pop(pending_key, None)
+            await asyncio.to_thread(_release_pending_slot, pending_key)
             await asyncio.to_thread(_record_pending_delta, -1)
             raise
         raise
     except Exception:
-        with _PENDING_APPROVAL_LOCK:
-            _PENDING_APPROVAL_KEYS.pop(pending_key, None)
         if not decremented:
+            await asyncio.to_thread(_release_pending_slot, pending_key)
             await asyncio.to_thread(_record_pending_delta, -1)
         raise
 

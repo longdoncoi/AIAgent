@@ -16,6 +16,8 @@ import re
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
+from redis import Redis as RedisClient
+
 from src.agentic.cache.semantic_index import Entry
 from src.agentic.core.config import Settings
 from src.agentic.core.redaction import redact_pii
@@ -438,40 +440,38 @@ def source_matches(
 
 
 def index_l2_value(
-    redis_client: object,
+    redis_client: RedisClient,
     redis_key: str,
     metadata: dict[str, object],
     expire_at: float,
     log: logging.Logger,
 ) -> None:
     """Index one L2 value for bounded source/owner invalidation lookups."""
-    zadd = getattr(redis_client, "zadd", None)
-    if not callable(zadd):
-        return
     for index_key in cache_index_keys(metadata):
         try:
-            zadd(index_key, {redis_key: float(expire_at)})
+            redis_client.zadd(index_key, {redis_key: float(expire_at)})
         except (OSError, RuntimeError, ValueError, TypeError) as exc:
             log.debug("RAG L2 provenance index write failed: %s", exc)
 
 
 def l2_index_candidates(
-    redis_client: object,
+    redis_client: RedisClient | None,
     index_keys: tuple[str, ...],
     now: float,
     log: logging.Logger,
 ) -> set[str] | None:
-    """Resolve live L2 keys from sorted-set indexes, or ``None`` if unsupported."""
-    zrangebyscore = getattr(redis_client, "zrangebyscore", None)
-    if redis_client is None or not callable(zrangebyscore):
+    """Resolve live L2 keys from sorted-set indexes.
+
+    Returns ``None`` when Redis is unavailable or the index read fails so the
+    caller can fall back to a bounded SCAN rather than skip invalidation.
+    """
+    if redis_client is None:
         return None
     candidates: set[str] = set()
     try:
-        zremrangebyscore = getattr(redis_client, "zremrangebyscore", None)
         for index_key in index_keys:
-            if callable(zremrangebyscore):
-                zremrangebyscore(index_key, "-inf", now)
-            for raw_key in zrangebyscore(index_key, now, "+inf"):
+            redis_client.zremrangebyscore(index_key, "-inf", now)
+            for raw_key in redis_client.zrangebyscore(index_key, now, "+inf"):
                 candidates.add(as_text(raw_key))
     except (OSError, RuntimeError, ValueError, TypeError) as exc:
         log.debug("RAG L2 provenance index read failed: %s", exc)
@@ -480,7 +480,7 @@ def l2_index_candidates(
 
 
 def clear_l2_cache(
-    redis_client: object,
+    redis_client: RedisClient | None,
     keys: Iterable[str],
     log: logging.Logger,
 ) -> None:
@@ -490,11 +490,9 @@ def clear_l2_cache(
     try:
         target_keys = [key for key in keys if is_value_key(key)]
         if target_keys:
-            pipeline_fn = getattr(redis_client, "pipeline", None)
-            if callable(pipeline_fn):
-                pipe = pipeline_fn()
-                for key in target_keys:
-                    pipe.delete(key)
-                pipe.execute()
+            pipe = redis_client.pipeline()
+            for key in target_keys:
+                pipe.delete(key)
+            pipe.execute()
     except (OSError, RuntimeError, ValueError, TypeError) as ex:
         log.warning("Redis L2 clear exception: %s", ex)

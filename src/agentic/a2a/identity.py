@@ -36,7 +36,7 @@ _MAX_SEEN_NONCES = 8192
 def _consume_nonce(nonce: str, ttl_seconds: int, settings: Settings | None = None) -> None:
     """Reject replayed A2A envelope nonces across Redis (when available) and local memory."""
     strict = settings is not None and is_strict_env(settings)
-    if strict and not getattr(settings, "redis_state_url", None):
+    if settings is not None and strict and not settings.redis_state_url:
         raise RuntimeError("A2A nonce store is unavailable in a strict environment")
     if settings is not None and settings.redis_state_url:
         try:

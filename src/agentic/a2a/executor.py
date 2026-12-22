@@ -7,7 +7,8 @@ import json
 import logging
 import time
 import uuid
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncGenerator, Mapping
+from contextvars import Token
 from typing import Any
 
 from a2a.server.agent_execution import AgentExecutor, RequestContext
@@ -77,6 +78,14 @@ def _valid_s2s_token(service_token: str | None, service_name: str | None = None)
         service_name,
         settings=get_settings(),
     )
+
+
+def _reset_tool_context_quietly(
+    context_token: Token[ToolExecutionContext | None],
+) -> None:
+    """Reset a stream-bound ContextVar even after the generator was closed."""
+    with contextlib.suppress(ValueError, RuntimeError):
+        reset_tool_execution_context(context_token)
 
 
 class A2AAgentExecutor(AgentExecutor):
@@ -418,47 +427,50 @@ class A2AAgentExecutor(AgentExecutor):
                 await updater.start_work()
                 artifact_id = f"art-{uuid.uuid4().hex[:12]}"
                 final_output = ""
-                async for ev in self.execute_stream(
-                    req, _verified=False, _skip_idempotency_lookup=True
-                ):
-                    ev_type = ev.get("event")
-                    if ev_type == "token":
-                        token = str(ev.get("token") or "")
-                        if token:
-                            await updater.add_artifact(
-                                [Part(root=TextPart(text=token))],
-                                artifact_id=artifact_id,
-                                name="response",
-                                append=bool(final_output),
-                                last_chunk=False,
+                async with contextlib.aclosing(
+                    self.execute_stream(
+                        req, _verified=False, _skip_idempotency_lookup=True
+                    )
+                ) as stream_events:
+                    async for ev in stream_events:
+                        ev_type = ev.get("event")
+                        if ev_type == "token":
+                            token = str(ev.get("token") or "")
+                            if token:
+                                await updater.add_artifact(
+                                    [Part(root=TextPart(text=token))],
+                                    artifact_id=artifact_id,
+                                    name="response",
+                                    append=bool(final_output),
+                                    last_chunk=False,
+                                )
+                                final_output += token
+                        elif ev_type == "approval_required":
+                            approval_payload = {
+                                "type": "tool_call_approval_required",
+                                "tool_name": str(ev.get("tool_name") or ""),
+                                "arguments": dict(ev.get("arguments") or {}),
+                                "args_digest": str(ev.get("args_digest") or ""),
+                                "completed_tool_calls": list(
+                                    ev.get("completed_tool_calls") or []
+                                ),
+                            }
+                            await updater.requires_input(
+                                message=updater.new_agent_message(
+                                    [Part(root=DataPart(data=approval_payload))]
+                                ),
+                                final=True,
                             )
-                            final_output += token
-                    elif ev_type == "approval_required":
-                        approval_payload = {
-                            "type": "tool_call_approval_required",
-                            "tool_name": str(ev.get("tool_name") or ""),
-                            "arguments": dict(ev.get("arguments") or {}),
-                            "args_digest": str(ev.get("args_digest") or ""),
-                            "completed_tool_calls": list(
-                                ev.get("completed_tool_calls") or []
-                            ),
-                        }
-                        await updater.requires_input(
-                            message=updater.new_agent_message(
-                                [Part(root=DataPart(data=approval_payload))]
-                            ),
-                            final=True,
-                        )
-                        return
-                    elif ev_type == "completed":
-                        final_output = str(ev.get("output") or final_output)
-                    elif ev_type == "error":
-                        await updater.failed(
-                            message=updater.new_agent_message(
-                                [Part(root=TextPart(text=str(ev.get("error") or "execution_failed")))]
+                            return
+                        elif ev_type == "completed":
+                            final_output = str(ev.get("output") or final_output)
+                        elif ev_type == "error":
+                            await updater.failed(
+                                message=updater.new_agent_message(
+                                    [Part(root=TextPart(text=str(ev.get("error") or "execution_failed")))]
+                                )
                             )
-                        )
-                        return
+                            return
                 await updater.add_artifact(
                     [Part(root=TextPart(text=""))],
                     artifact_id=artifact_id,
@@ -710,7 +722,7 @@ class A2AAgentExecutor(AgentExecutor):
                 error=f"execution_failed (error_id={error_id})",
             )
         finally:
-            reset_tool_execution_context(context_token)
+            _reset_tool_context_quietly(context_token)
 
     async def execute_stream(
         self,
@@ -718,7 +730,7 @@ class A2AAgentExecutor(AgentExecutor):
         *,
         _verified: bool = False,
         _skip_idempotency_lookup: bool = False,
-    ) -> AsyncIterator[dict[str, Any]]:
+    ) -> AsyncGenerator[dict[str, Any], None]:
         """Streams tokens and execution lifecycle events from the sub-agent graph."""
         if not _verified:
             await async_verify_request(request, get_settings(), consume_nonce=False)
@@ -910,4 +922,4 @@ class A2AAgentExecutor(AgentExecutor):
                 "error": f"execution_failed (error_id={error_id})",
             }
         finally:
-            reset_tool_execution_context(context_token)
+            _reset_tool_context_quietly(context_token)

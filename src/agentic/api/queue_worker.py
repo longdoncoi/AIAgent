@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import hmac
-import inspect
 import logging
 import time
 import uuid
@@ -16,7 +15,9 @@ from langgraph.types import Command
 
 from src.agentic.api.chat_runner import (
     build_chat_response,
+    build_crisis_response,
     build_turn_execution_payload,
+    crisis_answer_for,
 )
 from src.agentic.api.queue import (
     ChatExecutionQueue,
@@ -52,7 +53,6 @@ class _GraphProto(Protocol):
         self, input_data: object, *, config: dict[str, object]
     ) -> dict[str, object]: ...
     async def aget_state(self, config: dict[str, object]) -> object: ...
-    def get_state(self, config: dict[str, object]) -> object: ...
 
 
 class ChatAsyncWorkerPool:
@@ -142,10 +142,7 @@ class ChatAsyncWorkerPool:
         interrupt replaced the pending step. Nothing may resume unless the
         live checkpoint still matches the server-bound decision.
         """
-        candidate = graph.aget_state(config)
-        snapshot = (
-            await candidate if inspect.isawaitable(candidate) else graph.get_state(config)
-        )
+        snapshot = await graph.aget_state(config)
         if not getattr(snapshot, "next", None):
             raise RuntimeError(
                 "Approval resume rejected: thread is no longer interrupted."
@@ -204,17 +201,13 @@ class ChatAsyncWorkerPool:
         attempts = (
             int(raw_attempts) if isinstance(raw_attempts, (int, float, str)) else 0
         )
-        max_retries = int(
-            getattr(settings, "approval_resume_max_retries", 3)
-        )
+        max_retries = int(settings.approval_resume_max_retries)
         if attempts >= max_retries:
             return False
         requeue = getattr(self._queue, "requeue_job", None)
         if not callable(requeue):
             return False
-        delay = float(
-            getattr(settings, "approval_resume_retry_base_seconds", 2.0)
-        ) * (2**attempts)
+        delay = float(settings.approval_resume_retry_base_seconds) * (2**attempts)
         try:
             await requeue(job_id, delay_seconds=min(delay, 300.0))
         except Exception:
@@ -306,6 +299,7 @@ class ChatAsyncWorkerPool:
                 },
                 "recursion_limit": settings.graph_recursion_limit,
             }
+            crisis_answer: str | None = None
             if record.get("job_type") == "approval_resume":
                 await self._verify_resume_bindings(graph, config, record)
                 raw_roles = user_info.get("roles")
@@ -338,34 +332,39 @@ class ChatAsyncWorkerPool:
                         label=f"approval resume for job {job_id}",
                     )
             else:
-                initial_input, exec_ctx = build_turn_execution_payload(
-                    clean_query=clean_query,
+                crisis_answer = crisis_answer_for(guardrails, clean_query)
+                if not crisis_answer:
+                    initial_input, exec_ctx = build_turn_execution_payload(
+                        clean_query=clean_query,
+                        thread_id=thread_id,
+                        owner_id=owner_id,
+                        tenant_id=tenant_id,
+                        safe_metadata=safe_metadata,
+                        user=user_info,
+                    )
+                    allocation_token = set_tool_execution_context(exec_ctx)
+                    with retry_budget_scope():
+                        final_state = await run_with_deadline(
+                            graph.ainvoke(initial_input, config=config),
+                            timeout=float(settings.graph_execution_timeout_seconds),
+                            lease_lost=lease_lost,
+                            label=f"chat job {job_id}",
+                        )
+            if crisis_answer:
+                response = build_crisis_response(
                     thread_id=thread_id,
                     owner_id=owner_id,
-                    tenant_id=tenant_id,
-                    safe_metadata=safe_metadata,
-                    user=user_info,
+                    answer=crisis_answer,
                 )
-                allocation_token = set_tool_execution_context(exec_ctx)
-                with retry_budget_scope():
-                    final_state = await run_with_deadline(
-                        graph.ainvoke(initial_input, config=config),
-                        timeout=float(settings.graph_execution_timeout_seconds),
-                        lease_lost=lease_lost,
-                        label=f"chat job {job_id}",
-                    )
-            candidate = graph.aget_state(config)
-            state_snapshot = (
-                await candidate if asyncio.iscoroutine(candidate) else graph.get_state(config)
-            )
-
-            response = await build_chat_response(
-                thread_id=thread_id,
-                owner_id=owner_id,
-                final_state=final_state,
-                state_snapshot=state_snapshot,
-                guardrails=guardrails,
-            )
+            else:
+                state_snapshot = await graph.aget_state(config)
+                response = await build_chat_response(
+                    thread_id=thread_id,
+                    owner_id=owner_id,
+                    final_state=final_state,
+                    state_snapshot=state_snapshot,
+                    guardrails=guardrails,
+                )
             if record.get("job_type") == "approval_resume" and not response.requires_approval:
                 from src.agentic.memory.approval_store import delete_pending_approval
 

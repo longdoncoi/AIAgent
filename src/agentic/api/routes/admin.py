@@ -1,14 +1,13 @@
 """Admin endpoints for dynamic configuration hot-reload and checkpoint maintenance."""
 
 import asyncio
-import inspect
 import json
 import logging
 import uuid
-from collections.abc import Mapping
+from collections.abc import Awaitable, Mapping
 from contextlib import suppress
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
@@ -79,8 +78,12 @@ def _require_tenant_claim(user: Mapping[str, object]) -> str:
     return tenant_id
 
 
+class _WorkflowHandle(Protocol):
+    def describe(self) -> Awaitable[object]: ...
+
+
 async def _authorize_workflow_access(
-    handle: object,
+    handle: _WorkflowHandle,
     current_user: Mapping[str, object],
     settings: Settings,
 ) -> dict[str, object]:
@@ -94,34 +97,26 @@ async def _authorize_workflow_access(
     """
     tenant_id = _require_tenant_claim(current_user)
     memo: dict[str, object] = {}
-    describe = getattr(handle, "describe", None)
-    if callable(describe):
-        try:
-            description = describe()
-            if inspect.isawaitable(description):
-                description = await description
-            raw_memo = getattr(description, "memo", None)
-            if callable(raw_memo):
-                raw_memo = raw_memo()
-                if inspect.isawaitable(raw_memo):
-                    raw_memo = await raw_memo
-            if isinstance(raw_memo, Mapping):
-                memo = dict(raw_memo)
-            if not memo:
-                raw_attributes = getattr(description, "search_attributes", None)
-                if isinstance(raw_attributes, Mapping):
-                    for key, value in raw_attributes.items():
-                        if isinstance(value, (list, tuple)):
-                            memo[str(key)] = value[0] if value else ""
-                        else:
-                            memo[str(key)] = value
-        except Exception as exc:
-            if is_strict_env(settings):
-                raise HTTPException(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail=f"Workflow metadata unavailable: {exc}",
-                ) from exc
-            logger.debug("Workflow describe unavailable: %s", exc)
+    try:
+        description = await handle.describe()
+        raw_memo = getattr(description, "memo", None)
+        if isinstance(raw_memo, Mapping):
+            memo = {str(key): value for key, value in raw_memo.items()}
+        if not memo:
+            raw_attributes = getattr(description, "search_attributes", None)
+            if isinstance(raw_attributes, Mapping):
+                for key, value in raw_attributes.items():
+                    if isinstance(value, (list, tuple)):
+                        memo[str(key)] = value[0] if value else ""
+                    else:
+                        memo[str(key)] = value
+    except Exception as exc:
+        if is_strict_env(settings):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f"Workflow metadata unavailable: {exc}",
+            ) from exc
+        logger.debug("Workflow describe unavailable: %s", exc)
     memo_tenant = str(memo.get("tenant_id") or "").strip().lower()
     if _is_platform_admin(current_user):
         return {"tenant_id": tenant_id, "memo": memo}

@@ -22,7 +22,7 @@ import contextvars
 import logging
 import threading
 import time
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterator, Mapping
 from typing import Any
 
 import httpx
@@ -39,10 +39,18 @@ from src.agentic.cache.prompt_cache import get_prompt_cache
 from src.agentic.core.config import Settings, get_settings, is_strict_env
 from src.agentic.core.execution_context import cost_allocation_tags, get_tool_execution_context
 from src.agentic.core.retry_budget import get_retry_budget, try_consume_retry
+from src.agentic.llm.cost_metering import (
+    _BILLING_GRADE_SOURCES,
+    _ESTIMATED_PRICE_PER_1K_USD,
+    _bounded_alias,
+    _extract_provider_cost,
+    _resolve_cost,
+)
 from src.agentic.observability.billing_ledger import record_billing_usage
 from src.agentic.observability.metrics import (
     COST_ALLOCATION_TOTAL,
     COST_BILLING_TOTAL,
+    LLM_CLIENT_CACHE_TOTAL,
     MODEL_PROXY_FALLBACK_TOTAL,
     TOKEN_COST_TOTAL,
     TOKENS_TOTAL,
@@ -56,27 +64,25 @@ logger = logging.getLogger(__name__)
 # router with a direct llama.cpp URL was the original credential/alias bug.
 _FALLBACK_ALIAS = "llama-chat-backup"
 
-# Indicative, self-hosted-equivalent USD price per 1K tokens: (prompt, completion).
-# Hardcoded on purpose so cost is always observable; these are NOT billing-grade
-# tariffs and should be replaced by real provider pricing when metering exists.
-_PRICE_PER_1K_USD: dict[str, tuple[float, float]] = {
-    "reasoning-llm": (0.012, 0.024),  # ~72B reasoning class
-    "fast-llm": (0.002, 0.004),  # ~14B chat class
-    "coding-llm": (0.006, 0.012),  # ~32B coder class
-    "llama-chat-backup": (0.002, 0.004),  # CPU/llama.cpp backup
-    "other": (0.005, 0.010),  # bounded default for unknown custom aliases
-}
 
+def _record_cost(
+    alias: str,
+    prompt_tokens: int,
+    completion_tokens: int,
+    *,
+    provider_cost_usd: float | None = None,
+) -> None:
+    """Record token usage and cost after a call/stream.
 
-def _bounded_alias(alias: str) -> str:
-    """Keep metric label cardinality bounded: map unknown aliases to 'other'."""
-    return alias if alias in _PRICE_PER_1K_USD else "other"
-
-
-def _record_cost(alias: str, prompt_tokens: int, completion_tokens: int) -> None:
-    """Record estimated cost after a call/stream using the alias price map."""
+    Dashboard counters always use the indicative price map so they stay
+    comparable over time. ``COST_BILLING_TOTAL`` and billing-grade ledger rows
+    only accept authoritative cost (LiteLLM ``response_cost`` or an operator
+    tariff); estimated cost is recorded with ``cost_source="estimate"`` and is
+    never presented as billable.
+    """
+    settings = get_settings()
     bounded = _bounded_alias(alias)
-    prompt_price, completion_price = _PRICE_PER_1K_USD[bounded]
+    prompt_price, completion_price = _ESTIMATED_PRICE_PER_1K_USD[bounded]
     if prompt_tokens:
         TOKEN_COST_TOTAL.labels(model_alias=bounded, token_type="prompt").inc(
             prompt_tokens / 1000.0 * prompt_price
@@ -85,24 +91,33 @@ def _record_cost(alias: str, prompt_tokens: int, completion_tokens: int) -> None
         TOKEN_COST_TOTAL.labels(model_alias=bounded, token_type="completion").inc(
             completion_tokens / 1000.0 * completion_price
         )
-    tags = cost_allocation_tags(str(get_settings().environment))
-    total_cost = (
+    tags = cost_allocation_tags(str(settings.environment))
+    estimated_cost = (
         prompt_tokens / 1000.0 * prompt_price + completion_tokens / 1000.0 * completion_price
     )
     COST_ALLOCATION_TOTAL.labels(
         client_id=bound_metric_label("client_id", tags["client_id"]),
         department=bound_metric_label("department", tags["department"]),
         env=tags["env"],
-    ).inc(total_cost)
+    ).inc(estimated_cost)
+    resolved_cost, cost_source = _resolve_cost(
+        alias=alias,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        provider_cost_usd=provider_cost_usd,
+        settings=settings,
+    )
     # The bounded counter above cannot support chargeback because dynamic
     # client IDs collapse into hash buckets. Billing needs the verified
     # identity; client IDs are an operational allowlist (bounded by the number
-    # of onboarded clients), while department/env remain low-cardinality.
-    COST_BILLING_TOTAL.labels(
-        client_id=str(tags["client_id"]).strip().lower()[:128] or "unattributed",
-        department=bound_metric_label("department", tags["department"]),
-        env=tags["env"],
-    ).inc(total_cost)
+    # of onboarded clients), while department/env remain low-cardinality. Only
+    # billing-grade cost is exported here.
+    if cost_source in _BILLING_GRADE_SOURCES:
+        COST_BILLING_TOTAL.labels(
+            client_id=str(tags["client_id"]).strip().lower()[:128] or "unattributed",
+            department=bound_metric_label("department", tags["department"]),
+            env=tags["env"],
+        ).inc(resolved_cost)
     record_billing_usage(
         client_id=tags["client_id"],
         department=tags["department"],
@@ -110,7 +125,8 @@ def _record_cost(alias: str, prompt_tokens: int, completion_tokens: int) -> None
         model_alias=bounded,
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
-        total_cost_usd=total_cost,
+        total_cost_usd=resolved_cost,
+        cost_source=cost_source,
     )
 
 
@@ -191,6 +207,11 @@ _http_client_lock = threading.Lock()
 _sync_http_client: httpx.Client | None = None
 _async_http_clients_by_loop: dict[int, tuple[Any, httpx.AsyncClient]] = {}
 
+_llm_instance_cache: dict[tuple[Any, ...], BaseChatModel] = {}
+_llm_instance_cache_lock = threading.Lock()
+_llm_instance_cache_settings: Settings | None = None
+_LLM_INSTANCE_CACHE_MAX = 64
+
 
 def _consume_llm_sdk_retry_from_headers(request: httpx.Request) -> None:
     """Charge the per-request RetryBudget when the OpenAI SDK issues a retry."""
@@ -258,7 +279,7 @@ def _get_async_http_client() -> httpx.AsyncClient | None:
 
 async def aclose_llm_clients() -> None:
     """Gracefully close pooled HTTP clients used by LLM Gateway instances."""
-    global _sync_http_client
+    global _sync_http_client, _llm_instance_cache_settings
     with _http_client_lock:
         sync_cli = _sync_http_client
         _sync_http_client = None
@@ -270,6 +291,9 @@ async def aclose_llm_clients() -> None:
     for loop_ref, async_cli in async_to_close:
         if not async_cli.is_closed and not loop_ref.is_closed():
             await async_cli.aclose()
+    with _llm_instance_cache_lock:
+        _llm_instance_cache.clear()
+        _llm_instance_cache_settings = None
 
 
 def _merge_runtime_spend_metadata(extra_body: Any) -> dict[str, Any]:
@@ -615,7 +639,12 @@ class TokenMetricsCallbackHandler(AsyncCallbackHandler):
             TOKENS_TOTAL.labels(model_alias=self._bounded_alias, token_type="completion").inc(
                 completion_tokens
             )
-        _record_cost(self.model_alias, prompt_tokens, completion_tokens)
+        _record_cost(
+            self.model_alias,
+            prompt_tokens,
+            completion_tokens,
+            provider_cost_usd=_extract_provider_cost(response),
+        )
 
     def _record_error(self, error: BaseException) -> None:
         """Trip the shared breaker from real provider failures (5xx/connection), ignoring 4xx client errors."""
@@ -795,7 +824,7 @@ def check_endpoint_reachability(
 
 def reload_gateway_config() -> None:
     """Dynamically resets circuit breaker and model gateway state on config reload."""
-    global _circuit_breaker
+    global _circuit_breaker, _llm_instance_cache_settings
     with _circuit_breaker._lock:
         _circuit_breaker.failures.clear()
         _circuit_breaker.last_failure_time.clear()
@@ -805,7 +834,45 @@ def reload_gateway_config() -> None:
         _circuit_breaker.probe_deadline.clear()
     with _socket_cache_lock:
         _socket_cache.clear()
-    logger.info("ModelCircuitBreaker and gateway socket cache reset during config reload.")
+    with _llm_instance_cache_lock:
+        _llm_instance_cache.clear()
+        _llm_instance_cache_settings = None
+    logger.info(
+        "ModelCircuitBreaker, gateway socket cache, and LLM client cache reset during config reload."
+    )
+
+
+def _freeze_cache_key(value: Any) -> Any:
+    """Convert nested request/header data into a stable, hashable cache-key value."""
+    if isinstance(value, Mapping):
+        return tuple(
+            sorted((str(key), _freeze_cache_key(item)) for key, item in value.items())
+        )
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_cache_key(item) for item in value)
+    if isinstance(value, (set, frozenset)):
+        return tuple(sorted((_freeze_cache_key(item) for item in value), key=repr))
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    return (type(value).__name__, repr(value))
+
+
+def _extra_body_cache_identity(extra_body: dict[str, Any]) -> dict[str, Any]:
+    """Exclude live per-request protected metadata from the client cache key."""
+    body = dict(extra_body)
+    metadata = body.get("metadata")
+    if not isinstance(metadata, dict):
+        return body
+    meta = dict(metadata)
+    spend = meta.get("spend_logs_metadata")
+    if isinstance(spend, dict):
+        meta["spend_logs_metadata"] = {
+            key: item
+            for key, item in spend.items()
+            if key not in {"client_id", "department", "environment", "agent"}
+        }
+    body["metadata"] = meta
+    return body
 
 
 def get_llm(
@@ -837,7 +904,15 @@ def get_llm(
     routing is evaluated on every invocation (graph factories cache one model
     instance per process), so a breaker that is OPEN or HALF_OPEN at graph
     build time cannot pin the agent to the fallback model forever.
+
+    Model instances are cached per immutable construction input so per-request
+    graph nodes (planner/reflector/finalize) reuse pooled HTTP clients and
+    callback handlers. Per-request billing metadata is still merged live on
+    every request payload, and the retry budget is part of the cache key.
+    Callers supplying custom callbacks bypass the cache to preserve handler
+    isolation.
     """
+    global _llm_instance_cache_settings
     settings = get_settings()
 
     # Map aliases to model identifiers configured in LiteLLM router
@@ -867,9 +942,10 @@ def get_llm(
     # Hard generation ceiling from settings; never let a caller silently drop it.
     effective_max_tokens = int(kwargs.pop("max_tokens", settings.max_output_tokens))
 
-    # Include KV-cache and token tracking callbacks
-    callbacks = kwargs.pop("callbacks", []) or []
-    callbacks.append(TokenMetricsCallbackHandler(model_alias=alias))
+    # Include KV-cache and token tracking callbacks. Callers that supply their
+    # own callbacks bypass the process cache so handlers stay request-scoped.
+    caller_callbacks = list(kwargs.pop("callbacks", []) or [])
+    callbacks = [*caller_callbacks, TokenMetricsCallbackHandler(model_alias=alias)]
 
     default_headers = get_kv_cache_headers() if settings.enable_kv_cache_prefix_optimization else {}
     if "extra_headers" in kwargs:
@@ -928,6 +1004,37 @@ def get_llm(
         async_http = _get_async_http_client()
         if async_http is not None:
             chat_model_kwargs["http_async_client"] = async_http
+
+    cacheable = not caller_callbacks
+    cache_key: tuple[Any, ...] | None = None
+    if cacheable:
+        cache_key = (
+            _PromptCachedChatOpenAI,
+            requested_alias,
+            model_name,
+            base_url,
+            api_key,
+            float(temperature),
+            bool(streaming),
+            float(effective_timeout),
+            int(effective_max_tokens),
+            int(max_retries),
+            bool(settings.enable_prompt_cache),
+            _freeze_cache_key(default_headers),
+            _freeze_cache_key(_extra_body_cache_identity(extra_body)),
+            _freeze_cache_key(kwargs),
+            id(chat_model_kwargs.get("http_client")),
+            id(chat_model_kwargs.get("http_async_client")),
+        )
+        with _llm_instance_cache_lock:
+            if settings is not _llm_instance_cache_settings:
+                _llm_instance_cache.clear()
+                _llm_instance_cache_settings = settings
+            cached_llm = _llm_instance_cache.get(cache_key)
+        if cached_llm is not None:
+            LLM_CLIENT_CACHE_TOTAL.labels(result="hit").inc()
+            return cached_llm
+
     llm = _PromptCachedChatOpenAI(**chat_model_kwargs, **kwargs)
     # Keep the raw requested alias: metric cardinality is bounded separately by
     # ``_bounded_alias`` inside the callback. Mapping guardrail/custom aliases
@@ -935,4 +1042,15 @@ def get_llm(
     llm._cache_alias = requested_alias
     llm._breaker_alias = requested_alias
     llm._cache_enabled = settings.enable_prompt_cache
+    if cache_key is not None:
+        with _llm_instance_cache_lock:
+            if settings is _llm_instance_cache_settings:
+                existing = _llm_instance_cache.get(cache_key)
+                if existing is not None:
+                    llm = existing
+                else:
+                    if len(_llm_instance_cache) >= _LLM_INSTANCE_CACHE_MAX:
+                        _llm_instance_cache.pop(next(iter(_llm_instance_cache)))
+                    _llm_instance_cache[cache_key] = llm
+        LLM_CLIENT_CACHE_TOTAL.labels(result="miss").inc()
     return llm

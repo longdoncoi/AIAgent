@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+import json
+import typing
+from collections.abc import AsyncIterator, Mapping
 from typing import Any
 
 from src.agentic.core.citations import NO_CONTEXT_MARKER, extract_citations
@@ -60,6 +62,51 @@ def build_turn_execution_payload(
         tenant_id=tenant_id,
     )
     return initial_input, exec_ctx
+
+
+def crisis_answer_for(guardrails: GuardrailManager, query: str) -> str | None:
+    """Resolve a self-harm crisis response from guardrails."""
+    value = guardrails.crisis_response_for(query)
+    return value if isinstance(value, str) and value else None
+
+
+def build_crisis_response(*, thread_id: str, owner_id: str, answer: str) -> ChatResponse:
+    """Build a non-graph supportive response for self-harm crisis input."""
+    return ChatResponse(
+        thread_id=thread_id,
+        answer=answer,
+        steps=[],
+        requires_approval=False,
+        pending_approval_step=None,
+        metadata={
+            "user_id": owner_id,
+            "ai_generated": True,
+            "disclaimer": "AI-generated response. Verify critical decisions and cited sources.",
+        },
+    )
+
+
+async def build_crisis_sse_events(
+    *, thread_id: str, answer: str
+) -> AsyncIterator[dict[str, typing.Any]]:
+    """Emit the SSE token and final frames for a supportive crisis response."""
+    yield {
+        "event": "token",
+        "data": json.dumps({"token": answer, "node": "guardrail"}),
+    }
+    yield {
+        "event": "final",
+        "data": json.dumps(
+            {
+                "final_answer": answer,
+                "thread_id": thread_id,
+                "metadata": {
+                    "ai_generated": True,
+                    "disclaimer": "AI-generated response. Verify critical decisions and cited sources.",
+                },
+            }
+        ),
+    }
 
 
 async def build_chat_response(

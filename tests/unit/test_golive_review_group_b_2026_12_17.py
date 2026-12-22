@@ -277,7 +277,10 @@ def test_b3_repo_search_budget_scratch_quota_and_k8s_secret_payload(tmp_path: Pa
 
 def test_b4_billing_ledger_records_usage() -> None:
     before = len(get_local_billing_ledger())
-    with patch("src.agentic.observability.billing_ledger.get_settings", return_value=Settings(environment="test", database_url=None)):
+    with patch(
+        "src.agentic.observability.billing_ledger.get_settings",
+        return_value=Settings(environment="test", billing_ledger_backend="local"),
+    ):
         _record_cost("fast-llm", prompt_tokens=1000, completion_tokens=500)
     ledger = get_local_billing_ledger()
     assert len(ledger) == before + 1

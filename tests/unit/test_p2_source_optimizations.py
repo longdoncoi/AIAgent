@@ -78,6 +78,9 @@ def test_global_rag_invalidation_uses_generation_fence_without_l2_scan() -> None
         def zremrangebyscore(self, *_args: object, **_kwargs: object) -> int:
             return 0
 
+        def lrange(self, *_args: object, **_kwargs: object) -> list[bytes]:
+            return []
+
     cache = RAGCache(enable_redis=False)
     cache._redis_client = _Redis()  # type: ignore[assignment]
     cache._invalidation_client = lambda: _Redis()  # type: ignore[method-assign]
@@ -156,16 +159,21 @@ async def test_semantic_guardrail_verdict_cache_avoids_duplicate_llm_calls(
 ) -> None:
     calls = 0
 
-    class _LLM:
+    class _StructuredLLM:
         async def ainvoke(self, _messages: Any) -> Any:
             nonlocal calls
             calls += 1
-            return SimpleNamespace(content="SAFE")
+            return {"verdict": "SAFE", "reason": ""}
+
+    class _LLM:
+        def with_structured_output(self, _schema: Any) -> _StructuredLLM:
+            return _StructuredLLM()
 
     monkeypatch.setattr("src.agentic.llm.gateway.get_llm", lambda **_kwargs: _LLM())
     manager = GuardrailManager()
     manager.settings = Settings(
         environment="test",
+        semantic_guardrail_suspicious_only=False,
         semantic_guardrail_cache_ttl_seconds=60,
         semantic_guardrail_cache_max_entries=64,
     )

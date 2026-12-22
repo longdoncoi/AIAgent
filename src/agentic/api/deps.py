@@ -92,12 +92,12 @@ def decode_bearer_jwt(token: str, settings: Settings) -> dict[str, Any]:
     if settings.jwt_jwks_url:
         signing_key = _get_jwks_client(settings.jwt_jwks_url).get_signing_key_from_jwt(token).key
         algorithms = list(settings.jwt_allowed_algorithms or ["RS256", "ES256"])
-        if is_strict_env(settings) and (
-            not algorithms
-            or any(algorithm.upper() not in {"RS256", "ES256"} for algorithm in algorithms)
-        ):
+        # JWKS publishes asymmetric public keys; symmetric algorithms such as
+        # HS256 must never be accepted against a JWKS endpoint in any
+        # environment (otherwise a public key could be abused as an HMAC key).
+        if any(algorithm.upper() not in {"RS256", "ES256"} for algorithm in algorithms):
             raise jwt.InvalidTokenError(
-                "Strict environments permit only RS256 or ES256 JWT algorithms."
+                "JWKS verification permits only RS256 or ES256 JWT algorithms."
             )
     else:
         signing_key = settings.jwt_secret_key

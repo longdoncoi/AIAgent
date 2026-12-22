@@ -239,6 +239,14 @@ async def test_async_job_endpoints_and_worker_pool_with_tenant_isolation() -> No
             forbidden_resp = await client.get(f"/api/v1/chat/jobs/{job_id}")
             assert forbidden_resp.status_code == 403
 
+            stats_forbidden = await client.get("/api/v1/chat/queue/stats")
+            assert stats_forbidden.status_code == 403
+
+            current_user = {
+                "user_id": "supervisor-1",
+                "tenant_id": "tenant-a",
+                "roles": ["supervisor"],
+            }
             stats_resp = await client.get("/api/v1/chat/queue/stats")
             assert stats_resp.status_code == 200
             assert stats_resp.json()["max_concurrent"] == 4

@@ -40,12 +40,11 @@ from src.agentic.cache.locking import (
     desynchronize_waiters,
     release_owned_lock,
 )
-from src.agentic.cache.redaction import redact_pii
 from src.agentic.core.config import get_settings
 from src.agentic.core.providers import (
     register_prompt_cache_provider as _register_prompt_cache_provider,
 )
-from src.agentic.core.redaction import redact_credentials
+from src.agentic.core.redaction import redact_credentials, redact_pii
 from src.agentic.observability.metrics import (
     PROMPT_CACHE_HITS_TOTAL,
     PROMPT_CACHE_MISSES_TOTAL,

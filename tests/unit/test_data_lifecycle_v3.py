@@ -29,6 +29,11 @@ from langgraph.graph.message import add_messages
 
 from src.agentic.api.main import app
 from src.agentic.core.config import get_settings
+from src.agentic.core.execution_context import (
+    ToolExecutionContext,
+    reset_tool_execution_context,
+    set_tool_execution_context,
+)
 from src.agentic.memory.data_lifecycle import (
     PurgeBackendUnavailable,
     PurgePermissionError,
@@ -41,11 +46,6 @@ from src.agentic.memory.data_lifecycle import (
 from src.agentic.memory.long_term import LongTermStore, MemoryEntry
 from src.agentic.memory.redis_saver import RedisSaver
 from src.agentic.memory.short_term import initialize_checkpointer, trim_messages_window
-from src.agentic.tools.execution_context import (
-    ToolExecutionContext,
-    reset_tool_execution_context,
-    set_tool_execution_context,
-)
 
 
 # ---------------------------------------------------------------------------

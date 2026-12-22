@@ -22,7 +22,7 @@ from llama_index.core.schema import NodeWithScore, TextNode
 
 from src.agentic.api.routes.health import _check_tcp_port, readyz
 from src.agentic.cache.kv_cache import optimize_messages_for_kv_cache
-from src.agentic.core.config import get_settings
+from src.agentic.core.config import Settings, get_settings
 from src.agentic.core.errors import ConfigurationError
 from src.agentic.core.redis import (
     close_redis_pools,
@@ -442,11 +442,11 @@ async def test_redis_saver_explicit_ids_and_read_errors():
     }
 
     # 1. get_tuple with explicit checkpoint_id and Redis exception
-    mock_redis.get.side_effect = Exception("Redis connection lost")
+    mock_redis.get.side_effect = RuntimeError("Redis connection lost")
     assert saver.get_tuple(cfg_explicit) is None
 
     # 2. aget_tuple with explicit checkpoint_id and Redis exception
-    mock_async.get.side_effect = Exception("Async Redis error")
+    mock_async.get.side_effect = RuntimeError("Async Redis error")
     assert await saver.aget_tuple(cfg_explicit) is None
 
     # 3. Connection fallback to pool
@@ -782,6 +782,9 @@ async def test_guardrails_disabled_and_semantic_safety():
         assert guard.flush() == "remaining"
 
     # 2. check_semantic_safety when model flags UNSAFE
+    mgr.settings = Settings(
+        environment="test", semantic_guardrail_suspicious_only=False
+    )
     mock_llm = MagicMock()
     mock_llm.with_structured_output.return_value.ainvoke = AsyncMock(
         return_value={

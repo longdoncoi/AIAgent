@@ -126,12 +126,31 @@ LTM_RECALL_ERRORS_TOTAL = Counter(
     ["reason"],
 )
 
-# --- Production hardening metrics (added during PRR remediation) -----------
+# --- Guardrail, fallback, persistence, cost, and approval metrics ----------
 
 GUARDRAIL_SEMANTIC_FALLBACK_TOTAL = Counter(
     "agent_guardrail_semantic_fallback_total",
     "Semantic guardrail evaluations that fell back because the judge was unavailable",
     ["mode"],
+)
+
+GUARDRAIL_SEMANTIC_DECISIONS_TOTAL = Counter(
+    "agent_guardrail_semantic_decisions_total",
+    "Semantic guardrail decisions by execution path and outcome",
+    ["path", "outcome"],
+)
+
+GUARDRAIL_SEMANTIC_DURATION = Histogram(
+    "agent_guardrail_semantic_duration_seconds",
+    "Wall-clock latency of semantic guardrail checks",
+    ["path"],
+    buckets=(0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0),
+)
+
+LLM_CLIENT_CACHE_TOTAL = Counter(
+    "agent_llm_client_cache_total",
+    "Per-alias LLM client lookups served from cache (hit) or rebuilt (miss)",
+    ["result"],
 )
 
 REFLECTION_FALLBACK_TOTAL = Counter(
@@ -178,7 +197,7 @@ COST_ALLOCATION_TOTAL = Counter(
 
 COST_BILLING_TOTAL = Counter(
     "agent_cost_billing_total",
-    "Estimated token cost attributed to the verified billing identity",
+    "Billing-grade token cost (LiteLLM reported or tariff) for the verified billing identity",
     ["client_id", "department", "env"],
 )
 

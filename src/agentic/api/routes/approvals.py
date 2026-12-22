@@ -2,7 +2,6 @@
 
 import asyncio
 import hmac
-import inspect
 import logging
 from typing import Any, Literal
 
@@ -41,7 +40,7 @@ from src.agentic.memory.thread_registry import (
     get_thread_registry,
 )
 from src.agentic.safety.audit import record_audit_event
-from src.agentic.safety.guardrails import get_guardrails
+from src.agentic.safety.guardrails import get_guardrails, sanitize_approval_records
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/approvals", tags=["Approvals"])
@@ -51,10 +50,11 @@ router = APIRouter(prefix="/api/v1/approvals", tags=["Approvals"])
 async def pending_approvals_endpoint(
     current_user: dict[str, Any] = Depends(require_role(["admin", "supervisor"])),
 ) -> dict[str, Any]:
-    """List durable approvals for the caller's tenant only."""
+    """List durable approvals for the caller's tenant only (redacted for display)."""
     tenant_id = str(current_user.get("tenant_id") or get_settings().rag_default_tenant_id)
     records = await asyncio.to_thread(list_pending_approvals, tenant_id)
-    return {"tenant_id": tenant_id, "approvals": records}
+    sanitized = await asyncio.to_thread(sanitize_approval_records, records)
+    return {"tenant_id": tenant_id, "approvals": sanitized}
 
 
 @router.post("/{thread_id}/resume", response_model=ApprovalResponse)
@@ -89,8 +89,7 @@ async def resume_hitl_endpoint(
         public_thread_id=thread_id,
     )
 
-    candidate = graph.aget_state(config)
-    state_snapshot = await candidate if inspect.isawaitable(candidate) else graph.get_state(config)
+    state_snapshot = await graph.aget_state(config)
     if not state_snapshot.next:
         raise HTTPException(
             status_code=400,
@@ -323,9 +322,7 @@ async def resume_hitl_endpoint(
         with retry_budget_scope():
             resumed_state = await run_with_deadline(
                 graph.ainvoke(Command(resume=resume_payload), config=config),
-                timeout=float(
-                    getattr(settings, "graph_execution_timeout_seconds", 300.0)
-                ),
+                timeout=float(settings.graph_execution_timeout_seconds),
                 lease_lost=lease_lost,
                 label=f"approval resume thread {thread_id}",
             )
@@ -345,12 +342,7 @@ async def resume_hitl_endpoint(
         requires_approval = False
         pending_approval_step: str | None = None
         if req.decision.approved:
-            post_candidate = graph.aget_state(config)
-            post_snapshot = (
-                await post_candidate
-                if inspect.isawaitable(post_candidate)
-                else graph.get_state(config)
-            )
+            post_snapshot = await graph.aget_state(config)
             post_next = getattr(post_snapshot, "next", None)
             if isinstance(post_next, (tuple, list)) and bool(post_next):
                 requires_approval = True
@@ -403,9 +395,7 @@ async def resume_hitl_endpoint(
         raise HTTPException(status_code=500, detail="Failed to resume execution.") from e
     finally:
         reset_tool_execution_context(exec_token)
-        stop_heartbeat = registry.stop_lease_heartbeat(lease_heartbeat)
-        if inspect.isawaitable(stop_heartbeat):
-            await stop_heartbeat
+        await registry.stop_lease_heartbeat(lease_heartbeat)
         if lease_token:
             await registry.release_lease(thread_id, lease_token, tenant_id)
         if chat_slot is not None:

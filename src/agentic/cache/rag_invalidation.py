@@ -36,9 +36,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 # Best-effort invalidation paths must not crash a request, but a programming
-# error should still surface. Redis transport errors, malformed values, and
-# test-double RuntimeErrors cover the expected failure modes.
-_BEST_EFFORT_ERRORS = (RedisError, OSError, RuntimeError, ValueError, TypeError)
+# error should still surface. Redis transport errors and malformed payloads
+# cover the expected failure modes.
+_BEST_EFFORT_ERRORS = (RedisError, OSError, ValueError, TypeError)
 
 
 async def poll_rag_invalidation(stop: asyncio.Event, *, interval: float = 5.0) -> None:
@@ -53,28 +53,6 @@ async def poll_rag_invalidation(stop: asyncio.Event, *, interval: float = 5.0) -
             logger.warning("RAG invalidation poll failed: %s", exc)
         with contextlib.suppress(asyncio.TimeoutError):
             await asyncio.wait_for(stop.wait(), timeout=interval)
-
-
-def _clear_legacy_l2_values(cache: RAGCache, generation: int) -> int:
-    """Clean old unindexed values for Redis clients predating the index schema."""
-    redis_client = cache._redis_client
-    if redis_client is None:
-        return 0
-    stale: list[object] = []
-    for key in cache._iter_redis_keys(RAG_CACHE_KEY_PREFIX + "*"):
-        if not cache._is_value_key(key):
-            continue
-        raw_value = redis_client.get(key)
-        try:
-            payload = json.loads(cache._as_text(raw_value))
-            value_generation = int(payload.get("generation", 0))
-        except (TypeError, ValueError, json.JSONDecodeError):
-            value_generation = 0
-        if value_generation <= generation:
-            stale.append(key)
-    if stale:
-        redis_client.delete(*stale)
-    return len(stale)
 
 
 class RAGInvalidationManager:
@@ -218,22 +196,11 @@ class RAGInvalidationManager:
         return exact_keys, semantic_indexes, redis_keys
 
     def _batch_get(self, keys: Sequence[object]) -> list[object]:
-        """Fetch a batch of Redis keys, using mget/pipeline with a get fallback."""
+        """Fetch a batch of Redis keys with one MGET round-trip."""
         client = self._cache._redis_client
         if client is None or not keys:
             return []
-        mget = getattr(client, "mget", None)
-        if callable(mget):
-            return list(mget(keys))
-        try:
-            pipe = client.pipeline()
-            if callable(getattr(pipe, "get", None)):
-                for key in keys:
-                    pipe.get(key)
-                return list(pipe.execute())
-        except Exception:
-            pass
-        return [client.get(key) for key in keys]
+        return list(cast(Any, client.mget(keys)))
 
     def _apply_targets(
         self, exact_keys: list[str], semantic_indexes: list[int], redis_keys: list[object]
@@ -406,16 +373,13 @@ class RAGInvalidationManager:
             # reserved for durable counters/checkpoints, and losing the log
             # only degrades to the safe full-invalidation fallback.
             log_client = self._log_client()
-            rpush = getattr(log_client, "rpush", None)
-            ltrim = getattr(log_client, "ltrim", None)
-            if log_client is not None and callable(rpush):
-                rpush(RAG_INVALIDATION_LOG_KEY, message)
-                if callable(ltrim):
-                    ltrim(
-                        RAG_INVALIDATION_LOG_KEY,
-                        -RAG_INVALIDATION_LOG_LIMIT,
-                        -1,
-                    )
+            if log_client is not None:
+                log_client.rpush(RAG_INVALIDATION_LOG_KEY, message)
+                log_client.ltrim(
+                    RAG_INVALIDATION_LOG_KEY,
+                    -RAG_INVALIDATION_LOG_LIMIT,
+                    -1,
+                )
             inv_client.publish(RAG_INVALIDATION_CHANNEL, message)
             # This pod already invalidates its own entries via the caller;
             # recording the generation prevents a redundant self-trigger.
@@ -507,16 +471,8 @@ class RAGInvalidationManager:
             cache._cache.clear()
             cache._cache_generations.clear()
             cache._semantic_entries.clear()
-        # New Redis deployments use provenance sorted-set indexes and therefore
-        # fence global L2 invalidation without scanning. A minimal/legacy Redis
-        # client has no index primitives; retain a compatibility cleanup for
-        # that explicitly unsupported case.
-        inv_client = cache._invalidation_client()
-        if inv_client is not None and not all(
-            callable(getattr(inv_client, method, None))
-            for method in ("zadd", "zrangebyscore", "zremrangebyscore")
-        ):
-            _clear_legacy_l2_values(cache, generation)
+        # L2 values carry their global/tenant generation and are fenced lazily
+        # on read, so global invalidation never scans the cache keyspace.
         logger.info(
             "Applied global remote RAG invalidation generation=%s doc_id=%s "
             "file_path=%s; cleared local L1 cache; L2 values are fenced lazily "
@@ -529,11 +485,10 @@ class RAGInvalidationManager:
 
     def _parse_log_events(self) -> list[dict[str, Any]]:
         inv_client = self._log_client()
-        lrange = getattr(inv_client, "lrange", None)
-        if not callable(lrange):
+        if inv_client is None:
             return []
         try:
-            raw_events = lrange(RAG_INVALIDATION_LOG_KEY, 0, -1) or []
+            raw_events = inv_client.lrange(RAG_INVALIDATION_LOG_KEY, 0, -1) or []
         except _BEST_EFFORT_ERRORS as exc:  # pragma: no cover - best effort
             logger.debug("Could not read RAG invalidation log: %s", exc)
             return []

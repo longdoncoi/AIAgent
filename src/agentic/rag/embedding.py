@@ -152,8 +152,8 @@ def configure_embedding_model(*, force: bool = False) -> str:
         # downstream provider credential remains owned by the gateway.
         base_url = settings.litellm_base_url
         host, port = resolve_embed_endpoint(base_url, settings)
-        timeout = float(getattr(settings, "embedding_request_timeout_seconds", _DEFAULT_EMBED_TIMEOUT))
-        max_retries = int(getattr(settings, "embedding_max_retries", _DEFAULT_EMBED_MAX_RETRIES))
+        timeout = float(settings.embedding_request_timeout_seconds)
+        max_retries = int(settings.embedding_max_retries)
 
         if is_embedding_service_reachable(base_url):
             from llama_index.embeddings.openai import OpenAIEmbedding
