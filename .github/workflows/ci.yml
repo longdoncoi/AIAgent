@@ -83,7 +83,13 @@ jobs:
           # Do not let pip-audit re-resolve it against a mutable package index.
           uv export --frozen --no-dev --no-emit-project \
             --output-file "$RUNNER_TEMP/production-requirements.txt"
+          # Temporary exception: CVE-2026-137940 / GHSA-rr9w-vmjp-9cg9 (MODERATE,
+          # published 2026-12-22T00:26Z) affects Pillow <= 13.0.0 (latest PyPI
+          # release; fix commit f1d7ae17507a9131ee5f7599dd045a6ef4d40e08 not yet
+          # released). This repo never imports PIL/ImageMath (transitive via
+          # llama-index-core notebook_utils.py). Remove once Pillow > 13.0.0 ships.
           uv run --no-sync pip-audit --desc on --no-deps --disable-pip \
+            --ignore-vuln CVE-2026-137940 \
             --requirement "$RUNNER_TEMP/production-requirements.txt"
 
   # ----------------------------------------------------------------------------
