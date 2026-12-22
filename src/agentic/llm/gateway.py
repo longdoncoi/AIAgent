@@ -1042,15 +1042,16 @@ def get_llm(
     llm._cache_alias = requested_alias
     llm._breaker_alias = requested_alias
     llm._cache_enabled = settings.enable_prompt_cache
+    result: BaseChatModel = llm
     if cache_key is not None:
         with _llm_instance_cache_lock:
             if settings is _llm_instance_cache_settings:
                 existing = _llm_instance_cache.get(cache_key)
                 if existing is not None:
-                    llm = existing
+                    result = existing
                 else:
                     if len(_llm_instance_cache) >= _LLM_INSTANCE_CACHE_MAX:
                         _llm_instance_cache.pop(next(iter(_llm_instance_cache)))
                     _llm_instance_cache[cache_key] = llm
         LLM_CLIENT_CACHE_TOTAL.labels(result="miss").inc()
-    return llm
+    return result

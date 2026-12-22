@@ -200,7 +200,7 @@ class RAGInvalidationManager:
         client = self._cache._redis_client
         if client is None or not keys:
             return []
-        return list(cast(Any, client.mget(keys)))
+        return list(cast(Any, client).mget(keys))
 
     def _apply_targets(
         self, exact_keys: list[str], semantic_indexes: list[int], redis_keys: list[object]

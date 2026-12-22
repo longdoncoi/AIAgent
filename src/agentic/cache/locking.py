@@ -9,6 +9,7 @@ The same helpers back both :mod:`rag_cache` and :mod:`prompt_cache`.
 """
 
 import asyncio
+import contextlib
 import math
 import random
 import secrets
@@ -70,11 +71,9 @@ def release_owned_lock(
     if token is None:
         return
     if client is not None:
-        try:
+        # Best effort: the lock has a TTL and will expire on its own.
+        with contextlib.suppress(Exception):
             client.eval(_RELEASE_SCRIPT, 1, key_prefix + key, token)
-        except Exception:
-            # Best effort: the lock has a TTL and will expire on its own.
-            pass
     with local_guard:
         local_locks.discard(key)
 

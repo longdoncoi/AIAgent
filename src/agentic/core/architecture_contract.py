@@ -41,6 +41,7 @@ ALLOWED_EDGES: frozenset[tuple[str, str]] = frozenset(
         ("api", "memory"),
         ("api", "observability"),
         ("api", "orchestrator"),
+        ("api", "rag"),
         ("api", "safety"),
         ("api", "tools"),
         ("api", "workflows"),
