@@ -22,7 +22,7 @@ import contextvars
 import logging
 import threading
 import time
-from collections.abc import AsyncIterator, Iterator, Mapping
+from collections.abc import AsyncIterator, Iterator
 from typing import Any
 
 import httpx
@@ -39,11 +39,14 @@ from src.agentic.cache.prompt_cache import get_prompt_cache
 from src.agentic.core.config import Settings, get_settings, is_strict_env
 from src.agentic.core.execution_context import cost_allocation_tags, get_tool_execution_context
 from src.agentic.core.retry_budget import get_retry_budget, try_consume_retry
+from src.agentic.llm.circuit_breaker import ModelCircuitBreaker
 from src.agentic.llm.cost_metering import (
     _BILLING_GRADE_SOURCES,
     _ESTIMATED_PRICE_PER_1K_USD,
     _bounded_alias,
+    _extra_body_cache_identity,
     _extract_provider_cost,
+    _freeze_cache_key,
     _resolve_cost,
 )
 from src.agentic.observability.billing_ledger import record_billing_usage
@@ -205,9 +208,9 @@ class _AwaitableNone:
 
 _http_client_lock = threading.Lock()
 _sync_http_client: httpx.Client | None = None
-_async_http_clients_by_loop: dict[int, tuple[Any, httpx.AsyncClient]] = {}
+_async_http_clients_by_loop: dict[int, tuple[asyncio.AbstractEventLoop, httpx.AsyncClient]] = {}
 
-_llm_instance_cache: dict[tuple[Any, ...], BaseChatModel] = {}
+_llm_instance_cache: dict[tuple[object, ...], BaseChatModel] = {}
 _llm_instance_cache_lock = threading.Lock()
 _llm_instance_cache_settings: Settings | None = None
 _LLM_INSTANCE_CACHE_MAX = 64
@@ -296,7 +299,7 @@ async def aclose_llm_clients() -> None:
         _llm_instance_cache_settings = None
 
 
-def _merge_runtime_spend_metadata(extra_body: Any) -> dict[str, Any]:
+def _merge_runtime_spend_metadata(extra_body: object) -> dict[str, object]:
     """Attach live per-request ``spend_logs_metadata`` from the active execution context."""
     body = dict(extra_body) if isinstance(extra_body, dict) else {}
     meta = dict(body.get("metadata") or {}) if isinstance(body.get("metadata"), dict) else {}
@@ -389,10 +392,10 @@ class _PromptCachedChatOpenAI(ChatOpenAI):
             )
         return updated
 
-    def _cache_messages(self, input: Any) -> list[Any] | None:
+    def _cache_messages(self, input: object) -> list[object] | None:
         """Build the message list used for the cache-key hash (never sent to the model)."""
         if isinstance(input, str):
-            messages: list[Any] = [input]
+            messages: list[object] = [input]
         elif isinstance(input, (list, tuple)):
             messages = list(input)
         elif hasattr(input, "to_messages"):
@@ -618,13 +621,14 @@ class TokenMetricsCallbackHandler(AsyncCallbackHandler):
             )
         elif not client_routed_to_fallback:
             _circuit_breaker.record_success(self.model_alias)
-        usage: dict[str, Any] = {}
+        usage: dict[str, object] = {}
         if response.llm_output and "token_usage" in response.llm_output:
             raw_usage = response.llm_output["token_usage"]
             if isinstance(raw_usage, dict):
                 usage = raw_usage
-        prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
-        completion_tokens = int(usage.get("completion_tokens", 0) or 0)
+        raw_pt, raw_ct = usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0)
+        prompt_tokens = int(raw_pt) if isinstance(raw_pt, (int, float, str)) else 0
+        completion_tokens = int(raw_ct) if isinstance(raw_ct, (int, float, str)) else 0
         run_prompt, run_completion = self._consume_chars(run_id)
         if not prompt_tokens:
             prompt_tokens = run_prompt // 4
@@ -716,76 +720,6 @@ class TokenMetricsCallbackHandler(AsyncCallbackHandler):
         return _AwaitableNone()
 
 
-class ModelCircuitBreaker:
-    """Circuit Breaker tracking model endpoint health and failing over to CPU / backup endpoints."""
-
-    def __init__(self, failure_threshold: int = 3, recovery_time_seconds: float = 30.0) -> None:
-        self.failure_threshold = failure_threshold
-        self.recovery_time_seconds = recovery_time_seconds
-        self.failures: dict[str, int] = {}
-        self.last_failure_time: dict[str, float] = {}
-        self.state: dict[str, str] = {}  # CLOSED, OPEN, HALF_OPEN
-        self.trip_count: dict[str, int] = {}
-        # Only one request may probe a recovered primary at a time.
-        self.probe_in_flight: dict[str, bool] = {}
-        self.probe_deadline: dict[str, float] = {}
-        self._lock = threading.Lock()
-
-    def record_success(self, alias: str) -> None:
-        with self._lock:
-            self.failures[alias] = 0
-            self.trip_count[alias] = 0
-            self.state[alias] = "CLOSED"
-            self.probe_in_flight[alias] = False
-            self.probe_deadline.pop(alias, None)
-
-    def record_failure(self, alias: str) -> None:
-        with self._lock:
-            previous_state = self.state.get(alias, "CLOSED")
-            self.probe_in_flight[alias] = False
-            self.probe_deadline.pop(alias, None)
-            self.failures[alias] = self.failures.get(alias, 0) + 1
-            self.last_failure_time[alias] = time.time()
-            if previous_state == "HALF_OPEN" or self.failures[alias] >= self.failure_threshold:
-                self.state[alias] = "OPEN"
-                self.trip_count[alias] = self.trip_count.get(alias, 0) + 1
-                logger.warning(
-                    f"Circuit Breaker tripped to OPEN for model alias '{alias}' "
-                    f"(consecutive trips: {self.trip_count[alias]})"
-                )
-
-    def current_state(self, alias: str) -> str:
-        with self._lock:
-            return self.state.get(alias, "CLOSED")
-
-    def should_fallback(self, alias: str) -> bool:
-        with self._lock:
-            st = self.state.get(alias, "CLOSED")
-            if st == "CLOSED":
-                return False
-            if st == "OPEN":
-                now = time.time()
-                trips = min(self.trip_count.get(alias, 1), 5)
-                effective_recovery = self.recovery_time_seconds * (1.2 ** (trips - 1))
-                if now - self.last_failure_time.get(alias, 0) > effective_recovery:
-                    self.state[alias] = "HALF_OPEN"
-                    self.probe_in_flight[alias] = True
-                    self.probe_deadline[alias] = now + self.recovery_time_seconds
-                    return False
-                return True
-            # HALF_OPEN: allow exactly one primary probe; concurrent callers
-            # continue to use the fallback until the probe resolves.
-            if self.probe_in_flight.get(alias) and time.time() >= self.probe_deadline.get(alias, 0.0):
-                logger.warning("Releasing stale circuit-breaker probe for alias '%s'.", alias)
-                self.probe_in_flight[alias] = False
-                self.probe_deadline.pop(alias, None)
-            if not self.probe_in_flight.get(alias):
-                self.probe_in_flight[alias] = True
-                self.probe_deadline[alias] = time.time() + self.recovery_time_seconds
-                return False
-            return True
-
-
 _circuit_breaker = ModelCircuitBreaker()
 _socket_cache: dict[tuple[str, int], tuple[float, bool]] = {}
 _socket_cache_lock = threading.Lock()
@@ -840,39 +774,6 @@ def reload_gateway_config() -> None:
     logger.info(
         "ModelCircuitBreaker, gateway socket cache, and LLM client cache reset during config reload."
     )
-
-
-def _freeze_cache_key(value: Any) -> Any:
-    """Convert nested request/header data into a stable, hashable cache-key value."""
-    if isinstance(value, Mapping):
-        return tuple(
-            sorted((str(key), _freeze_cache_key(item)) for key, item in value.items())
-        )
-    if isinstance(value, (list, tuple)):
-        return tuple(_freeze_cache_key(item) for item in value)
-    if isinstance(value, (set, frozenset)):
-        return tuple(sorted((_freeze_cache_key(item) for item in value), key=repr))
-    if isinstance(value, (str, int, float, bool)) or value is None:
-        return value
-    return (type(value).__name__, repr(value))
-
-
-def _extra_body_cache_identity(extra_body: dict[str, Any]) -> dict[str, Any]:
-    """Exclude live per-request protected metadata from the client cache key."""
-    body = dict(extra_body)
-    metadata = body.get("metadata")
-    if not isinstance(metadata, dict):
-        return body
-    meta = dict(metadata)
-    spend = meta.get("spend_logs_metadata")
-    if isinstance(spend, dict):
-        meta["spend_logs_metadata"] = {
-            key: item
-            for key, item in spend.items()
-            if key not in {"client_id", "department", "environment", "agent"}
-        }
-    body["metadata"] = meta
-    return body
 
 
 def get_llm(

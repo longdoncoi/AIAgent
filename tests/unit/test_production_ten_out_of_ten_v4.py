@@ -535,6 +535,7 @@ async def test_mcp_client_remote_call_handles_grants_and_errors() -> None:
         mcp_repo_url="http://repo:9002",
         mcp_web_search_url="http://web-search:9003",
         s2s_internal_token="s2s-secret",
+        mcp_transport="sse",
     )
 
     mock_session = MagicMock()

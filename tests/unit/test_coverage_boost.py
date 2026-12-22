@@ -155,7 +155,7 @@ async def test_rag_cache_l2_redis_full_flow():
     mock_redis.set.return_value = True
     assert rc.acquire_lock("lock_key", timeout=3.0) is True
     rc.release_lock("lock_key")
-    assert mock_redis.delete.called
+    assert mock_redis.eval.called
 
     # 7. Test get_or_compute_async (lock acquired, async compute)
     rc._cache.clear()
@@ -227,9 +227,10 @@ async def test_rag_cache_l2_redis_full_flow():
     assert rc.get_semantic("expired", domain="k8s", query_vector=[1.0, 0.0, 0.0]) is None
 
     # Clear cache with Redis keys
-    mock_redis.keys.return_value = ["rag_cache:k1", "rag_cache:k2"]
+    mock_redis.scan_iter.return_value = ["rag_cache:k1", "rag_cache:k2"]
     rc.clear()
-    assert mock_redis.delete.called
+    assert mock_redis.pipeline.return_value.delete.called
+    assert mock_redis.pipeline.return_value.execute.called
 
     # Clear with Redis exception
     mock_redis.keys.side_effect = Exception("Scan error")
@@ -300,7 +301,7 @@ async def test_prompt_cache_l2_redis_full_flow():
         assert val_contended == "Async LLM generated reply"
 
     # 9. Clear cache with Redis keys
-    mock_redis.keys.return_value = ["prompt_cache:pk1"]
+    mock_redis.scan_iter.return_value = ["prompt_cache:pk1"]
     pc.clear()
     assert mock_redis.delete.called
 
@@ -350,7 +351,8 @@ async def test_redis_saver_extended_branches():
             "storage_entry": saved,
             "blobs": {},
         },
-        binding=saver._redis_key('thr_999', '', 'chk_999'),
+        binding=saver._redis_key('thr_999', '', 'chk_999'),
+
     )
     mock_sync_redis.smembers.return_value = {b"chk_001", b"chk_999"}
     mock_sync_redis.get.return_value = payload

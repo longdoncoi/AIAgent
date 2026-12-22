@@ -513,7 +513,9 @@ def test_run_migrations_serializes_and_releases_lock() -> None:
         patch.object(migrations.command, "upgrade", upgrade),
     ):
         get_settings.return_value = SimpleNamespace(
-            postgres_migration_uri=None, postgres_uri="postgresql://u:p@db/app"
+            postgres_migration_uri=None,
+            postgres_uri="postgresql://u:p@db/app",
+            migration_skip_reachability_check=False,
         )
         assert migrations.run_database_migrations() is True
         assert upgrade_calls == [(cfg, "head")]
@@ -528,7 +530,9 @@ def test_run_migrations_serializes_and_releases_lock() -> None:
         pytest.raises(RuntimeError, match="Database migration to head failed"),
     ):
         get_settings.return_value = SimpleNamespace(
-            postgres_migration_uri=None, postgres_uri="postgresql://u:p@db/app"
+            postgres_migration_uri=None,
+            postgres_uri="postgresql://u:p@db/app",
+            migration_skip_reachability_check=False,
         )
         migrations.run_database_migrations()
     release.assert_called_once_with(lock)
@@ -539,7 +543,9 @@ def test_run_migrations_serializes_and_releases_lock() -> None:
         pytest.raises(RuntimeError, match="not reachable"),
     ):
         get_settings.return_value = SimpleNamespace(
-            postgres_migration_uri=None, postgres_uri="postgresql://u:p@db/app"
+            postgres_migration_uri=None,
+            postgres_uri="postgresql://u:p@db/app",
+            migration_skip_reachability_check=False,
         )
         migrations.run_database_migrations()
 
@@ -712,6 +718,7 @@ async def test_initialize_checkpointer_pooled_and_strict_failure() -> None:
     cfg = Settings(environment="test", use_postgres_checkpoint=True)
     pool = MagicMock()
     pool.open = AsyncMock()
+    pool.wait = AsyncMock()
     created_savers: list[object] = []
 
     class FakeAsyncPostgresSaver:

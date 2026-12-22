@@ -180,10 +180,74 @@ async def test_redis_saver_restores_unchanged_channels_on_cold_replica(
 
     store: dict[str, Any] = {}
     sets: dict[str, set[str]] = {}
+    hashes: dict[str, dict[str, Any]] = {}
+
+    class _FakePipe:
+        def __init__(self, backing: Any) -> None:
+            self._backing = backing
+            self._ops: list[tuple[Any, ...]] = []
+
+        def set(self, key: str, value: Any, ex: int | None = None) -> _FakePipe:
+            self._ops.append(("set", key, value, ex))
+            return self
+
+        def sadd(self, key: str, member: str) -> _FakePipe:
+            self._ops.append(("sadd", key, member))
+            return self
+
+        def hset(self, key: str, mapping: dict[str, Any] | None = None) -> _FakePipe:
+            self._ops.append(("hset", key, dict(mapping or {})))
+            return self
+
+        def expire(self, key: str, ex: int) -> _FakePipe:
+            self._ops.append(("expire", key, ex))
+            return self
+
+        def execute(self) -> list[bool]:
+            for op in self._ops:
+                if op[0] == "set":
+                    self._backing.set(op[1], op[2], ex=op[3])
+                elif op[0] == "sadd":
+                    self._backing.sadd(op[1], op[2])
+                elif op[0] == "hset":
+                    self._backing.hset(op[1], mapping=op[2])
+                elif op[0] == "expire":
+                    self._backing.expire(op[1], op[2])
+            count = len(self._ops)
+            self._ops.clear()
+            return [True] * count
+
+    class _AsyncFakePipe(_FakePipe):
+        async def execute(self) -> list[bool]:  # type: ignore[override]
+            return super().execute()
 
     class _FakeRedis:
         def ping(self) -> bool:
             return True
+
+        def pipeline(self) -> _FakePipe:
+            return _FakePipe(self)
+
+        def hset(self, key: str, mapping: dict[str, Any] | None = None) -> int:
+            hashes.setdefault(key, {}).update(dict(mapping or {}))
+            return len(mapping or {})
+
+        def hget(self, key: str, field: str) -> Any:
+            return hashes.get(key, {}).get(field)
+
+        def hgetall(self, key: str) -> dict[str, Any]:
+            return dict(hashes.get(key, {}))
+
+        def hmget(self, key: str, fields: list[str]) -> list[Any]:
+            bucket = hashes.get(key, {})
+            return [bucket.get(f) for f in fields]
+
+        def hkeys(self, key: str) -> list[str]:
+            return list(hashes.get(key, {}))
+
+        def hdel(self, key: str, *fields: str) -> int:
+            bucket = hashes.get(key, {})
+            return sum(1 for f in fields if bucket.pop(f, None) is not None)
 
         def set(self, key: str, value: Any, ex: int | None = None) -> bool:
             store[key] = value
@@ -225,6 +289,27 @@ async def test_redis_saver_restores_unchanged_channels_on_cold_replica(
     class _AsyncFakeRedis:
         def __init__(self, backing: _FakeRedis) -> None:
             self._backing = backing
+
+        def pipeline(self) -> _AsyncFakePipe:
+            return _AsyncFakePipe(self._backing)
+
+        async def hset(self, key: str, mapping: dict[str, Any] | None = None) -> int:
+            return self._backing.hset(key, mapping=mapping)
+
+        async def hget(self, key: str, field: str) -> Any:
+            return self._backing.hget(key, field)
+
+        async def hgetall(self, key: str) -> dict[str, Any]:
+            return self._backing.hgetall(key)
+
+        async def hmget(self, key: str, fields: list[str]) -> list[Any]:
+            return self._backing.hmget(key, fields)
+
+        async def hkeys(self, key: str) -> list[str]:
+            return self._backing.hkeys(key)
+
+        async def hdel(self, key: str, *fields: str) -> int:
+            return self._backing.hdel(key, *fields)
 
         async def set(self, key: str, value: Any, ex: int | None = None) -> bool:
             return self._backing.set(key, value, ex=ex)

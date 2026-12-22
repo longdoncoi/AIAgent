@@ -152,6 +152,8 @@ async def test_approvals_endpoint_passes_approver_sanitizes_output_and_returns_4
     fake_registry.owner = AsyncMock(return_value="owner-1")
     fake_registry.checkpoint_thread_id = AsyncMock(return_value="cp-thr-api-1")
     fake_registry.acquire_lease = AsyncMock(return_value="lease-token")
+    fake_registry.start_lease_heartbeat = AsyncMock(return_value=None)
+    fake_registry.stop_lease_heartbeat = AsyncMock(return_value=None)
     fake_registry.release_lease = AsyncMock()
     monkeypatch.setattr(
         "src.agentic.api.routes.approvals.get_thread_registry", lambda: fake_registry

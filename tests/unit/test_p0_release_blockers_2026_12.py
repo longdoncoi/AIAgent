@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from langchain_core.messages import AIMessageChunk, HumanMessage
@@ -259,6 +259,7 @@ async def test_purge_user_data_removes_pending_approvals(
         return []
 
     fake_registry.threads_for_owner = _threads_for_owner
+    fake_registry.forget_local = AsyncMock(return_value=None)
     monkeypatch.setattr("src.agentic.memory.data_lifecycle.get_thread_registry", lambda: fake_registry)
 
     fake_store = MagicMock()

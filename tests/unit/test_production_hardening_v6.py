@@ -99,6 +99,8 @@ def test_approval_response_reports_secondary_interrupt() -> None:
     mock_registry.scoped_thread_id.return_value = "scoped-thr"
     mock_registry.checkpoint_thread_id = AsyncMock(return_value="scoped-thr")
     mock_registry.acquire_lease = AsyncMock(return_value="lease-token")
+    mock_registry.start_lease_heartbeat = AsyncMock(return_value=None)
+    mock_registry.stop_lease_heartbeat = AsyncMock(return_value=None)
     mock_registry.release_lease = AsyncMock()
     mock_registry.settings = SimpleNamespace(environment="test")
 
@@ -298,7 +300,7 @@ async def test_cdc_delete_removes_source_and_invalidates_after_rebuild(tmp_path:
     mock_cache.invalidate_by_source.side_effect = lambda src: call_order.append("inv_src") or 1
     mock_cache.publish_invalidation.side_effect = lambda d, f: call_order.append("pub")
 
-    fake_settings = SimpleNamespace(project_root=tmp_path)
+    fake_settings = SimpleNamespace(project_root=tmp_path, data_dir=tmp_path / "data")
     with (
         patch("src.agentic.workflows.rag_workflow.get_settings", return_value=fake_settings),
         patch("src.agentic.cache.rag_cache.get_rag_cache", return_value=mock_cache),

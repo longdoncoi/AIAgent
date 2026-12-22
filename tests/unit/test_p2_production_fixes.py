@@ -148,7 +148,8 @@ async def test_inline_approval_keeps_pending_on_new_interrupt_and_uses_requester
     registry.owner = AsyncMock(return_value="requester-1")
     registry.checkpoint_thread_id = AsyncMock(return_value="cp-1")
     registry.acquire_lease = AsyncMock(return_value="lease-1")
-    registry.start_lease_heartbeat = MagicMock(return_value=None)
+    registry.start_lease_heartbeat = AsyncMock(return_value=None)
+    registry.stop_lease_heartbeat = AsyncMock(return_value=None)
     registry.release_lease = AsyncMock()
 
     queue = MagicMock()
@@ -166,6 +167,7 @@ async def test_inline_approval_keeps_pending_on_new_interrupt_and_uses_requester
             environment="development",
             rag_default_tenant_id="public",
             chat_queue_enabled=False,
+            graph_execution_timeout_seconds=30.0,
         ),
     )
 

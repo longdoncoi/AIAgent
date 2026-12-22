@@ -167,6 +167,7 @@ class _FakeRedis:
     def __init__(self) -> None:
         self.store: dict[str, Any] = {}
         self.lists: dict[str, list[Any]] = {}
+        self.zsets: dict[str, dict[str, float]] = {}
         self.published: list[tuple[str, str]] = []
 
     def ping(self) -> bool:
@@ -215,6 +216,32 @@ class _FakeRedis:
         for key in list(self.store):
             if match is None or fnmatch.fnmatch(str(key), match):
                 yield key
+
+    def zadd(self, key: str, mapping: dict[str, float]) -> int:
+        bucket = self.zsets.setdefault(key, {})
+        bucket.update({str(k): float(v) for k, v in mapping.items()})
+        return len(mapping)
+
+    def zremrangebyscore(self, key: str, min_score: float | str, max_score: float | str) -> int:
+        bucket = self.zsets.get(key)
+        if not bucket:
+            return 0
+        lo = float("-inf") if min_score == "-inf" else float(min_score)
+        hi = float("inf") if max_score == "+inf" else float(max_score)
+        to_remove = [m for m, s in bucket.items() if lo <= s <= hi]
+        for m in to_remove:
+            bucket.pop(m, None)
+        return len(to_remove)
+
+    def zrangebyscore(self, key: str, min_score: float | str, max_score: float | str) -> list[str]:
+        bucket = self.zsets.get(key, {})
+        lo = float("-inf") if min_score == "-inf" else float(min_score)
+        hi = float("inf") if max_score == "+inf" else float(max_score)
+        return [m for m, s in sorted(bucket.items(), key=lambda kv: kv[1]) if lo <= s <= hi]
+
+    def zrem(self, key: str, *members: str) -> int:
+        bucket = self.zsets.get(key, {})
+        return sum(1 for m in members if bucket.pop(str(m), None) is not None)
 
     def pipeline(self) -> _FakePipeline:
         return _FakePipeline(self)

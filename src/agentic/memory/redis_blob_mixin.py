@@ -476,3 +476,55 @@ class RedisBlobMixin:
             if isinstance(writes_map, dict):
                 writes_map[(thread_id, checkpoint_ns, checkpoint_id)] = data
         return True
+
+    def _checkpoint_channel_versions(
+        self, storage_entry: object
+    ) -> set[tuple[str, str | int | float]]:
+        if not isinstance(storage_entry, (tuple, list)) or not storage_entry:
+            return set()
+        try:
+            checkpoint = self.serde.loads_typed(storage_entry[0])
+        except (TypeError, ValueError, KeyError, RuntimeError):
+            return set()
+        if not isinstance(checkpoint, dict):
+            return set()
+        versions = checkpoint.get("channel_versions")
+        if not isinstance(versions, dict):
+            return set()
+        return {(str(channel), version) for channel, version in versions.items()}
+
+    def _retained_channel_versions(
+        self,
+        thread_id: str,
+        checkpoint_ns: str,
+        latest_versions: Mapping[str, str | int | float],
+    ) -> set[tuple[str, str | int | float]]:
+        """Union of channel versions referenced by retained local checkpoints and the latest write."""
+        active: set[tuple[str, str | int | float]] = {
+            (str(channel), version) for channel, version in latest_versions.items()
+        }
+        with self._mirror_lock:
+            checkpoints = self.storage.get(thread_id, {}).get(checkpoint_ns, {})
+            for entry in checkpoints.values():
+                active.update(self._checkpoint_channel_versions(entry))
+        return active
+
+    def _prune_local_blobs_locked(
+        self,
+        thread_id: str,
+        checkpoint_ns: str,
+        checkpoints: Mapping[str, object],
+    ) -> None:
+        """Drop local blobs no longer referenced by any retained checkpoint."""
+        active: set[tuple[str, str | int | float]] = set()
+        for entry in checkpoints.values():
+            active.update(self._checkpoint_channel_versions(entry))
+        stale_keys = [
+            key
+            for key in self.blobs
+            if key[0] == thread_id
+            and key[1] == checkpoint_ns
+            and (str(key[2]), key[3]) not in active
+        ]
+        for key in stale_keys:
+            del self.blobs[key]

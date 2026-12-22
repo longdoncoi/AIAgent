@@ -818,51 +818,30 @@ class Settings(BaseSettings):
                 )
         return self
 
+    def _view(self, *fields: str) -> dict[str, object]:
+        return {name: getattr(self, name) for name in fields}
+
     @property
-    def auth_config(self) -> dict[str, Any]:
+    def auth_config(self) -> dict[str, object]:
         """Grouped authentication & JWT settings view."""
-        return {
-            "require_authentication": self.require_authentication,
-            "jwt_algorithm": self.jwt_algorithm,
-            "jwt_allowed_algorithms": self.jwt_allowed_algorithms,
-            "jwt_jwks_url": self.jwt_jwks_url,
-            "jwt_revocation_check": self.jwt_revocation_check,
-        }
+        return self._view("require_authentication", "jwt_algorithm", "jwt_allowed_algorithms", "jwt_jwks_url", "jwt_revocation_check")
 
     @property
-    def rag_config(self) -> dict[str, Any]:
+    def rag_config(self) -> dict[str, object]:
         """Grouped RAG & vector store settings view."""
-        return {
-            "enable_qdrant": self.enable_qdrant,
-            "qdrant_host": self.qdrant_host,
-            "qdrant_port": self.qdrant_port,
-            "qdrant_collection": self.qdrant_collection_name,
-            "enable_knowledge_graph": self.enable_knowledge_graph,
-            "rag_kg_persist_backend": self.rag_kg_persist_backend,
-        }
+        cfg = self._view("enable_qdrant", "qdrant_host", "qdrant_port", "enable_knowledge_graph", "rag_kg_persist_backend")
+        cfg["qdrant_collection"] = self.qdrant_collection_name
+        return cfg
 
     @property
-    def queue_config(self) -> dict[str, Any]:
+    def queue_config(self) -> dict[str, object]:
         """Grouped chat execution queue & worker pool settings view."""
-        return {
-            "chat_queue_enabled": self.chat_queue_enabled,
-            "chat_queue_backend": self.chat_queue_backend,
-            "chat_max_concurrent_executions": self.chat_max_concurrent_executions,
-            "chat_max_queue_depth": self.chat_max_queue_depth,
-            "chat_async_worker_concurrency": self.chat_async_worker_concurrency,
-        }
+        return self._view("chat_queue_enabled", "chat_queue_backend", "chat_max_concurrent_executions", "chat_max_queue_depth", "chat_async_worker_concurrency")
 
     @property
-    def security_config(self) -> dict[str, Any]:
+    def security_config(self) -> dict[str, object]:
         """Grouped guardrails, sandbox, and HITL settings view."""
-        return {
-            "enable_guardrails": self.enable_guardrails,
-            "pii_redaction_enabled": self.pii_redaction_enabled,
-            "enable_docker_sandbox": self.enable_docker_sandbox,
-            "require_tool_call_approval": self.require_tool_call_approval,
-        }
-
-
+        return self._view("enable_guardrails", "pii_redaction_enabled", "enable_docker_sandbox", "require_tool_call_approval")
 
 
 def is_strict_env(settings: object) -> bool:

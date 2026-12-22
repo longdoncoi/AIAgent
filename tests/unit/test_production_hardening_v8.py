@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -82,6 +83,7 @@ class _SharedFakeRedis:
     def __init__(self) -> None:
         self.kv: dict[str, bytes] = {}
         self.sets: dict[str, set[str]] = {}
+        self.hashes: dict[str, dict[str, bytes]] = {}
         self.ttls: dict[str, int] = {}
         self.keys_called = False
         self.scan_patterns: list[str] = []
@@ -135,6 +137,31 @@ class _SharedFakeRedis:
                 removed += 1
         return removed
 
+    def hset(self, key: str, mapping: dict[str, Any] | None = None) -> int:
+        bucket = self.hashes.setdefault(key, {})
+        for field, val in (mapping or {}).items():
+            f_key = field.decode("utf-8") if isinstance(field, bytes) else str(field)
+            bucket[f_key] = val if isinstance(val, bytes) else str(val).encode("utf-8")
+        return len(mapping or {})
+
+    def hget(self, key: str, field: str) -> bytes | None:
+        return self.hashes.get(key, {}).get(field)
+
+    def hgetall(self, key: str) -> dict[bytes, bytes]:
+        return {k.encode("utf-8"): v for k, v in self.hashes.get(key, {}).items()}
+
+    def hkeys(self, key: str) -> list[bytes]:
+        return [k.encode("utf-8") for k in self.hashes.get(key, {})]
+
+    def hdel(self, key: str, *fields: str) -> int:
+        bucket = self.hashes.get(key, {})
+        removed = 0
+        for field in fields:
+            f_key = field.decode("utf-8") if isinstance(field, bytes) else str(field)
+            if bucket.pop(f_key, None) is not None:
+                removed += 1
+        return removed
+
     def expire(self, key: str, ttl: int) -> bool:
         self.ttls[key] = ttl
         return True
@@ -159,6 +186,10 @@ class _SharedFakePipeline:
         self._ops.append(("sadd", key, member))
         return self
 
+    def hset(self, key: str, mapping: dict[str, Any] | None = None) -> _SharedFakePipeline:
+        self._ops.append(("hset", key, dict(mapping or {})))
+        return self
+
     def expire(self, key: str, ttl: int) -> _SharedFakePipeline:
         self._ops.append(("expire", key, ttl))
         return self
@@ -175,6 +206,10 @@ class _SharedFakePipeline:
             elif op[0] == "sadd":
                 _, key, member = op
                 self._store.sets.setdefault(key, set()).add(str(member))
+                results.append(True)
+            elif op[0] == "hset":
+                _, key, mapping = op
+                self._store.hset(key, mapping=mapping)
                 results.append(True)
             elif op[0] == "expire":
                 _, key, ttl = op
@@ -204,6 +239,21 @@ class _SharedFakeAsyncRedis:
 
     async def expire(self, key: str, ttl: int) -> bool:
         return self._store.expire(key, ttl)
+
+    async def hset(self, key: str, mapping: dict[str, Any] | None = None) -> int:
+        return self._store.hset(key, mapping=mapping)
+
+    async def hget(self, key: str, field: str) -> bytes | None:
+        return self._store.hget(key, field)
+
+    async def hgetall(self, key: str) -> dict[bytes, bytes]:
+        return self._store.hgetall(key)
+
+    async def hkeys(self, key: str) -> list[bytes]:
+        return self._store.hkeys(key)
+
+    async def hdel(self, key: str, *fields: str) -> int:
+        return self._store.hdel(key, *fields)
 
     async def smembers(self, key: str) -> set[bytes]:
         return self._store.smembers(key)

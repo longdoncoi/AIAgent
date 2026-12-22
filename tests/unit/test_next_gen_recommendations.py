@@ -281,7 +281,7 @@ async def test_cdc_delta_ingestion_selective_cache_invalidation(tmp_path: Path) 
         "content": "# Updated Knowledge Content\nNew policy guidelines.",
     }
 
-    fake_settings = SimpleNamespace(project_root=tmp_path)
+    fake_settings = SimpleNamespace(project_root=tmp_path, data_dir=tmp_path / "data")
     with patch("src.agentic.workflows.rag_workflow.get_settings", return_value=fake_settings):
         res = await ingest_delta_document_activity(event_data)
     assert res["status"] == "completed"

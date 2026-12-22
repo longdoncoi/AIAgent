@@ -656,6 +656,8 @@ async def test_approvals_resume_success_and_error():
     fake_registry.owner = AsyncMock(return_value="u1")
     fake_registry.checkpoint_thread_id = AsyncMock(return_value="t1")
     fake_registry.acquire_lease = AsyncMock(return_value="lease-token")
+    fake_registry.start_lease_heartbeat = AsyncMock(return_value=None)
+    fake_registry.stop_lease_heartbeat = AsyncMock(return_value=None)
     fake_registry.release_lease = AsyncMock()
     fake_queue = MagicMock()
     fake_queue.uses_distributed_backend.return_value = False

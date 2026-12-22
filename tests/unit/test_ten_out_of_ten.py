@@ -259,7 +259,7 @@ async def test_realtime_knowledge_cdc_activity(tmp_path: Path) -> None:
         "metadata": {"version": "v2.1", "author": "security_team"},
     }
 
-    fake_settings = SimpleNamespace(project_root=tmp_path)
+    fake_settings = SimpleNamespace(project_root=tmp_path, data_dir=tmp_path / "data")
     with patch("src.agentic.workflows.rag_workflow.get_settings", return_value=fake_settings):
         res = await ingest_delta_document_activity(event)
     assert res["status"] == "completed"

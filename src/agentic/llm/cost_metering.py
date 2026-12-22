@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+from collections.abc import Mapping
 from typing import Any
 
 import yaml
@@ -160,3 +161,36 @@ def _extract_provider_cost(response: LLMResult) -> float | None:
                 if cost is not None:
                     return cost
     return None
+
+
+def _freeze_cache_key(value: object) -> object:
+    """Convert nested request/header data into a stable, hashable cache-key value."""
+    if isinstance(value, Mapping):
+        return tuple(
+            sorted((str(key), _freeze_cache_key(item)) for key, item in value.items())
+        )
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_cache_key(item) for item in value)
+    if isinstance(value, (set, frozenset)):
+        return tuple(sorted((_freeze_cache_key(item) for item in value), key=repr))
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    return (type(value).__name__, repr(value))
+
+
+def _extra_body_cache_identity(extra_body: dict[str, object]) -> dict[str, object]:
+    """Exclude live per-request protected metadata from the client cache key."""
+    body = dict(extra_body)
+    metadata = body.get("metadata")
+    if not isinstance(metadata, dict):
+        return body
+    meta = dict(metadata)
+    spend = meta.get("spend_logs_metadata")
+    if isinstance(spend, dict):
+        meta["spend_logs_metadata"] = {
+            key: item
+            for key, item in spend.items()
+            if key not in {"client_id", "department", "environment", "agent"}
+        }
+    body["metadata"] = meta
+    return body

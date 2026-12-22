@@ -30,6 +30,9 @@ from src.agentic.rag.ingest_persist import (
     delete_point_ids as _delete_point_ids,
 )
 from src.agentic.rag.ingest_persist import (
+    delete_source_by_payload_filter as _delete_source_by_payload_filter,
+)
+from src.agentic.rag.ingest_persist import (
     persist_ingest_index,
 )
 from src.agentic.rag.ingest_persist import (
@@ -395,47 +398,7 @@ def _record_pending_delete_ids(manifest: dict[str, Any], failed_ids: list[str]) 
     manifest["pending_delete_ids"] = merged
 
 
-def _delete_source_by_payload_filter(
-    vector_store: Any | None, *, tenant_id: str, file_path: str
-) -> None:
-    """Delete by authoritative Qdrant payload when a pod has no local manifest."""
-    if vector_store is None or not tenant_id or not file_path:
-        return
-    try:
-        from qdrant_client.http import models
 
-        client = getattr(vector_store, "_client", None)
-        collection = getattr(vector_store, "_collection_name", None)
-        if client is None or not collection:
-            return
-        path_condition = models.FieldCondition(
-            key="file_path", match=models.MatchValue(value=file_path)
-        )
-        # A basename alias is only safe when the caller itself requested a bare
-        # filename. Expanding a full path to its basename would delete every
-        # same-named file in other directories of the same tenant.
-        should: list[models.Condition] = [path_condition]
-        if Path(file_path).name == file_path:
-            should.append(
-                models.FieldCondition(
-                    key="file_name", match=models.MatchValue(value=file_path)
-                )
-            )
-        payload_filter = models.Filter(
-            must=[
-                models.FieldCondition(
-                    key="tenant_id", match=models.MatchValue(value=tenant_id)
-                ),
-            ],
-            should=should,
-        )
-        client.delete(
-            collection_name=collection,
-            points_selector=models.FilterSelector(filter=payload_filter),
-            wait=True,
-        )
-    except Exception as exc:
-        logger.warning("Could not delete Qdrant points by tenant/source filter: %s", exc)
 
 
 def delete_source(
