@@ -154,6 +154,65 @@ def test_kg_neo4j_persists_acl_properties_and_reads_user_roles_filter(
     assert query_params["tenant_id"] == "t1"
 
 
+def test_kg_filters_are_normalized_and_consistent_across_backends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kg = _kg(tmp_path, monkeypatch)
+    kg.add_triples_batch(
+        [
+            EntityRelationTriple(
+                "ProjectX",
+                "requires",
+                "Budget",
+                {
+                    "tenant_id": "T1",
+                    "acl": ["user:alice"],
+                    "department": "Finance",
+                    "allowed_roles": ["analyst"],
+                    "source": "policy.md",
+                },
+            )
+        ]
+    )
+    node_attrs = kg.graph.nodes["T1::ProjectX"]
+    assert node_attrs["department"] == "finance"
+    assert node_attrs["allowed_roles"] == ["analyst"]
+    assert node_attrs["acl"] == ["user:alice"]
+
+    scope = {
+        "tenant_id": "t1",
+        "roles": ("analyst",),
+        "department": "FINANCE",
+        "acl_principals": ("user:alice",),
+    }
+    results = kg.query_graph("ProjectX", top_k=5, filters=scope)
+    assert [result.node.metadata.get("entity") for result in results] == ["ProjectX"]
+    assert results[0].node.metadata["department"] == "finance"
+
+    # user_roles wins over legacy roles; mismatches fail closed.
+    assert kg.query_graph("ProjectX", filters={**scope, "user_roles": ["guest"]}) == []
+    assert kg.query_graph("ProjectX", filters={**scope, "department": "engineering"}) == []
+    assert kg.query_graph(
+        "ProjectX", filters={**scope, "acl_principals": ("user:bob",)}
+    ) == []
+
+    # Partial filters apply the same optional-key semantics as Neo4j Cypher.
+    assert len(kg.query_graph("ProjectX", filters={"tenant_id": "T1"})) == 1
+    assert kg.query_graph("ProjectX", filters={"tenant_id": "other"}) == []
+
+    fake_session = MagicMock()
+    fake_session.run.return_value = []
+    fake_driver = MagicMock()
+    fake_driver.session.return_value.__enter__.return_value = fake_session
+    kg._neo4j_driver = fake_driver
+    kg._query_neo4j(["projectx"], 5, scope)
+    params = fake_session.run.call_args.kwargs
+    assert params["tenant_id"] == "t1"
+    assert params["roles"] == ["analyst"]
+    assert params["department"] == "finance"
+    assert params["acl_principals"] == ["user:alice"]
+
+
 @pytest.mark.asyncio
 async def test_subagent_build_safe_message_applies_tenant_pii_opt_out(
     monkeypatch: pytest.MonkeyPatch,

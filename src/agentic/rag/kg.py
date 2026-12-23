@@ -5,6 +5,7 @@ import json
 import logging
 import re
 import threading
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -33,7 +34,7 @@ class EntityRelationTriple:
         return f"{self.subject} --[{self.predicate}]--> {self.object_}"
 
 
-def _security_node_props(security: dict[str, Any]) -> dict[str, Any]:
+def _security_node_props(security: Mapping[str, object]) -> dict[str, object]:
     """Extract normalized ACL properties persisted on Neo4j Entity nodes."""
     raw_acl = security.get("acl")
     if isinstance(raw_acl, (list, tuple, set)):
@@ -62,6 +63,50 @@ def _security_node_props(security: dict[str, Any]) -> dict[str, Any]:
         "department": department,
         "allowed_roles": allowed_roles,
     }
+
+
+def _normalized_security(security: Mapping[str, object]) -> dict[str, object]:
+    """Return security metadata normalized identically for both KG backends."""
+    normalized = dict(security)
+    props = _security_node_props(security)
+    for key in ("acl", "department", "allowed_roles"):
+        if key in security and props[key] is not None:
+            normalized[key] = props[key]
+    return normalized
+
+
+def _filter_roles(filters: Mapping[str, object] | None) -> list[str]:
+    """Read ``user_roles`` with legacy ``roles`` fallback, matching Cypher params."""
+    if not filters:
+        return []
+    role_source = filters.get("user_roles")
+    if role_source is None:
+        role_source = filters.get("roles")
+    if isinstance(role_source, (str, bytes)):
+        role_source = [role_source]
+    if not isinstance(role_source, (list, tuple, set, frozenset)):
+        return []
+    return [str(role).strip() for role in role_source if str(role).strip()]
+
+
+def _filter_department(filters: Mapping[str, object] | None) -> str | None:
+    """Normalize the department filter so Neo4j/NetworkX compare lowercase values."""
+    if not filters:
+        return None
+    value = str(filters.get("department") or "").strip().lower()
+    return value or None
+
+
+def _filter_acl_principals(filters: Mapping[str, object] | None) -> list[str]:
+    """Read ACL principals as a list so both backends evaluate the same values."""
+    if not filters:
+        return []
+    source = filters.get("acl_principals") or ()
+    if isinstance(source, (str, bytes)):
+        source = [source]
+    if not isinstance(source, (list, tuple, set, frozenset)):
+        return []
+    return [str(principal) for principal in source if str(principal).strip()]
 
 
 class KnowledgeGraphStore:
@@ -313,7 +358,7 @@ class KnowledgeGraphStore:
         if not sub or not obj:
             return
 
-        security = dict(metadata or {})
+        security = _normalized_security(dict(metadata or {}))
         tenant_id = str(security.get("tenant_id") or "")
         sub_key = f"{tenant_id}::{sub}" if tenant_id else sub
         obj_key = f"{tenant_id}::{obj}" if tenant_id else obj
@@ -384,7 +429,7 @@ class KnowledgeGraphStore:
                 pred = t.predicate.strip().lower()
                 if not sub or not obj:
                     continue
-                security = dict(t.metadata)
+                security = _normalized_security(dict(t.metadata))
                 tenant_id = str(security.get("tenant_id") or "")
                 sub_key = f"{tenant_id}::{sub}" if tenant_id else sub
                 obj_key = f"{tenant_id}::{obj}" if tenant_id else obj
@@ -517,25 +562,42 @@ class KnowledgeGraphStore:
 
     @staticmethod
     def _permitted(attrs: dict[str, Any], filters: dict[str, Any]) -> bool:
+        """Mirror the Neo4j Cypher predicate for identical filter semantics.
+
+        Authorization scope is assembled fail-closed by ``rag/tools.py``. Each
+        key present in ``filters`` is applied with the same normalization on
+        both backends: tenant/department are case-insensitive, ``user_roles``
+        falls back to legacy ``roles``, and ``*`` grants role/department access.
+        """
         if not filters:
             return True
-        if str(attrs.get("tenant_id") or "") != str(filters.get("tenant_id") or ""):
-            return False
-        allowed_roles = attrs.get("allowed_roles")
-        roles = filters.get("user_roles") or []
-        if not isinstance(allowed_roles, (list, tuple, set)) or (
-            "*" not in allowed_roles
-            and not set(map(str, roles)).intersection(map(str, allowed_roles))
+        tenant_filter = str(filters.get("tenant_id") or "").strip().lower()
+        if (
+            tenant_filter
+            and str(attrs.get("tenant_id") or "").strip().lower() != tenant_filter
         ):
             return False
-        department = str(attrs.get("department") or "")
-        if department not in {"*", str(filters.get("department") or "")}:
-            return False
-        acl = attrs.get("acl")
-        principals = filters.get("acl_principals") or []
-        return isinstance(acl, (list, tuple, set)) and bool(
-            set(map(str, acl)).intersection(map(str, principals))
-        )
+        roles = _filter_roles(filters)
+        if roles:
+            allowed_roles = attrs.get("allowed_roles")
+            if not isinstance(allowed_roles, (list, tuple, set)):
+                return False
+            allowed = {str(role) for role in allowed_roles}
+            if "*" not in allowed and not set(roles).intersection(allowed):
+                return False
+        department_filter = _filter_department(filters)
+        if department_filter is not None:
+            department = str(attrs.get("department") or "").strip().lower()
+            if department not in {"*", department_filter}:
+                return False
+        principals = _filter_acl_principals(filters)
+        if principals:
+            acl = attrs.get("acl")
+            if not isinstance(acl, (list, tuple, set)):
+                return False
+            if not set(principals).intersection(map(str, acl)):
+                return False
+        return True
 
     def _trigram_index(self) -> dict[str, set[str]]:
         """Return the lazily built trigram -> node-id posting list."""
@@ -594,24 +656,9 @@ class KnowledgeGraphStore:
             if filters
             else None
         )
-        roles_filter: list[str] = []
-        if filters:
-            role_source = filters.get("user_roles")
-            if role_source is None:
-                role_source = filters.get("roles")
-            if isinstance(role_source, (str, bytes)):
-                role_source = [role_source]
-            roles_filter = [
-                str(r).strip() for r in (role_source or ()) if str(r).strip()
-            ]
-        department_filter = (
-            str(filters.get("department") or "").strip() or None
-            if filters
-            else None
-        )
-        acl_filter = [
-            str(p) for p in (filters.get("acl_principals") or ()) if str(p).strip()
-        ] if filters else []
+        roles_filter = _filter_roles(filters)
+        department_filter = _filter_department(filters)
+        acl_filter = _filter_acl_principals(filters)
         try:
             with self._neo4j_driver.session() as session:
                 records = session.run(
