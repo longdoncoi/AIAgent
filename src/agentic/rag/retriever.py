@@ -45,15 +45,12 @@ logger = logging.getLogger(__name__)
 def _qdrant_point_node_id(point: Any, payload: Mapping[str, Any]) -> str | None:
     """Recover the original LlamaIndex node ID from a Qdrant scroll point."""
     raw_content = payload.get("_node_content")
-    if isinstance(raw_content, Mapping):
-        content: Any = raw_content
-    elif isinstance(raw_content, str) and raw_content:
+    content: Any = raw_content
+    if isinstance(raw_content, str) and raw_content:
         try:
             content = json.loads(raw_content)
         except (TypeError, ValueError):
             content = None
-    else:
-        content = None
     if isinstance(content, Mapping):
         node_id = content.get("id_") or content.get("id")
         if node_id:

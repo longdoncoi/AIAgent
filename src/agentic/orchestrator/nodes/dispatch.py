@@ -247,14 +247,9 @@ async def dispatch_node(state: AgentState) -> dict[str, Any]:
                         deadline_value = temporal_metadata.get("deadline_at")
                         if not isinstance(deadline_value, (int, float)):
                             raise ValueError("missing numeric Temporal deadline")
-                        temporal_deadline = max(
-                            1,
-                            int(deadline_value - time.time()),
-                        )
+                        temporal_deadline = max(1, int(deadline_value - time.time()))
                     except (TypeError, ValueError):
-                        temporal_deadline = max(
-                            1, int(step_timeout)
-                        )
+                        temporal_deadline = max(1, int(step_timeout))
                     wf_id = (
                         f"agent-step-{state.thread_id or 'anon'}-{step.id}-"
                         f"r{state.reflection_count}-{uuid.uuid4().hex[:8]}"

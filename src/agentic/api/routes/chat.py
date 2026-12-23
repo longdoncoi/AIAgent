@@ -16,6 +16,7 @@ from sse_starlette.sse import EventSourceResponse
 from starlette.background import BackgroundTask
 
 from src.agentic.api.chat_runner import (
+    _finalize_stream_output,
     build_chat_response,
     build_crisis_response,
     build_crisis_sse_events,
@@ -524,88 +525,6 @@ async def chat_stream_endpoint(
         ),
         background=BackgroundTask(_release_lease_background),
     )
-
-
-async def _finalize_stream_output(
-    *,
-    chain_name: str,
-    output: dict[str, object],
-    guardrails: GuardrailManager,
-    stream_guard: StreamingOutputGuard,
-    buffered_rag_tokens: list[tuple[str, str]],
-    saw_rag_step: bool,
-    first_token_emitted: bool,
-    stream_start_time: float,
-    active_trace_id: str,
-    active_span_id: str,
-    thread_id: str,
-    streamed_subagent_tokens: bool = False,
-) -> tuple[list[dict[str, object]], bool]:
-    """Validate and turn a graph finalize event into SSE events."""
-    emitted: list[dict[str, object]] = []
-
-    def emit_token(token: str, node: str) -> None:
-        nonlocal first_token_emitted
-        if not first_token_emitted:
-            first_token_emitted = True
-            TTFT_DURATION.labels(endpoint="chat_stream").observe(
-                time.perf_counter() - stream_start_time
-            )
-        emitted.append(
-            {
-                "event": "token",
-                "data": json.dumps(
-                    {
-                        "token": token,
-                        "node": node,
-                        "trace_id": active_trace_id,
-                        "span_id": active_span_id,
-                    }
-                ),
-            }
-        )
-
-    flushed = stream_guard.flush()
-    final_ans = output.get("final_answer")
-    sanitized_final = (
-        await asyncio.to_thread(guardrails.sanitize_output, str(final_ans))
-        if final_ans
-        else None
-    )
-    if chain_name == "fast_finalize" and sanitized_final:
-        if streamed_subagent_tokens:
-            if flushed:
-                emit_token(flushed, "fast_finalize")
-        else:
-            emit_token(sanitized_final, "fast_finalize")
-    elif saw_rag_step and sanitized_final and sanitized_final.startswith("**Manual Review Required**"):
-        buffered_rag_tokens.clear()
-        emit_token(sanitized_final, "finalize")
-    else:
-        for token, node in buffered_rag_tokens:
-            emit_token(token, node)
-        buffered_rag_tokens.clear()
-        if flushed:
-            emit_token(flushed, "llm")
-    if sanitized_final:
-        emitted.append(
-            {
-                "event": "final",
-                "data": json.dumps(
-                    {
-                        "final_answer": sanitized_final,
-                        "thread_id": thread_id,
-                        "trace_id": active_trace_id,
-                        "span_id": active_span_id,
-                        "metadata": {
-                            "ai_generated": True,
-                            "disclaimer": "AI-generated response. Verify critical decisions and cited sources.",
-                        },
-                    }
-                ),
-            }
-        )
-    return emitted, first_token_emitted
 
 
 _STREAM_LEASE_LOST_ERROR = "Thread ownership was lost during execution; the result was discarded."
