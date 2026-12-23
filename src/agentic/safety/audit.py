@@ -10,7 +10,7 @@ import sqlite3
 import threading
 import uuid
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -104,20 +104,33 @@ def _postgres_conn(settings: Settings, *, connect_timeout: int = 3) -> Iterator[
     """Borrow the registered pool, falling back to a bounded direct connection."""
     import psycopg
 
-    try:
-        from src.agentic.core.providers import get_registered_postgres_pool
+    with ExitStack() as stack:
+        conn: Any | None = None
+        try:
+            from src.agentic.core.providers import get_registered_postgres_pool
 
-        pool = get_registered_postgres_pool()
-        if pool is not None:
-            with pool.connection() as conn:
-                yield conn
+            pool = get_registered_postgres_pool()
+            if pool is not None:
+                conn = stack.enter_context(pool.connection())
+        except Exception:
+            logger.debug(
+                "Registered Postgres pool unavailable; using direct connection",
+                exc_info=True,
+            )
+            conn = None
+        if conn is not None:
+            # Keep the yield outside the acquisition try/except: exceptions
+            # raised by the caller's body must propagate instead of being
+            # caught and followed by a second yield (which contextlib masks
+            # with "generator didn't stop after throw()").
+            yield conn
             return
-    except Exception:
-        logger.debug("Registered Postgres pool unavailable; using direct connection", exc_info=True)
-    with psycopg.connect(
-        settings.postgres_uri, prepare_threshold=None, connect_timeout=connect_timeout
-    ) as conn:
-        yield conn
+        with psycopg.connect(
+            settings.postgres_uri,
+            prepare_threshold=None,
+            connect_timeout=connect_timeout,
+        ) as direct_conn:
+            yield direct_conn
 
 
 def _write_postgres_audit(

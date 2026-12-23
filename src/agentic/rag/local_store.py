@@ -67,7 +67,10 @@ def local_vector_store(storage_context: StorageContext) -> Any | None:
 
 
 def atomic_persist_storage_context(
-    storage_context: StorageContext, persist_dir: Path
+    storage_context: StorageContext,
+    persist_dir: Path,
+    *,
+    prune_stale_docstore: bool = True,
 ) -> None:
     """Persist LlamaIndex docstore/index files atomically as a complete directory."""
     persist_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -108,7 +111,12 @@ def atomic_persist_storage_context(
         raise
     else:
         shutil.rmtree(backup_dir, ignore_errors=True)
-    sync_docstore_to_redis(storage_context, persist_dir, get_settings())
+    sync_docstore_to_redis(
+        storage_context,
+        persist_dir,
+        get_settings(),
+        prune_stale=prune_stale_docstore,
+    )
 
 
 def prune_index_struct(index_struct: object, stale_ids: list[str]) -> bool:

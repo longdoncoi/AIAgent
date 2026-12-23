@@ -68,7 +68,9 @@ async def chat_async_submit_endpoint(
     try:
         clean_query = await guardrails.asanitize_input(req.query, tenant_id=tenant_id)
         safe_metadata = await asyncio.to_thread(
-            guardrails.sanitize_context, cast(dict[str, object], req.metadata)
+            guardrails.sanitize_context,
+            cast(dict[str, object], req.metadata),
+            tenant_id=tenant_id,
         )
     except GuardrailUnavailable as gu:
         logger.error("Guardrail infrastructure unavailable: %s", gu)

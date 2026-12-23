@@ -1,5 +1,6 @@
 """Hybrid Retriever combining BM25, dense embeddings, and auto-merging."""
 import asyncio
+import json
 import logging
 import re
 import threading
@@ -39,6 +40,26 @@ from src.agentic.rag.metrics import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _qdrant_point_node_id(point: Any, payload: Mapping[str, Any]) -> str | None:
+    """Recover the original LlamaIndex node ID from a Qdrant scroll point."""
+    raw_content = payload.get("_node_content")
+    if isinstance(raw_content, Mapping):
+        content: Any = raw_content
+    elif isinstance(raw_content, str) and raw_content:
+        try:
+            content = json.loads(raw_content)
+        except (TypeError, ValueError):
+            content = None
+    else:
+        content = None
+    if isinstance(content, Mapping):
+        node_id = content.get("id_") or content.get("id")
+        if node_id:
+            return str(node_id)
+    point_id = getattr(point, "id", None)
+    return str(point_id) if point_id not in (None, "") else None
 
 
 class RetrievalResult(list[NodeWithScore]):
@@ -263,7 +284,14 @@ class HybridRetriever:
                             payload = dict(getattr(pt, "payload", None) or {})
                             text = str(payload.pop("text", "") or "")
                             if text:
-                                nodes.append(TextNode(text=text, metadata=payload))
+                                node_id = _qdrant_point_node_id(pt, payload)
+                                node_kwargs: dict[str, Any] = {
+                                    "text": text,
+                                    "metadata": payload,
+                                }
+                                if node_id:
+                                    node_kwargs["id_"] = node_id
+                                nodes.append(TextNode(**node_kwargs))
                                 if len(nodes) >= max_nodes:
                                     truncated = next_offset is not None
                                     break
@@ -298,7 +326,16 @@ class HybridRetriever:
                             if doc_tenant not in {norm_tenant, "public", ""}:
                                 continue
                         if item.get("text"):
-                            nodes.append(TextNode(text=str(item["text"]), metadata=meta))
+                            node_kwargs = {
+                                "text": str(item["text"]),
+                                "metadata": meta,
+                            }
+                            node_id = str(
+                                item.get("node_id") or item.get("id") or ""
+                            ).strip()
+                            if node_id:
+                                node_kwargs["id_"] = node_id
+                            nodes.append(TextNode(**node_kwargs))
                 except Exception as exc:
                     logger.debug("Redis shared docstore fallback failed: %s", exc)
             if not nodes and not has_docstore_entries:

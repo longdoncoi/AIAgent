@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
+from langgraph.errors import GraphInterrupt
 from opentelemetry import trace
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
@@ -106,10 +107,20 @@ def traced_operation(span_name: str) -> Callable[..., Any]:
         @functools.wraps(func)
         async def wrapper(*args: Any, **kwargs: Any) -> Any:
             tracer = get_tracer()
-            with tracer.start_as_current_span(span_name) as span:
+            # Handle exception recording explicitly so expected control-flow
+            # signals (LangGraph's GraphInterrupt for HITL pauses) do not turn
+            # a successful pause into an ERROR span.
+            with tracer.start_as_current_span(
+                span_name,
+                record_exception=False,
+                set_status_on_exception=False,
+            ) as span:
                 span.set_attribute("function.name", func.__name__)
                 try:
                     return await func(*args, **kwargs)
+                except GraphInterrupt:
+                    span.set_attribute("graph.interrupt", True)
+                    raise
                 except Exception as exc:
                     span.record_exception(exc)
                     span.set_status(trace.StatusCode.ERROR, str(exc))

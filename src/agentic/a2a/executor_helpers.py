@@ -181,14 +181,25 @@ def build_execution_context(
 async def build_safe_message(request: A2ATaskRequest) -> HumanMessage:
     """Sanitize and bound every untrusted field before it enters the prompt."""
     guardrails = get_guardrails()
+    metadata = getattr(request, "metadata", None)
+    raw_tenant = metadata.get("tenant_id") if isinstance(metadata, Mapping) else None
+    tenant_id = str(raw_tenant).strip() if raw_tenant else None
     bounded_instruction = _truncate_section(
         request.payload.instruction, _MAX_SAFE_MESSAGE_INSTRUCTION_CHARS
     )
-    parts = [await asyncio.to_thread(guardrails.sanitize_input, bounded_instruction)]
+    parts = [
+        await asyncio.to_thread(
+            guardrails.sanitize_input,
+            bounded_instruction,
+            tenant_id=tenant_id,
+        )
+    ]
     if request.payload.context:
         raw_context = dict(request.payload.context)
         prior_steps = raw_context.pop("prior_steps", None)
-        safe_context = await asyncio.to_thread(guardrails.sanitize_context, raw_context)
+        safe_context = await asyncio.to_thread(
+            guardrails.sanitize_context, raw_context, tenant_id=tenant_id
+        )
         if safe_context:
             serialized_context = _truncate_section(
                 json.dumps(safe_context, ensure_ascii=False, default=str),

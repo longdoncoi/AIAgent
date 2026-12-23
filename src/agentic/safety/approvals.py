@@ -56,6 +56,10 @@ class ApprovalGrantPayload(BaseModel):
     exp: int
     nonce: str
     purpose: Literal["step", "call"] = "step"
+    # Nonce of the parent step grant.  The call execution replay key binds
+    # this so two independently issued step grants (different users, threads
+    # or turns) can never collide on the same tenant/step/fingerprint/args.
+    root_nonce: str | None = None
     args_digest: str | None = None
     approved_args_digests: list[str] | None = None
     # Digest of the exact HITL-approved tool call.  This is distinct from the
@@ -217,13 +221,18 @@ def _call_execution_nonce(
     The signed call grant nonce is unique per token, but a compromised agent
     could otherwise mint multiple attenuations from the same valid step grant.
     This second deterministic key makes ``(step, fingerprint, args_digest)``
-    one-shot across all such attenuations and replicas.
+    one-shot across all such attenuations and replicas.  It also binds the
+    parent step-grant nonce so independent HITL approvals for the same
+    tenant/step/fingerprint/args (different users, threads or turns) do not
+    consume each other's replay slot.
     """
     raw = "\0".join(
         (
             payload.tenant_id or "",
+            payload.owner_id,
             payload.step_id,
             payload.fingerprint,
+            payload.root_nonce or payload.nonce,
             tool_name,
             args_digest,
         )
@@ -325,6 +334,7 @@ def issue_call_grant(
         exp=min(root.exp, requested_exp),
         nonce=secrets.token_hex(16),
         purpose="call",
+        root_nonce=root.nonce,
         args_digest=digest,
         approved_tool_call_digest=root.approved_tool_call_digest,
         kid=root.kid,
@@ -383,6 +393,7 @@ def _verify_call_layer(
         payload.exp <= root.exp,
         set(payload.tools).issubset(root.tools),
         len(payload.tools) == 1,
+        payload.root_nonce == root.nonce,
         payload.args_digest is not None,
         payload.approved_tool_call_digest == root.approved_tool_call_digest,
     )

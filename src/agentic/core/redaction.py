@@ -32,7 +32,7 @@ _SECRET_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"\bghp_[A-Za-z0-9]{20,}|\bsk-[A-Za-z0-9_\-]{16,}", re.IGNORECASE
 )
 _EMAIL_PATTERN: Final[re.Pattern[str]] = re.compile(
-    r"[A-Za-z0-9_.+-]+@[A-Za-z0-9-]+\.[A-Za-z0-9-.]+"
+    r"(?<![A-Za-z0-9_.+-])[A-Za-z0-9_.+-]+@[A-Za-z0-9-]+\.[A-Za-z0-9-.]+"
 )
 # International E.164-ish numbers, Vietnamese mobile numbers, and common
 # separator-based national formats. Bare 10-digit numeric identifiers never match.

@@ -210,12 +210,15 @@ def _pg_connection(provided: Any | None) -> Iterator[Any | None]:
             yield conn
         return
     try:
-        import psycopg
-        with psycopg.connect(get_settings().postgres_uri, connect_timeout=3) as conn:
-            yield conn
+        direct_cm = psycopg.connect(get_settings().postgres_uri, connect_timeout=3)
     except Exception as exc:  # pragma: no cover - depends on environment
         logger.warning("Purge could not open a PostgreSQL connection: %s", exc)
         yield None
+        return
+    # Yield outside the connection-acquisition try/except so real DB errors
+    # from the purge body propagate rather than triggering a second yield.
+    with direct_cm as conn:
+        yield conn
 def _pg_is_expected() -> bool:
     settings = get_settings()
     return bool(settings.use_postgres_checkpoint or is_strict_env(settings))

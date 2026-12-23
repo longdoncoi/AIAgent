@@ -43,9 +43,20 @@ def _cache_client(settings: Settings) -> Any | None:
 
 
 def sync_docstore_to_redis(
-    storage_context: object, persist_dir: Path, settings: Settings
+    storage_context: object,
+    persist_dir: Path,
+    settings: Settings,
+    *,
+    prune_stale: bool = True,
 ) -> None:
-    """Publish the authoritative docstore mirror used by stateless pods."""
+    """Publish the authoritative docstore mirror used by stateless pods.
+
+    ``prune_stale=True`` treats ``storage_context.docstore`` as the complete
+    corpus snapshot and removes any other hash fields.  CDC delta ingestion
+    must pass ``prune_stale=False``: its storage context may contain only the
+    delta nodes (when the pod has no local ``docstore.json``), so it may only
+    upsert its own nodes and must never delete the rest of the mirror.
+    """
     if not settings.enable_redis_cache:
         # Without an explicitly enabled cache Redis there is no shared
         # docstore mirror to maintain; the local storage context is authoritative.
@@ -70,18 +81,21 @@ def sync_docstore_to_redis(
             )
             for nid, node in docs.items()
         }
-        existing_raw: dict[object, object] = client.hgetall(redis_key) or {}
-        existing_ids = {
-            key.decode("utf-8") if isinstance(key, bytes) else str(key)
-            for key in existing_raw
-        }
-        stale_ids = existing_ids - set(mapping)
-        if stale_ids:
-            client.hdel(redis_key, *sorted(stale_ids))
-        if mapping:
+        if prune_stale:
+            existing_raw: dict[object, object] = client.hgetall(redis_key) or {}
+            existing_ids = {
+                key.decode("utf-8") if isinstance(key, bytes) else str(key)
+                for key in existing_raw
+            }
+            stale_ids = existing_ids - set(mapping)
+            if stale_ids:
+                client.hdel(redis_key, *sorted(stale_ids))
+            if mapping:
+                client.hset(redis_key, mapping=mapping)
+            else:
+                client.delete(redis_key)
+        elif mapping:
             client.hset(redis_key, mapping=mapping)
-        else:
-            client.delete(redis_key)
     except (OSError, RuntimeError, ValueError, TypeError) as exc:
         if settings.is_strict_environment:
             raise
@@ -125,10 +139,17 @@ def load_docstore_entries(
         if len(raw_items) > max_entries:
             break
     entries: list[dict[str, Any]] = []
-    for _, raw_val in raw_items[:max_entries]:
+    for raw_key, raw_val in raw_items[:max_entries]:
+        key_val = (
+            raw_key.decode("utf-8") if isinstance(raw_key, bytes) else str(raw_key)
+        )
         text_val = raw_val.decode("utf-8") if isinstance(raw_val, bytes) else str(raw_val)
         item = json.loads(text_val)
         if isinstance(item, dict):
+            # The Redis hash field is the canonical LlamaIndex node ID. Keep it
+            # alongside the stored payload so stateless BM25 corpora can reuse
+            # the same IDs as dense retrieval and RRF deduplication.
+            item["node_id"] = key_val
             entries.append(item)
     return entries, len(raw_items) > max_entries
 

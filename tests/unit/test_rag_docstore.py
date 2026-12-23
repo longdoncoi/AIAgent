@@ -119,6 +119,31 @@ def test_sync_docstore_writes_mapping_and_prunes_stale(
     assert client.hdel_calls == [(key, ("old-node",))]
 
 
+def test_sync_docstore_update_only_keeps_existing_mirror(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    client = _FakeClient({"other-node": b"payload"})
+    monkeypatch.setattr("src.agentic.core.redis.get_redis_client", lambda _url: client)
+    storage = SimpleNamespace(
+        docstore=SimpleNamespace(
+            docs={
+                "delta-node": SimpleNamespace(
+                    text="delta", metadata={"source": "delta.md"}
+                )
+            }
+        )
+    )
+
+    sync_docstore_to_redis(storage, tmp_path, _settings(), prune_stale=False)
+
+    assert client.hdel_calls == []
+    assert client.delete_calls == []
+    assert len(client.hset_calls) == 1
+    key, mapping = client.hset_calls[0]
+    assert key == docstore_redis_key(tmp_path)
+    assert set(mapping) == {"delta-node"}
+
+
 def test_sync_docstore_empty_corpus_deletes_mirror(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -202,7 +227,10 @@ def test_load_docstore_entries_scans_with_bounded_truncation(
 
     entries, truncated = load_docstore_entries(tmp_path, max_entries=2, settings=_settings())
 
-    assert entries == [{"text": "one"}, {"text": "two"}]
+    assert entries == [
+        {"text": "one", "node_id": "a"},
+        {"text": "two", "node_id": "b"},
+    ]
     assert truncated is True
 
 

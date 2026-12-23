@@ -341,6 +341,10 @@ class ChatAsyncWorkerPool:
                         tenant_id=tenant_id,
                         safe_metadata=safe_metadata,
                         user=user_info,
+                        # Reclaimed/retried jobs must reuse the same turn_id so
+                        # downstream idempotency keys stay stable and tools
+                        # cannot re-execute side effects on redelivery.
+                        turn_id=job_id,
                     )
                     allocation_token = set_tool_execution_context(exec_ctx)
                     with retry_budget_scope():

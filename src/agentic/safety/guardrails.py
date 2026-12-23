@@ -430,12 +430,20 @@ class GuardrailManager:
             cleaned_text = self.mask_pii(cleaned_text)
         return cleaned_text
 
-    def sanitize_context(self, context: dict[str, Any], *, max_depth: int = 4) -> dict[str, Any]:
+    def sanitize_context(
+        self,
+        context: dict[str, Any],
+        *,
+        max_depth: int = 4,
+        tenant_id: str | None = None,
+    ) -> dict[str, Any]:
         """Sanitize an untrusted structured context before it enters a prompt.
 
         Only primitives and small lists/dicts are allowed. Every string is
         passed through :meth:`sanitize_input`, so injection text hidden in
-        nested ``metadata`` cannot bypass the input guardrail.
+        nested ``metadata`` cannot bypass the input guardrail. ``tenant_id``
+        is propagated so per-tenant PII masking opt-outs apply to every nested
+        string, not just the top-level instruction.
         """
         if not self.settings.enable_guardrails or not context:
             return {}
@@ -444,7 +452,7 @@ class GuardrailManager:
             if depth > max_depth:
                 return "[omitted: max depth]"
             if isinstance(value, str):
-                return self.sanitize_input(value[:10_000])
+                return self.sanitize_input(value[:10_000], tenant_id=tenant_id)
             if isinstance(value, (int, float, bool)) or value is None:
                 return value
             if isinstance(value, list):

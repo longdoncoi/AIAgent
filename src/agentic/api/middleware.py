@@ -847,6 +847,7 @@ class RequestIDAndMetricsMiddleware:
                 started_response = False
                 observed = False
                 response_body_bytes = 0
+                response_status = 200
 
                 def _observe_once() -> None:
                     nonlocal observed
@@ -857,11 +858,12 @@ class RequestIDAndMetricsMiddleware:
                         ).observe(time.perf_counter() - start_time)
 
                 async def send_wrapper(message: Message) -> None:
-                    nonlocal status_label, started_response, response_body_bytes
+                    nonlocal status_label, started_response, response_body_bytes, response_status
                     msg_type = message.get("type")
                     if msg_type == "http.response.start":
                         started_response = True
                         status_code = int(message.get("status", 200))
+                        response_status = status_code
                         status_label = "success" if status_code < 500 else "error"
                         headers = MutableHeaders(scope=message)
                         headers["X-Request-ID"] = request_id
@@ -900,7 +902,11 @@ class RequestIDAndMetricsMiddleware:
                 finally:
                     if started_response and not observed:
                         _observe_once()
-                    if reserved_output_tokens > 0:
+                    # Async job submission (202) only acknowledges enqueueing;
+                    # the output tokens are produced later by the worker, which
+                    # does not meter completion usage. Keep the full reservation
+                    # charged instead of refunding against the tiny 202 body.
+                    if reserved_output_tokens > 0 and response_status != 202:
                         actual_output = (
                             min(reserved_output_tokens, max(1, response_body_bytes // 4))
                             if response_body_bytes > 0

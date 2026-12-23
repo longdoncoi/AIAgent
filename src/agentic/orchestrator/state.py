@@ -192,11 +192,12 @@ def build_turn_input(
     user_query: str,
     thread_id: str,
     metadata: dict[str, Any],
+    turn_id: str | None = None,
 ) -> dict[str, Any]:
     """Constructs initial LangGraph turn state, resetting all turn-scoped fields."""
-    turn_id = uuid.uuid4().hex
-    msg = HumanMessage(content=user_query, id=turn_id)
-    turn_metadata = {**metadata, "turn_id": turn_id, "thread_id": thread_id}
+    effective_turn_id = turn_id or uuid.uuid4().hex
+    msg = HumanMessage(content=user_query, id=effective_turn_id)
+    turn_metadata = {**metadata, "turn_id": effective_turn_id, "thread_id": thread_id}
     return {
         "messages": [msg],
         "plan": None,
@@ -220,7 +221,7 @@ def build_turn_input(
         "approved_tool_results": {},
         "rejected_step_ids": [],
         "final_answer": None,
-        "last_turn_human_message_id": turn_id,
+        "last_turn_human_message_id": effective_turn_id,
         "thread_id": thread_id,
         "metadata": turn_metadata,
     }

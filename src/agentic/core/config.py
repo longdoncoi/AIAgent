@@ -872,6 +872,10 @@ def _apply_strict_defaults(settings: "Settings") -> None:
     # (or environment variable) turned them off.
     settings.enable_guardrails = True
     settings.pii_redaction_enabled = True
+    # The suspicious-only fast path keys off English cues and skips the LLM
+    # judge for short non-English jailbreaks; strict environments must always
+    # run the semantic judge.
+    settings.semantic_guardrail_suspicious_only = False
     settings.jwt_revocation_check = True
     settings.enable_test_auth_tokens = False
     # Host Docker is not a trusted isolation boundary; strict

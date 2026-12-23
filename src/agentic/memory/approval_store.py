@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import time
 from typing import Any
@@ -12,13 +13,26 @@ from redis.exceptions import RedisError
 from src.agentic.core.config import get_settings, is_strict_env
 from src.agentic.core.redis import get_redis_client
 
+logger = logging.getLogger(__name__)
+
 _PREFIX = "agentic:approval:pending:"
+# Sorted-set expiry index: member = pending approval key, score = unix expiry.
+# It lives outside ``_PREFIX`` so the legacy SCAN paths never treat it as a record.
+_INDEX_KEY = "agentic:approval:index:pending"
+_INDEX_READY_KEY = f"{_INDEX_KEY}:ready"
+# Periodic reconciliation heals rolling deploys (older pods writing pending
+# records without index updates) without scanning on every Prometheus scrape.
+_INDEX_READY_TTL_SECONDS = 300
 _LOCAL_LOCK = threading.Lock()
 _LOCAL: dict[str, dict[str, Any]] = {}
 
 
 def _key(tenant_id: str, thread_id: str) -> str:
     return f"{_PREFIX}{tenant_id}:{thread_id}"
+
+
+def _pending_ttl_seconds() -> int:
+    return max(300, int(get_settings().approval_pending_ttl_seconds))
 
 
 def _client() -> Any | None:
@@ -32,6 +46,55 @@ def _client() -> Any | None:
     return get_redis_client(state_url)
 
 
+def _supports_pending_index(client: Any) -> bool:
+    return all(
+        hasattr(client, method)
+        for method in ("zadd", "zremrangebyscore", "zcard", "get", "set", "scan_iter")
+    )
+
+
+def _index_pending_approval(client: Any, key: str, expires_at: float) -> None:
+    if not hasattr(client, "zadd"):
+        return
+    try:
+        client.zadd(_INDEX_KEY, {key: expires_at})
+    except (RedisError, OSError, RuntimeError, TypeError, ValueError) as exc:
+        logger.debug("Pending approval index update failed: %s", exc)
+
+
+def _remove_pending_from_index(client: Any, key: str) -> None:
+    if not hasattr(client, "zrem"):
+        return
+    try:
+        client.zrem(_INDEX_KEY, key)
+    except (RedisError, OSError, RuntimeError, TypeError, ValueError) as exc:
+        logger.debug("Pending approval index removal failed: %s", exc)
+
+
+def _ensure_pending_index(client: Any) -> None:
+    """Backfill the expiry index for legacy records, refreshed periodically."""
+    if client.get(_INDEX_READY_KEY):
+        return
+    now = time.time()
+    default_ttl = _pending_ttl_seconds()
+    for raw_key in client.scan_iter(match=f"{_PREFIX}*", count=200):
+        key_str = (
+            raw_key.decode("utf-8") if isinstance(raw_key, bytes) else str(raw_key)
+        )
+        remaining = default_ttl
+        if hasattr(client, "ttl"):
+            try:
+                ttl_value = int(client.ttl(raw_key))
+            except (RedisError, OSError, RuntimeError, TypeError, ValueError):
+                ttl_value = -1
+            if ttl_value == -2:
+                continue
+            if ttl_value > 0:
+                remaining = ttl_value
+        client.zadd(_INDEX_KEY, {key_str: now + remaining})
+    client.set(_INDEX_READY_KEY, "1", ex=_INDEX_READY_TTL_SECONDS)
+
+
 def save_pending_approval(record: dict[str, Any]) -> None:
     """Upsert one pending approval in durable state Redis."""
     tenant_id = str(record.get("tenant_id") or "").strip().lower()
@@ -43,11 +106,15 @@ def save_pending_approval(record: dict[str, Any]) -> None:
     client = _client()
     if client is not None:
         try:
+            ttl_seconds = _pending_ttl_seconds()
+            key = _key(tenant_id, thread_id)
+            expires_at = time.time() + ttl_seconds
             client.set(
-                _key(tenant_id, thread_id),
+                key,
                 json.dumps(payload, ensure_ascii=False, default=str),
-                ex=max(300, int(settings.approval_pending_ttl_seconds)),
+                ex=ttl_seconds,
             )
+            _index_pending_approval(client, key, expires_at)
             return
         except Exception as exc:
             if is_strict_env(settings):
@@ -107,12 +174,21 @@ def list_pending_approvals(tenant_id: str) -> list[dict[str, Any]]:
 
 
 def count_pending_approvals() -> int:
-    """Count durable pending approvals across all tenants."""
+    """Count durable pending approvals across all tenants.
+
+    Uses a Redis sorted-set expiry index so Prometheus gauge scrapes stay
+    O(log N) instead of scanning the entire keyspace on every scrape. Clients
+    without sorted-set support (lightweight test doubles) keep the SCAN path.
+    """
     pattern = f"{_PREFIX}*"
     settings = get_settings()
     client = _client()
     if client is not None:
         try:
+            if _supports_pending_index(client):
+                _ensure_pending_index(client)
+                client.zremrangebyscore(_INDEX_KEY, 0, time.time())
+                return int(client.zcard(_INDEX_KEY))
             return sum(1 for _ in client.scan_iter(match=pattern, count=200))
         except (RedisError, OSError, RuntimeError, ValueError, TypeError) as exc:
             if is_strict_env(settings):
@@ -128,6 +204,7 @@ def delete_pending_approval(tenant_id: str, thread_id: str) -> None:
     if client is not None:
         try:
             client.delete(key)
+            _remove_pending_from_index(client, key)
             return
         except Exception as exc:
             if is_strict_env(settings):
@@ -184,6 +261,7 @@ def purge_pending_approvals_for_user(
                     deleted_keys.add(key_str)
                     if not dry_run:
                         redis_client.delete(raw_key)
+                        _remove_pending_from_index(redis_client, key_str)
         except Exception as exc:
             if is_strict_env(get_settings()):
                 raise RuntimeError("Durable approval state Redis is unavailable") from exc

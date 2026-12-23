@@ -312,10 +312,17 @@ async def dispatch_node(state: AgentState) -> dict[str, Any]:
                     return
 
                 tokens: list[str] = []
+                # Live subagent tokens are only safe when this turn is
+                # guaranteed to take the verified fast-path.  A coding step
+                # (or any reflected/replanned step) must wait for Reflector
+                # and Finalize before reaching the user.
                 can_stream_live = (
-                    len(steps) == 1
-                    and step.agent != "rag"
-                    and step.risk_level != "high"
+                    settings.enable_chat_fast_path
+                    and not state.degraded
+                    and state.reflection_count == 0
+                    and len(steps) == 1
+                    and step.agent == "chat"
+                    and step.risk_level == "low"
                 )
                 async for event in a2a_client.call_agent_stream(
                     target_agent=step.agent,

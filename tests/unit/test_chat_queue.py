@@ -189,7 +189,9 @@ async def test_async_job_endpoints_and_worker_pool_with_tenant_isolation() -> No
 
     fake_guardrails = MagicMock()
     fake_guardrails.asanitize_input = AsyncMock(side_effect=lambda q, **_: q)
-    fake_guardrails.sanitize_context = MagicMock(side_effect=lambda m: dict(m))
+    fake_guardrails.sanitize_context = MagicMock(
+        side_effect=lambda m, **_: dict(m)
+    )
     fake_guardrails.sanitize_output = MagicMock(side_effect=lambda s: s)
 
     current_user: dict[str, Any] = {
@@ -272,7 +274,9 @@ async def test_chat_endpoint_returns_503_when_queue_full() -> None:
 
     fake_guardrails = MagicMock()
     fake_guardrails.asanitize_input = AsyncMock(side_effect=lambda q, **_: q)
-    fake_guardrails.sanitize_context = MagicMock(side_effect=lambda m: dict(m))
+    fake_guardrails.sanitize_context = MagicMock(
+        side_effect=lambda m, **_: dict(m)
+    )
     app.dependency_overrides[get_guardrails_dep] = lambda: fake_guardrails
     app.dependency_overrides[get_current_user] = lambda: {
         "user_id": "alice",

@@ -28,6 +28,7 @@ def build_turn_execution_payload(
     tenant_id: str,
     safe_metadata: Mapping[str, object],
     user: Mapping[str, object],
+    turn_id: str | None = None,
 ) -> tuple[dict[str, object], ToolExecutionContext]:
     """Build the initial LangGraph turn input and matching ToolExecutionContext."""
     raw_roles = user.get("roles")
@@ -51,6 +52,7 @@ def build_turn_execution_payload(
                 "client_id": client_id,
                 "tenant_id": tenant_id,
             },
+            turn_id=turn_id,
         )
     )
     exec_ctx = ToolExecutionContext(

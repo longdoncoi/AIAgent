@@ -100,6 +100,10 @@ async def _authorize_workflow_access(
     try:
         description = await handle.describe()
         raw_memo = getattr(description, "memo", None)
+        # temporalio exposes WorkflowExecutionDescription.memo as an async
+        # method; older/simple handles may expose a plain mapping attribute.
+        if callable(raw_memo):
+            raw_memo = await raw_memo()
         if isinstance(raw_memo, Mapping):
             memo = {str(key): value for key, value in raw_memo.items()}
         if not memo:

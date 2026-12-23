@@ -19,7 +19,6 @@ _CHECKPOINT_KEY_PREFIX = "agentic:checkpoint"
 _THREAD_OWNER_PREFIX = "agentic:thread-owner:"
 _OWNER_THREADS_PREFIX = "agentic:owner-threads:"
 _THREAD_CHECKPOINT_PREFIX = "agentic:thread-checkpoint:"
-_APPROVAL_PENDING_PREFIX = "agentic:approval:pending:"
 _GLOB_SPECIAL = re.compile(r"([*?\[\]{}])")
 
 
@@ -111,12 +110,10 @@ def _redis_patterns(
             public_ids.add(thread_id)
     if public_thread_id:
         public_ids.add(public_thread_id)
-    for pub_id in sorted(public_ids):
-        escaped_pub = _escape_redis_glob(pub_id)
-        if tenant_component is not None:
-            patterns.append(f"{_APPROVAL_PENDING_PREFIX}{tenant_component}:{escaped_pub}")
-        else:
-            patterns.append(f"{_APPROVAL_PENDING_PREFIX}*:{escaped_pub}")
+    # Pending HITL approval records are purged by
+    # ``approval_store.purge_pending_approvals_for_user`` so the Redis expiry
+    # index stays consistent; deleting them via raw SCAN patterns here would
+    # leave stale members in the index until their TTL elapsed.
     if tenant_component is not None:
         # Ownership keys bind tenant + public thread, so deleting this exact
         # key cannot affect the same public id in another tenant.

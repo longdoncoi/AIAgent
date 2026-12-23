@@ -485,7 +485,11 @@ def _delete_source_locked(
                 )
             _prune_docstore_nodes(local_context.docstore, point_ids)
             prune_index_nodes(local_context, point_ids)
-            _atomic_persist_storage_context(local_context, persist_dir)
+            # Deletion is incremental: never treat a possibly empty/partial
+            # local docstore as the complete corpus snapshot for the mirror.
+            _atomic_persist_storage_context(
+                local_context, persist_dir, prune_stale_docstore=False
+            )
         except Exception as exc:
             logger.warning("Could not prune docstore during delete_source: %s", exc)
     _delete_docstore_nodes_from_redis(persist_dir, point_ids)
@@ -636,7 +640,9 @@ def _ingest_single_document_locked(
         index_struct = getattr(index, "index_struct", None)
         if index_struct is not None and prune_index_struct(index_struct, stale_ids):
             storage_context.index_store.add_index_struct(index_struct)
-        _atomic_persist_storage_context(storage_context, persist_dir)
+        _atomic_persist_storage_context(
+            storage_context, persist_dir, prune_stale_docstore=False
+        )
         # Write the replacement vectors/docstore first; only then remove stale
         # remote points. This keeps a re-ingest queryable if deletion fails
         # transiently.
@@ -663,7 +669,13 @@ def _ingest_single_document_locked(
         # where the remote delete happens after the docstore is durable).
         if not _delete_point_ids(local_vector_store(storage_context), delete_ids):
             _record_pending_delete_ids(manifest, delete_ids)
-        _atomic_persist_storage_context(storage_context, persist_dir)
+        _atomic_persist_storage_context(
+            storage_context, persist_dir, prune_stale_docstore=False
+        )
+    if delete_ids:
+        # Delta sync only upserts this document's nodes; remove the previous
+        # revision's stale IDs explicitly so the shared mirror stays bounded.
+        _delete_docstore_nodes_from_redis(persist_dir, delete_ids)
     _save_manifest(persist_dir, manifest)
 
     if get_settings().enable_knowledge_graph:

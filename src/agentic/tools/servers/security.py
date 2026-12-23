@@ -31,6 +31,31 @@ logger = logging.getLogger(__name__)
 _MAX_MCP_BODY_BYTES = 2 * 1024 * 1024
 _TENANT_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 
+# MCP resources and prompts expose the same repository/sandbox/web data as the
+# server tools. Per-agent allowlists must therefore gate them too, not just
+# ``tools/call``. Each entry lists the tool(s) that authorize the capability.
+_RESOURCE_REQUIRED_TOOLS: dict[str, tuple[str, ...]] = {
+    "repo://workspace/tree": ("repo_list_files",),
+    "repo://config/policies": ("repo_read_file",),
+    "sandbox://environment/capabilities": ("code_exec_python", "code_exec_bash"),
+    "sandbox://policies/prohibited-patterns": ("code_exec_python", "code_exec_bash"),
+    "websearch://provider/status": ("web_search",),
+}
+_PROMPT_REQUIRED_TOOLS: dict[str, tuple[str, ...]] = {
+    "code_review": ("repo_read_file",),
+    "bug_triage": ("repo_search_symbol",),
+    "research_synthesis": ("web_search",),
+    "fact_check_claim": ("web_search",),
+    "debug_execution_failure": ("code_exec_python", "code_exec_bash"),
+    "write_unit_test": ("code_exec_python", "code_exec_bash"),
+}
+
+
+def _required_tools_for_resource(uri: str) -> tuple[str, ...] | None:
+    if uri.startswith("repo://files/"):
+        return ("repo_read_file",)
+    return _RESOURCE_REQUIRED_TOOLS.get(uri)
+
 # Request-scoped tenant propagated from the authenticated S2S caller into
 # synchronous tool cores (single-threaded and thread-offloaded execution alike).
 CURRENT_MCP_TENANT: ContextVar[str | None] = ContextVar(
@@ -166,6 +191,49 @@ class MCPServiceAuthMiddleware:
                     or not uri.startswith(("repo://", "sandbox://", "websearch://"))
                 ):
                     await self._deny(send, 403, "Disallowed or malformed MCP resource URI.")
+                    return False, []
+                required_tools = _required_tools_for_resource(uri)
+                if agent_key is not None and (
+                    required_tools is None
+                    or not any(
+                        policy.is_tool_allowed(agent_key, tool)
+                        for tool in required_tools
+                    )
+                ):
+                    logger.warning(
+                        "Denied MCP resource '%s' for authenticated agent '%s'",
+                        uri,
+                        agent_key,
+                    )
+                    await self._deny(
+                        send, 403, "Resource is not allowed for the authenticated agent."
+                    )
+                    return False, []
+                continue
+            if method == "prompts/get":
+                params = request.get("params") or {}
+                prompt_name = (
+                    str(params.get("name") or "") if isinstance(params, dict) else ""
+                )
+                required_tools = _PROMPT_REQUIRED_TOOLS.get(prompt_name)
+                if not prompt_name or required_tools is None:
+                    if agent_key is not None:
+                        await self._deny(
+                            send, 403, "Disallowed or malformed MCP prompt."
+                        )
+                        return False, []
+                    continue
+                if agent_key is not None and not any(
+                    policy.is_tool_allowed(agent_key, tool) for tool in required_tools
+                ):
+                    logger.warning(
+                        "Denied MCP prompt '%s' for authenticated agent '%s'",
+                        prompt_name,
+                        agent_key,
+                    )
+                    await self._deny(
+                        send, 403, "Prompt is not allowed for the authenticated agent."
+                    )
                     return False, []
                 continue
             if method != "tools/call":

@@ -205,7 +205,9 @@ async def chat_endpoint(
     try:
         # Full guardrail (regex + semantic) plus structured metadata sanitization.
         clean_query = await guardrails.asanitize_input(req.query, tenant_id=tenant_id)
-        safe_metadata = await asyncio.to_thread(guardrails.sanitize_context, req.metadata)
+        safe_metadata = await asyncio.to_thread(
+            guardrails.sanitize_context, req.metadata, tenant_id=tenant_id
+        )
     except GuardrailUnavailable as gu:
         logger.error("Guardrail infrastructure unavailable: %s", gu)
         raise HTTPException(
@@ -360,7 +362,9 @@ async def _prepare_chat_stream(
 
     try:
         clean_query = await guardrails.asanitize_input(req.query, tenant_id=tenant_id)
-        safe_metadata = await asyncio.to_thread(guardrails.sanitize_context, req.metadata)
+        safe_metadata = await asyncio.to_thread(
+            guardrails.sanitize_context, req.metadata, tenant_id=tenant_id
+        )
     except GuardrailUnavailable as gu:
         logger.error("Guardrail infrastructure unavailable: %s", gu)
         raise HTTPException(
@@ -685,6 +689,8 @@ async def _stream_event_generator(
     stream_start_time = request_start_time if request_start_time is not None else time.perf_counter()
     first_token_emitted = False
     saw_rag_step = False
+    saw_reflection = False
+    fast_path_plan = False
     streamed_subagent_tokens = False
     buffered_rag_tokens: list[tuple[str, str]] = []
     announced_model_runs: set[str] = set()
@@ -786,8 +792,17 @@ async def _stream_event_generator(
             ):
                 plan = output.get("plan")
                 if plan:
-                    if any(getattr(s, "agent", None) == "rag" for s in getattr(plan, "steps", [])):
+                    plan_steps = list(getattr(plan, "steps", []) or [])
+                    if any(getattr(s, "agent", None) == "rag" for s in plan_steps):
                         saw_rag_step = True
+                    fast_path_plan = (
+                        get_settings().enable_chat_fast_path
+                        and not bool(output.get("degraded"))
+                        and not saw_reflection
+                        and len(plan_steps) == 1
+                        and getattr(plan_steps[0], "agent", None) == "chat"
+                        and getattr(plan_steps[0], "risk_level", None) == "low"
+                    )
                     yield {
                         "event": "plan",
                         "data": json.dumps(
@@ -799,6 +814,14 @@ async def _stream_event_generator(
                             }
                         ),
                     }
+
+            elif (
+                kind == "on_chain_end"
+                and chain_name == "reflector"
+                and isinstance(output, dict)
+            ):
+                saw_reflection = True
+                fast_path_plan = False
 
             elif (
                 kind == "on_chain_end"
@@ -820,7 +843,7 @@ async def _stream_event_generator(
                 if isinstance(custom_data, dict):
                     token_content = str(custom_data.get("token") or "")
                     token_node = str(custom_data.get("node") or "agent")
-                    if token_content:
+                    if token_content and fast_path_plan:
                         clean_token = stream_guard.feed(token_content)
                         if clean_token:
                             streamed_subagent_tokens = True

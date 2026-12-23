@@ -150,9 +150,11 @@ def _read_shared_pending_approvals() -> float:
     Setting the gauge only on the pod that handled the approval left every
     other pod reporting a stale value until its next HITL event. A scrape-time
     callback makes all replicas export the same value, and the durable pending
-    approval records (``count_pending_approvals``) are the source of truth. The
-    Redis delta counter is only a fallback: it must never override the durable
-    count because increment/decrement bookkeeping can drift.
+    approval records (``count_pending_approvals``) are the source of truth.
+    That count is backed by a Redis expiry index (ZSET), so a Prometheus scrape
+    is O(log N) and never scans the full keyspace. The Redis delta counter is
+    only a fallback: it must never override the durable count because
+    increment/decrement bookkeeping can drift.
     """
     try:
         return float(max(0, count_pending_approvals()))

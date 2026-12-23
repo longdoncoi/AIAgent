@@ -33,6 +33,37 @@ class EntityRelationTriple:
         return f"{self.subject} --[{self.predicate}]--> {self.object_}"
 
 
+def _security_node_props(security: dict[str, Any]) -> dict[str, Any]:
+    """Extract normalized ACL properties persisted on Neo4j Entity nodes."""
+    raw_acl = security.get("acl")
+    if isinstance(raw_acl, (list, tuple, set)):
+        acl: list[str] | None = [str(item) for item in raw_acl if str(item).strip()]
+    elif raw_acl is not None and str(raw_acl).strip():
+        acl = [str(raw_acl)]
+    else:
+        acl = None
+
+    raw_roles = security.get("allowed_roles")
+    if isinstance(raw_roles, (list, tuple, set)):
+        allowed_roles: list[str] | None = sorted(
+            {str(item) for item in raw_roles if str(item).strip()}
+        )
+    elif raw_roles is not None and str(raw_roles).strip():
+        allowed_roles = [str(raw_roles)]
+    else:
+        allowed_roles = None
+
+    raw_department = security.get("department")
+    department = (
+        str(raw_department).strip().lower() if raw_department is not None else ""
+    ) or None
+    return {
+        "acl": acl,
+        "department": department,
+        "allowed_roles": allowed_roles,
+    }
+
+
 class KnowledgeGraphStore:
     """Enterprise Knowledge Graph Store combining Neo4j with resilient in-memory NetworkX Graph."""
 
@@ -312,11 +343,18 @@ class KnowledgeGraphStore:
         # 2. Update Neo4j if active
         if self._neo4j_driver is not None:
             try:
+                security_props = _security_node_props(security)
                 with self._neo4j_driver.session() as session:
                     session.run(
                         """
                         MERGE (s:Entity {name: $sub, tenant_id: $tenant_id})
+                        SET s.acl = coalesce($acl, s.acl),
+                            s.department = coalesce($department, s.department),
+                            s.allowed_roles = coalesce($allowed_roles, s.allowed_roles)
                         MERGE (o:Entity {name: $obj, tenant_id: $tenant_id})
+                        SET o.acl = coalesce($acl, o.acl),
+                            o.department = coalesce($department, o.department),
+                            o.allowed_roles = coalesce($allowed_roles, o.allowed_roles)
                         MERGE (s)-[r:RELATION {type: $pred, tenant_id: $tenant_id}]->(o)
                         SET r.source = $source
                         """,
@@ -325,6 +363,9 @@ class KnowledgeGraphStore:
                         pred=pred,
                         tenant_id=tenant_id,
                         source=str(security.get("source") or ""),
+                        acl=security_props["acl"],
+                        department=security_props["department"],
+                        allowed_roles=security_props["allowed_roles"],
                     )
             except Exception as e:
                 logger.debug(f"Neo4j write exception: {e}")
@@ -366,6 +407,7 @@ class KnowledgeGraphStore:
                     obj_key,
                     **{**edge_attrs, "relation": pred, **security, "sources": sorted(edge_sources)},
                 )
+                security_props = _security_node_props(security)
                 batch_rows.append(
                     {
                         "sub": sub,
@@ -373,6 +415,9 @@ class KnowledgeGraphStore:
                         "pred": pred,
                         "tenant_id": tenant_id,
                         "source": str(security.get("source") or ""),
+                        "acl": security_props["acl"],
+                        "department": security_props["department"],
+                        "allowed_roles": security_props["allowed_roles"],
                     }
                 )
 
@@ -385,7 +430,13 @@ class KnowledgeGraphStore:
                             """
                             UNWIND $batch AS row
                             MERGE (s:Entity {name: row.sub, tenant_id: row.tenant_id})
+                            SET s.acl = coalesce(row.acl, s.acl),
+                                s.department = coalesce(row.department, s.department),
+                                s.allowed_roles = coalesce(row.allowed_roles, s.allowed_roles)
                             MERGE (o:Entity {name: row.obj, tenant_id: row.tenant_id})
+                            SET o.acl = coalesce(row.acl, o.acl),
+                                o.department = coalesce(row.department, o.department),
+                                o.allowed_roles = coalesce(row.allowed_roles, o.allowed_roles)
                             MERGE (s)-[r:RELATION {type: row.pred, tenant_id: row.tenant_id}]->(o)
                             SET r.source = row.source
                             """,
@@ -504,33 +555,33 @@ class KnowledgeGraphStore:
         return index
 
     def _candidate_nodes(self, query_terms: list[str]) -> set[str]:
-        """Intersect trigram postings; fall back only for very short terms."""
+        """Return the union of trigram postings for each query term.
+
+        Neo4j matches any query term (``any(term CONTAINS)``) and ranks by how
+        many terms matched. NetworkX must mirror that union semantics: an
+        intersection required every question word to appear inside one entity
+        name, so multi-word questions silently returned no graph context.
+        """
+        if not query_terms:
+            return set()
         index = self._trigram_index()
-        candidates: set[str] | None = None
+        candidates: set[str] = set()
         for term in query_terms:
             if len(term) < 3:
-                term_candidates = set(self.graph.nodes)
-            else:
-                term_candidates = set()
-                for trigram in {term[i : i + 3] for i in range(len(term) - 2)}:
-                    hits = index.get(trigram)
-                    if not hits:
-                        term_candidates.clear()
-                        break
-                    if term_candidates:
-                        term_candidates.intersection_update(hits)
-                    else:
-                        term_candidates = set(hits)
-            if not term_candidates:
-                return set()
-            candidates = (
-                term_candidates
-                if candidates is None
-                else candidates.intersection(term_candidates)
-            )
-            if not candidates:
-                return set()
-        return candidates or set()
+                candidates.update(self.graph.nodes)
+                continue
+            term_candidates: set[str] = set()
+            for trigram in {term[i : i + 3] for i in range(len(term) - 2)}:
+                hits = index.get(trigram)
+                if not hits:
+                    term_candidates.clear()
+                    break
+                if term_candidates:
+                    term_candidates.intersection_update(hits)
+                else:
+                    term_candidates = set(hits)
+            candidates.update(term_candidates)
+        return candidates
 
     def _query_neo4j(
         self, query_terms: list[str], top_k: int, filters: dict[str, Any] | None
@@ -543,9 +594,16 @@ class KnowledgeGraphStore:
             if filters
             else None
         )
-        roles_filter = [
-            str(r) for r in (filters.get("roles") or ()) if str(r).strip()
-        ] if filters else []
+        roles_filter: list[str] = []
+        if filters:
+            role_source = filters.get("user_roles")
+            if role_source is None:
+                role_source = filters.get("roles")
+            if isinstance(role_source, (str, bytes)):
+                role_source = [role_source]
+            roles_filter = [
+                str(r).strip() for r in (role_source or ()) if str(r).strip()
+            ]
         department_filter = (
             str(filters.get("department") or "").strip() or None
             if filters
