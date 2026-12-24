@@ -578,3 +578,16 @@ def test_otlp_exporter_and_deepeval_dependencies_declared() -> None:
     assert any(d.startswith("deepeval") for d in extras.get("deepeval", []))
     assert any(d.startswith("opentelemetry-api") for d in deps)
     assert any(d.startswith("opentelemetry-sdk") for d in deps)
+
+
+def test_neural_extra_pins_patched_transformers_and_click_override() -> None:
+    pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    try:
+        import tomllib
+    except ImportError:  # pragma: no cover
+        pytest.skip("tomllib unavailable")
+    data = tomllib.loads(pyproject)
+    neural = data["project"]["optional-dependencies"]["neural"]
+    assert any(dep.startswith("transformers>=5.25") for dep in neural)
+    overrides = data["tool"]["uv"]["override-dependencies"]
+    assert any(dep.startswith("click>=8.4.2") for dep in overrides)

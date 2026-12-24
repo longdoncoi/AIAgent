@@ -81,6 +81,8 @@ eval = [
 neural = [
     "torch>=2.6.0",
     "sentence-transformers>=3.0.0",
+    # CVE-2026-145808: model-pin bypass in transformers < 5.25.0.
+    "transformers>=5.25.0",
     "rank-bm25>=0.2.2",
 ]
 # Installed only by the strict release-gate job so DeepEval runs real metrics.
@@ -163,3 +165,9 @@ torch = [
 # Prevent LangGraph/LangSmith transitive requirements from installing the
 # vulnerable upstream orjson alongside the patched compatibility fork.
 exclude-dependencies = ["orjson"]
+# DeepEval still declares a legacy click<8.4 bound even though it no longer
+# imports click directly and typer 0.29 dropped that dependency. Transformers
+# >= 5.25 (CVE-2026-145808 fix) pulls huggingface-hub 2.x, which requires
+# click>=8.4.2 for its CLI. Override the stale upper bound so both stacks can
+# coexist in the strict release-gate environment.
+override-dependencies = ["click>=8.4.2,<9.0.0"]
