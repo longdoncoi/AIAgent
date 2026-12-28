@@ -1,0 +1,83 @@
+{
+  "schema_version": "1.0",
+  "artifact_type": "release_board_signoff",
+  "template": true,
+  "release_tag": "",
+  "commit_sha": "",
+  "production_ready": false,
+  "verdict": "TEMPLATE",
+  "signed_at_utc": "",
+  "_instructions": [
+    "Copy this file to evidence/signoff/release-board.json in the attestation-only commit.",
+    "Set commit_sha to the immutable source commit (the sole parent of the attestation commit).",
+    "Set release_tag to the exact annotated tag, for example v1.2.3.",
+    "Every one of the nine seats must provide role, representative, decision (Go or Waiver), signature and date_utc.",
+    "Set production_ready=true and verdict=APPROVED only after every seat has decided.",
+    "Do not commit this template with fabricated signatures; scripts/validate_release_signoff.py rejects it."
+  ],
+  "signatures": {
+    "chief_ai_architect": {
+      "role": "Chief AI Architect",
+      "representative": "",
+      "decision": "",
+      "signature": "",
+      "date_utc": ""
+    },
+    "lead_backend_engineer": {
+      "role": "Lead Backend Engineer",
+      "representative": "",
+      "decision": "",
+      "signature": "",
+      "date_utc": ""
+    },
+    "qa_lead": {
+      "role": "QA Lead",
+      "representative": "",
+      "decision": "",
+      "signature": "",
+      "date_utc": ""
+    },
+    "secops_lead": {
+      "role": "SecOps Lead",
+      "representative": "",
+      "decision": "",
+      "signature": "",
+      "date_utc": ""
+    },
+    "legal_dpo": {
+      "role": "Legal / DPO",
+      "representative": "",
+      "decision": "",
+      "signature": "",
+      "date_utc": ""
+    },
+    "finops_lead": {
+      "role": "FinOps Lead",
+      "representative": "",
+      "decision": "",
+      "signature": "",
+      "date_utc": ""
+    },
+    "data_governance_lead": {
+      "role": "Data Governance Lead",
+      "representative": "",
+      "decision": "",
+      "signature": "",
+      "date_utc": ""
+    },
+    "principal_sre": {
+      "role": "Principal SRE",
+      "representative": "",
+      "decision": "",
+      "signature": "",
+      "date_utc": ""
+    },
+    "product_owner": {
+      "role": "Product Owner",
+      "representative": "",
+      "decision": "",
+      "signature": "",
+      "date_utc": ""
+    }
+  }
+}

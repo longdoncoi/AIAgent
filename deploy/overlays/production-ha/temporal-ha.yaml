@@ -1,0 +1,161 @@
+# ==============================================================================
+# Temporal HA: dedicated database + least-privilege role + 2 frontend replicas.
+# ------------------------------------------------------------------------------
+# The schema Job runs once before the Temporal Deployment (sync-wave 2 vs 3)
+# so no frontend replica races to create the schema. The deployment then runs
+# with SKIP_SCHEMA_SETUP=true (patched in kustomization.yaml).
+# ==============================================================================
+apiVersion: postgresql.cnpg.io/v1
+kind: DatabaseRole
+metadata:
+  name: temporal
+  namespace: agentic-platform
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  cluster:
+    name: postgres
+  name: temporal
+  login: true
+  passwordSecret:
+    name: agentic-temporal-db-secrets
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Database
+metadata:
+  name: temporal
+  namespace: agentic-platform
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  cluster:
+    name: postgres
+  name: temporal
+  owner: temporal
+  ensure: present
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Database
+metadata:
+  name: temporal-visibility
+  namespace: agentic-platform
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  cluster:
+    name: postgres
+  name: temporal_visibility
+  owner: temporal
+  ensure: present
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: temporal-schema-setup
+  namespace: agentic-platform
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  backoffLimit: 6
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels:
+        app: temporal-schema-setup
+        tier: maintenance
+    spec:
+      automountServiceAccountToken: false
+      restartPolicy: OnFailure
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: schema-setup
+          image: temporalio/auto-setup:1.25.2@sha256:b1edc1e20002d958c8182f2ae08dee877a125083683a627a44917683419ba6a8
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          env:
+            - name: POSTGRES_SEEDS
+              value: postgres-svc
+            - name: DB_PORT
+              value: "5432"
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: agentic-temporal-db-secrets
+                  key: username
+            - name: POSTGRES_PWD
+              valueFrom:
+                secretKeyRef:
+                  name: agentic-temporal-db-secrets
+                  key: password
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              command -v temporal-sql-tool
+              SQL_TOOL="temporal-sql-tool --plugin postgres12 --ep ${POSTGRES_SEEDS} -p ${DB_PORT} -u ${POSTGRES_USER} --pw ${POSTGRES_PWD}"
+              echo "Applying Temporal schema to the dedicated database..."
+              $SQL_TOOL --db temporal setup-schema -v 0.0
+              $SQL_TOOL --db temporal update-schema -d /etc/temporal/schema/postgresql/v12/temporal/versioned
+              $SQL_TOOL --db temporal_visibility setup-schema -v 0.0
+              $SQL_TOOL --db temporal_visibility update-schema -d /etc/temporal/schema/postgresql/v12/visibility/versioned
+              echo "Temporal schema is at the expected version."
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: temporal-pdb
+  namespace: agentic-platform
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: temporal
+---
+# The base datastore policy only permits egress to the legacy `app: postgres`
+# pod. CNPG uses operator labels, so Temporal and its schema Job need an
+# explicit path to the CloudNativePG cluster.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-temporal-postgres
+  namespace: agentic-platform
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app
+        operator: In
+        values: [temporal, temporal-schema-setup]
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              cnpg.io/cluster: postgres
+      ports:
+        - {protocol: TCP, port: 5432}

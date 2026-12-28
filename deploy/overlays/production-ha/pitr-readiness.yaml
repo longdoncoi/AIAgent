@@ -1,0 +1,133 @@
+# ==============================================================================
+# PITR readiness probe: fails closed unless WAL archiving is current and at
+# least two standbys are streaming. This is an operational check, not a
+# substitute for a restore drill (see scripts/restore_drill.py).
+# ==============================================================================
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: postgres-pitr-readiness
+  namespace: agentic-platform
+  annotations:
+    argocd.argoproj.io/sync-wave: "4"
+spec:
+  schedule: "*/15 * * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 300
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 120
+      template:
+        metadata:
+          labels:
+            app: agentic-pitr-readiness
+            tier: maintenance
+        spec:
+          automountServiceAccountToken: false
+          restartPolicy: OnFailure
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 70
+            runAsGroup: 70
+            fsGroup: 70
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: pitr-check
+              image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+              imagePullPolicy: IfNotPresent
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                runAsNonRoot: true
+                capabilities:
+                  drop: ["ALL"]
+                seccompProfile:
+                  type: RuntimeDefault
+              env:
+                - name: PGHOST
+                  value: postgres-svc
+                - name: PGPORT
+                  value: "5432"
+                - name: PGDATABASE
+                  value: agentic_db
+                - name: PGUSER
+                  valueFrom:
+                    secretKeyRef:
+                      name: agentic-database-secrets
+                      key: POSTGRES_USER
+                - name: PGPASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: agentic-database-secrets
+                      key: POSTGRES_PASSWORD
+                - name: PITR_MAX_ARCHIVE_LAG_SECONDS
+                  value: "900"
+              command: ["/bin/sh", "-c"]
+              args:
+                - |
+                  set -eu
+                  archive_mode="$(psql -tAc 'SHOW archive_mode' | tr -d '[:space:]')"
+                  if [ "${archive_mode}" != "on" ]; then
+                    echo "ERROR: archive_mode=${archive_mode}, expected on" >&2
+                    exit 1
+                  fi
+
+                  archive_lag="$(psql -tAc \
+                    'SELECT COALESCE(EXTRACT(EPOCH FROM (now() - last_archived_time))::bigint, -1) FROM pg_stat_archiver' \
+                    | tr -d '[:space:]')"
+                  if [ "${archive_lag}" -lt 0 ]; then
+                    echo "ERROR: no WAL has ever been archived" >&2
+                    exit 1
+                  fi
+                  if [ "${archive_lag}" -gt "${PITR_MAX_ARCHIVE_LAG_SECONDS}" ]; then
+                    echo "ERROR: WAL archive lag ${archive_lag}s exceeds ${PITR_MAX_ARCHIVE_LAG_SECONDS}s" >&2
+                    exit 1
+                  fi
+
+                  streaming="$(psql -tAc \
+                    "SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming'" \
+                    | tr -d '[:space:]')"
+                  if [ "${streaming}" -lt 2 ]; then
+                    echo "ERROR: only ${streaming} streaming standbys, expected >= 2" >&2
+                    exit 1
+                  fi
+
+                  echo "PITR readiness verified: archive_mode=on archive_lag=${archive_lag}s streaming_standbys=${streaming}"
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 128Mi
+                limits:
+                  cpu: 200m
+                  memory: 256Mi
+              volumeMounts:
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: tmp
+              emptyDir: {}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-pitr-readiness
+  namespace: agentic-platform
+spec:
+  podSelector:
+    matchLabels:
+      app: agentic-pitr-readiness
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              cnpg.io/cluster: postgres
+        - ipBlock:
+            cidr: 10.0.0.0/8
+            except: ["169.254.169.254/32"]
+      ports:
+        - {protocol: TCP, port: 5432}
