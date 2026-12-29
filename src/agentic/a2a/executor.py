@@ -49,6 +49,7 @@ from src.agentic.a2a.executor_helpers import (
     _valid_s2s_token as _valid_s2s_token_impl,
 )
 from src.agentic.a2a.executor_helpers import (
+    a2a_agent_span,
     approval_required_response,
     build_execution_context,
     build_safe_message,
@@ -67,7 +68,6 @@ from src.agentic.core.execution_context import (
     set_tool_execution_context,
 )
 from src.agentic.core.providers import get_registered_mcp_manager, preserve_citations
-from src.agentic.observability.genai_conventions import langfuse_trace_context
 
 logger = logging.getLogger(__name__)
 
@@ -418,28 +418,7 @@ class A2AAgentExecutor(AgentExecutor):
         if current_task is not None:
             self._running_tasks[task_id] = current_task
         try:
-            with (
-                langfuse_trace_context(
-                    user_id=str(req.metadata.get("owner_id") or "") or None,
-                    session_id=str(req.metadata.get("thread_id") or "") or None,
-                    tenant_id=str(req.metadata.get("tenant_id") or "") or None,
-                    department=str(req.metadata.get("department") or "") or None,
-                    agent_name=self.card.name,
-                    trace_name=f"a2a.agent.{self.card.name}",
-                    stamp_current_span=False,
-                ),
-                tracer.start_as_current_span(
-                    f"a2a.agent.{self.card.name}", context=extracted_context
-                ) as span,
-            ):
-                span.set_attribute("a2a.caller", req.caller)
-                span.set_attribute("a2a.task_id", req.task_id)
-                span.set_attribute("a2a.sdk_task_id", task_id)
-                span.set_attribute("langfuse.observation.type", "agent")
-                span.set_attribute("gen_ai.operation.name", "invoke_agent")
-                span.set_attribute("gen_ai.agent.name", self.card.name)
-                span.set_attribute("agent.name", self.card.name)
-                span.set_attribute("langfuse.observation.metadata.agent_name", self.card.name)
+            with a2a_agent_span(tracer, self.card.name, req, task_id, extracted_context):
 
                 await updater.start_work()
                 artifact_id = f"art-{uuid.uuid4().hex[:12]}"

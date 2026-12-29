@@ -7,10 +7,13 @@ import hmac
 import json
 import logging
 import socket
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from typing import Literal
 
 from langchain_core.messages import HumanMessage, ToolMessage
+from opentelemetry import trace
+from opentelemetry.context import Context
 from pydantic import BaseModel, Field, field_validator
 
 from src.agentic.core.config import Settings, get_settings
@@ -18,6 +21,7 @@ from src.agentic.core.errors import ToolCallApprovalRequired
 from src.agentic.core.execution_context import ToolExecutionContext
 from src.agentic.core.providers import preserve_citations
 from src.agentic.core.schemas import validate_request_metadata
+from src.agentic.observability.genai_conventions import langfuse_trace_context
 from src.agentic.safety.guardrails import get_guardrails
 
 logger = logging.getLogger(__name__)
@@ -280,3 +284,37 @@ def _tcp_reachable(host: str, port: int, timeout: float = 0.3) -> bool:
             return True
     except OSError:
         return False
+
+
+@contextmanager
+def a2a_agent_span(
+    tracer: trace.Tracer,
+    agent_name: str,
+    req: A2ATaskRequest,
+    sdk_task_id: str,
+    extracted_context: Context,
+) -> Iterator[trace.Span]:
+    """Open an A2A agent span with Langfuse v4 context propagation and tags."""
+    with (
+        langfuse_trace_context(
+            user_id=str(req.metadata.get("owner_id") or "") or None,
+            session_id=str(req.metadata.get("thread_id") or "") or None,
+            tenant_id=str(req.metadata.get("tenant_id") or "") or None,
+            department=str(req.metadata.get("department") or "") or None,
+            agent_name=agent_name,
+            trace_name=f"a2a.agent.{agent_name}",
+            stamp_current_span=False,
+        ),
+        tracer.start_as_current_span(
+            f"a2a.agent.{agent_name}", context=extracted_context
+        ) as span,
+    ):
+        span.set_attribute("a2a.caller", req.caller)
+        span.set_attribute("a2a.task_id", req.task_id)
+        span.set_attribute("a2a.sdk_task_id", sdk_task_id)
+        span.set_attribute("langfuse.observation.type", "agent")
+        span.set_attribute("gen_ai.operation.name", "invoke_agent")
+        span.set_attribute("gen_ai.agent.name", agent_name)
+        span.set_attribute("agent.name", agent_name)
+        span.set_attribute("langfuse.observation.metadata.agent_name", agent_name)
+        yield span
