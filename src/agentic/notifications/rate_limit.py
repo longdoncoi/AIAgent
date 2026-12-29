@@ -7,7 +7,10 @@ import threading
 import time
 import uuid
 from collections import defaultdict
-from typing import Any
+from collections.abc import Awaitable, Callable
+from typing import Protocol
+
+from redis.exceptions import RedisError
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +43,15 @@ def rate_spec_from_rps(rate_per_second: float) -> tuple[int, float]:
     return 1, 1.0 / max(rate_per_second, 0.01)
 
 
+class _RateLimitRedisClient(Protocol):
+    def eval(
+        self,
+        script: str,
+        numkeys: int,
+        *args: str | float | int,
+    ) -> Awaitable[object]: ...
+
+
 class ChannelRateLimiter:
     """Enforces provider rate limits per notification channel across replicas."""
 
@@ -47,7 +59,7 @@ class ChannelRateLimiter:
         self,
         limits: dict[str, tuple[int, float]],
         *,
-        redis_client_getter: Any | None = None,
+        redis_client_getter: Callable[[], _RateLimitRedisClient | None] | None = None,
         key_prefix: str = "agentic:notifications:rl:",
     ) -> None:
         self._limits = dict(limits)
@@ -76,11 +88,11 @@ class ChannelRateLimiter:
                     max_req,
                     member,
                 )
-                value = int(res)
+                value = int(str(res))
                 if value == 1:
                     return True, 0.0
                 return False, max(0.1, abs(value) / 1000.0)
-            except Exception as exc:
+            except (RedisError, OSError, RuntimeError, ValueError, TypeError) as exc:
                 logger.warning("Notification Redis rate limiter unavailable for %s: %s", channel, exc)
                 # Fall back to local limiter rather than stalling all alerts during a brief blip.
         with self._lock:

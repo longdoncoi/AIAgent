@@ -487,6 +487,8 @@ async def test_api_lifespan_hosts_worker_pool_only_for_all_role(
         use_postgres_checkpoint=False,
         auto_run_migrations=True,
         redis_state_url="",
+        notifications_enabled=False,
+        notifications_consumer_enabled=False,
     )
     monkeypatch.setattr(api_main, "get_settings", lambda: settings)
     monkeypatch.setattr(api_main, "_poll_rag_invalidation", AsyncMock())
@@ -867,7 +869,7 @@ async def test_finalize_manual_review_audit_is_backgrounded_in_dev(
         has_failures=False,
         citation_failure=False,
     )
-    assert scheduled == ["audit_manual_review_thr-1"]
+    assert scheduled == ["audit_manual_review_thr-1", "notify_manual_review_thr-1"]
     assert record.call_count == 0
     assert result["degraded"] is True
 

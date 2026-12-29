@@ -5,7 +5,11 @@ from __future__ import annotations
 import logging
 import socket
 import uuid
-from typing import Any
+from collections.abc import Callable
+from typing import cast
+
+from pydantic import SecretStr
+from redis.exceptions import RedisError
 
 from src.agentic.core.config import Settings, get_settings, is_strict_env
 from src.agentic.core.context import get_request_id
@@ -24,7 +28,7 @@ from src.agentic.notifications.models import (
     NotificationSeverity,
     NotificationStatus,
 )
-from src.agentic.notifications.queue import NotificationQueue
+from src.agentic.notifications.queue import NotificationQueue, NotificationRedisClient
 from src.agentic.notifications.rate_limit import ChannelRateLimiter, rate_spec_from_rps
 from src.agentic.notifications.security import sanitize_notification_event
 from src.agentic.observability.metrics import (
@@ -36,21 +40,24 @@ from src.agentic.observability.metrics import (
 logger = logging.getLogger(__name__)
 
 
-def _secret_str(value: Any) -> str:
+def _secret_str(value: SecretStr | str | None) -> str:
     if value is None:
         return ""
-    if hasattr(value, "get_secret_value"):
-        return str(value.get_secret_value()).strip()
-    return str(value).strip()
+    if isinstance(value, SecretStr):
+        return value.get_secret_value().strip()
+    return value.strip()
 
 
-def _state_redis_getter(settings: Settings) -> Any:
-    def _getter() -> Any | None:
+def _state_redis_getter(settings: Settings) -> Callable[[], NotificationRedisClient | None]:
+    def _getter() -> NotificationRedisClient | None:
         if not settings.redis_state_url:
             return None
         from src.agentic.core.redis import get_async_redis_client
 
-        return get_async_redis_client(settings.redis_state_url)
+        return cast(
+            NotificationRedisClient | None,
+            get_async_redis_client(settings.redis_state_url),
+        )
 
     return _getter
 
@@ -58,7 +65,7 @@ def _state_redis_getter(settings: Settings) -> Any:
 def _build_channels(
     settings: Settings,
     *,
-    redis_getter: Any,
+    redis_getter: Callable[[], NotificationRedisClient | None],
 ) -> dict[NotificationChannelName, NotificationChannel]:
     allow_http = not is_strict_env(settings)
     channels: dict[NotificationChannelName, NotificationChannel] = {}
@@ -227,7 +234,7 @@ class NotificationService:
                     event_type=sanitized.event_type,
                 ).inc()
             return outcome
-        except Exception as exc:
+        except (RedisError, OSError, RuntimeError, ValueError, TypeError) as exc:
             OBSERVABILITY_ERRORS_TOTAL.labels(component="notifications").inc()
             logger.error("Failed to enqueue notification event '%s': %s", sanitized.event_type, exc)
             return "error"
@@ -303,7 +310,7 @@ class NotificationService:
         )
         return await channel.send(event)
 
-    async def status_snapshot(self) -> dict[str, Any]:
+    async def status_snapshot(self) -> dict[str, object]:
         """Return redacted operational status for admin inspection."""
         channels_status: dict[str, dict[str, object]] = {}
         for name in ALL_CHANNELS:
@@ -318,7 +325,7 @@ class NotificationService:
         q_depth, dlq_depth = 0, 0
         try:
             q_depth, dlq_depth = await self._queue.depths()
-        except Exception as exc:
+        except (RedisError, OSError, RuntimeError, ValueError, TypeError) as exc:
             logger.warning("Failed to inspect notification queue depth: %s", exc)
         return {
             "enabled": self._settings.notifications_enabled,

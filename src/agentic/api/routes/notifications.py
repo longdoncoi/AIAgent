@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
@@ -32,8 +31,8 @@ class NotificationDLQReplayRequest(BaseModel):
 
 @router.get("/status")
 async def notification_status_endpoint(
-    current_user: dict[str, Any] = Depends(require_platform_admin()),
-) -> dict[str, Any]:
+    current_user: dict[str, object] = Depends(require_platform_admin()),
+) -> dict[str, object]:
     """Return redacted channel configuration, circuit breaker state, and queue depths."""
     del current_user
     return await get_notification_service().status_snapshot()
@@ -42,8 +41,8 @@ async def notification_status_endpoint(
 @router.post("/test")
 async def notification_test_endpoint(
     req: NotificationTestRequest,
-    current_user: dict[str, Any] = Depends(require_platform_admin()),
-) -> dict[str, Any]:
+    current_user: dict[str, object] = Depends(require_platform_admin()),
+) -> dict[str, object]:
     """Send an immediate test notification bypassing dedup and report provider outcome."""
     actor_id = str(current_user.get("user_id") or "platform_admin")
     result = await get_notification_service().send_direct_test(
@@ -63,8 +62,8 @@ async def notification_test_endpoint(
 @router.get("/dlq")
 async def notification_dlq_list_endpoint(
     limit: int = Query(default=50, ge=1, le=100),
-    current_user: dict[str, Any] = Depends(require_platform_admin()),
-) -> dict[str, Any]:
+    current_user: dict[str, object] = Depends(require_platform_admin()),
+) -> dict[str, object]:
     """List recent failed notification envelopes held in the dead-letter stream."""
     del current_user
     items = await get_notification_service().queue.list_dlq(limit=limit)
@@ -74,8 +73,8 @@ async def notification_dlq_list_endpoint(
 @router.post("/dlq/replay")
 async def notification_dlq_replay_endpoint(
     req: NotificationDLQReplayRequest,
-    current_user: dict[str, Any] = Depends(require_platform_admin()),
-) -> dict[str, Any]:
+    current_user: dict[str, object] = Depends(require_platform_admin()),
+) -> dict[str, object]:
     """Re-enqueue one DLQ entry or a bounded batch and record an audit event."""
     actor_id = str(current_user.get("user_id") or "platform_admin")
     replayed = await get_notification_service().queue.replay_dlq(

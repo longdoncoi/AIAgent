@@ -6,7 +6,6 @@ import json
 import logging
 import os
 from datetime import UTC, datetime
-from typing import Any
 
 from opentelemetry import trace
 
@@ -48,7 +47,7 @@ class JsonLogFormatter(logging.Formatter):
             or "agentic-platform"
         )
         environment = self._environment or os.getenv("ENVIRONMENT", "").strip() or "unknown"
-        payload: dict[str, Any] = {
+        payload: dict[str, object] = {
             "timestamp": datetime.fromtimestamp(record.created, tz=UTC).isoformat(),
             "level": record.levelname,
             "severity_text": record.levelname,

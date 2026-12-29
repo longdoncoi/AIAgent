@@ -682,10 +682,15 @@ def test_scheduled_retention_failure_is_logged_as_warning_and_counted(
     )
     metric = OBSERVABILITY_ERRORS_TOTAL.labels(component="checkpoint_retention")
     before = metric._value.get()
-    with caplog.at_level(logging.WARNING, logger="src.agentic.api.main"):
+    with caplog.at_level(logging.WARNING, logger="agentic-platform"):
         asyncio.run(main_mod._run_retention_cleanup(stop))
     assert metric._value.get() == before + 1
     assert any(
         "Scheduled Postgres checkpoint cleanup failed" in record.getMessage()
         for record in caplog.records
     )
+
+
+def test_alembic_file_config_preserves_existing_loggers() -> None:
+    env_text = Path("migrations/env.py").read_text(encoding="utf-8")
+    assert "disable_existing_loggers=False" in env_text

@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import logging
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import Literal
 
 from fastapi import APIRouter, Header, HTTPException, status
 from pydantic import BaseModel, Field
@@ -171,7 +171,7 @@ def _build_events(payload: AlertmanagerWebhookPayload) -> list[NotificationEvent
 async def alertmanager_webhook_endpoint(
     payload: AlertmanagerWebhookPayload,
     authorization: str | None = Header(default=None),
-) -> dict[str, Any]:
+) -> dict[str, object]:
     """Receive internal Alertmanager notifications and enqueue them for fan-out."""
     settings = get_settings()
     if not settings.alertmanager_webhook_enabled:

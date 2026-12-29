@@ -7,7 +7,11 @@ import json
 import logging
 import time
 from collections import deque
-from typing import Any
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from typing import Protocol, cast
+
+from pydantic import ValidationError
+from redis.exceptions import RedisError
 
 from src.agentic.core.config import Settings, is_strict_env
 from src.agentic.notifications.models import (
@@ -33,7 +37,74 @@ return moved
 """
 
 
-def _decode(raw: Any) -> str:
+class NotificationRedisClient(Protocol):
+    def get(self, key: str) -> Awaitable[str | bytes | None]: ...
+    def set(
+        self,
+        key: str,
+        value: str,
+        *,
+        nx: bool = False,
+        ex: int | None = None,
+    ) -> Awaitable[object]: ...
+    def delete(self, key: str) -> Awaitable[object]: ...
+    def xgroup_create(
+        self,
+        name: str,
+        groupname: str,
+        id: str = "0",
+        mkstream: bool = False,
+    ) -> Awaitable[object]: ...
+    def xadd(
+        self,
+        name: str,
+        fields: dict[str, str],
+        *,
+        maxlen: int | None = None,
+        approximate: bool = True,
+    ) -> Awaitable[object]: ...
+    def xreadgroup(
+        self,
+        groupname: str,
+        consumername: str,
+        streams: dict[str, str],
+        *,
+        count: int = 10,
+        block: int = 1000,
+    ) -> Awaitable[object]: ...
+    def xautoclaim(
+        self,
+        name: str,
+        groupname: str,
+        consumername: str,
+        *,
+        min_idle_time: int = 30_000,
+        start_id: str = "0-0",
+        count: int = 10,
+    ) -> Awaitable[object]: ...
+    def xack(self, name: str, groupname: str, entry_id: str) -> Awaitable[object]: ...
+    def zadd(self, name: str, mapping: dict[str, float]) -> Awaitable[object]: ...
+    def eval(
+        self,
+        script: str,
+        numkeys: int,
+        *args: str | float | int,
+    ) -> Awaitable[object]: ...
+    def xrevrange(self, name: str, *, count: int = 50) -> Awaitable[object]: ...
+    def xrange(
+        self,
+        name: str,
+        *,
+        min: str = "-",
+        max: str = "+",
+        count: int = 50,
+    ) -> Awaitable[object]: ...
+    def xdel(self, name: str, entry_id: str) -> Awaitable[object]: ...
+    def xlen(self, name: str) -> Awaitable[int]: ...
+    def zcard(self, name: str) -> Awaitable[int]: ...
+
+
+def _decode(raw: object) -> str:
     if isinstance(raw, bytes):
         return raw.decode("utf-8")
     return str(raw)
@@ -46,7 +117,7 @@ class NotificationQueue:
         self,
         settings: Settings,
         *,
-        redis_client_getter: Any | None = None,
+        redis_client_getter: Callable[[], NotificationRedisClient | None] | None = None,
         consumer_name: str = "api-notifier-1",
     ) -> None:
         self._settings = settings
@@ -63,20 +134,23 @@ class NotificationQueue:
             maxsize=settings.notification_stream_maxlen
         )
         self._local_retry: list[tuple[float, QueuedNotificationEnvelope]] = []
-        self._local_dlq: deque[dict[str, Any]] = deque(maxlen=settings.notification_dlq_maxlen)
+        self._local_dlq: deque[dict[str, object]] = deque(maxlen=settings.notification_dlq_maxlen)
         self._local_dedup: dict[str, float] = {}
         self._local_seq = 0
 
-    def _redis(self) -> Any | None:
+    def _redis(self) -> NotificationRedisClient | None:
         if callable(self._redis_client_getter):
             return self._redis_client_getter()
         if not self._settings.redis_state_url:
             return None
         from src.agentic.core.redis import get_async_redis_client
 
-        return get_async_redis_client(self._settings.redis_state_url)
+        return cast(
+            NotificationRedisClient | None,
+            get_async_redis_client(self._settings.redis_state_url),
+        )
 
-    async def _ensure_group(self, redis_cli: Any) -> None:
+    async def _ensure_group(self, redis_cli: NotificationRedisClient) -> None:
         if self._group_ready:
             return
         try:
@@ -86,7 +160,7 @@ class NotificationQueue:
                 id="0",
                 mkstream=True,
             )
-        except Exception as exc:
+        except (RedisError, RuntimeError) as exc:
             if "BUSYGROUP" not in str(exc):
                 raise
         self._group_ready = True
@@ -209,32 +283,38 @@ class NotificationQueue:
             start_id="0-0",
             count=count,
         )
-        if not result or len(result) < 2:
+        if not isinstance(result, Sequence) or isinstance(result, (str, bytes)) or len(result) < 2:
             return []
         entries = result[1]
         return self._parse_entries(entries)
 
-    def _parse_stream_response(self, resp: Any) -> list[tuple[str, QueuedNotificationEnvelope]]:
-        if not resp:
+    def _parse_stream_response(self, resp: object) -> list[tuple[str, QueuedNotificationEnvelope]]:
+        if not resp or not isinstance(resp, Sequence) or isinstance(resp, (str, bytes)):
             return []
         parsed: list[tuple[str, QueuedNotificationEnvelope]] = []
-        for _stream, entries in resp:
-            parsed.extend(self._parse_entries(entries))
+        for item in resp:
+            if isinstance(item, Sequence) and not isinstance(item, (str, bytes)) and len(item) >= 2:
+                parsed.extend(self._parse_entries(item[1]))
         return parsed
 
-    def _parse_entries(self, entries: Any) -> list[tuple[str, QueuedNotificationEnvelope]]:
+    def _parse_entries(self, entries: object) -> list[tuple[str, QueuedNotificationEnvelope]]:
+        if not entries or not isinstance(entries, Sequence) or isinstance(entries, (str, bytes)):
+            return []
         parsed: list[tuple[str, QueuedNotificationEnvelope]] = []
-        for entry_id, fields in entries or []:
+        for entry in entries:
+            if not isinstance(entry, Sequence) or isinstance(entry, (str, bytes)) or len(entry) < 2:
+                continue
+            entry_id, fields = entry[0], entry[1]
             eid = _decode(entry_id)
-            raw_payload: Any = None
-            if isinstance(fields, dict):
+            raw_payload: object = None
+            if isinstance(fields, Mapping):
                 raw_payload = fields.get("payload") or fields.get(b"payload")
             if raw_payload is None:
                 continue
             try:
                 envelope = QueuedNotificationEnvelope.model_validate_json(_decode(raw_payload))
                 parsed.append((eid, envelope))
-            except Exception as exc:
+            except (ValidationError, ValueError, TypeError) as exc:
                 logger.warning("Skipping malformed notification stream entry %s: %s", eid, exc)
         return parsed
 
@@ -273,7 +353,7 @@ class NotificationQueue:
                 batch_size,
                 self._settings.notification_stream_maxlen,
             )
-            return int(moved or 0)
+            return int(str(moved or 0))
         moved = 0
         still_waiting: list[tuple[float, QueuedNotificationEnvelope]] = []
         for due_at, env in self._local_retry:
@@ -319,24 +399,30 @@ class NotificationQueue:
             }
         )
 
-    async def list_dlq(self, *, limit: int = 50) -> list[dict[str, Any]]:
+    async def list_dlq(self, *, limit: int = 50) -> list[dict[str, object]]:
         capped = max(1, min(limit, 100))
         redis_cli = self._redis()
         if redis_cli is not None:
             rows = await redis_cli.xrevrange(self._dlq_key, count=capped)
-            out: list[dict[str, Any]] = []
-            for entry_id, fields in rows or []:
-                raw_payload = fields.get("payload") or fields.get(b"payload")
-                raw_failed_at = fields.get("failed_at") or fields.get(b"failed_at")
-                if raw_payload is None:
-                    continue
-                out.append(
-                    {
-                        "entry_id": _decode(entry_id),
-                        "failed_at": float(_decode(raw_failed_at)) if raw_failed_at else None,
-                        "envelope": json.loads(_decode(raw_payload)),
-                    }
-                )
+            out: list[dict[str, object]] = []
+            if isinstance(rows, Sequence) and not isinstance(rows, (str, bytes)):
+                for row in rows:
+                    if not isinstance(row, Sequence) or isinstance(row, (str, bytes)) or len(row) < 2:
+                        continue
+                    entry_id, fields = row[0], row[1]
+                    if not isinstance(fields, Mapping):
+                        continue
+                    raw_payload = fields.get("payload") or fields.get(b"payload")
+                    raw_failed_at = fields.get("failed_at") or fields.get(b"failed_at")
+                    if raw_payload is None:
+                        continue
+                    out.append(
+                        {
+                            "entry_id": _decode(entry_id),
+                            "failed_at": float(_decode(raw_failed_at)) if raw_failed_at else None,
+                            "envelope": json.loads(_decode(raw_payload)),
+                        }
+                    )
             return out
         return list(reversed(list(self._local_dlq)[-capped:]))
 
@@ -350,25 +436,31 @@ class NotificationQueue:
                 rows = await redis_cli.xrange(self._dlq_key, min=entry_id, max=entry_id, count=1)
             else:
                 rows = await redis_cli.xrange(self._dlq_key, count=max(1, min(limit, 100)))
-            for raw_id, fields in rows or []:
-                raw_payload = fields.get("payload") or fields.get(b"payload")
-                if raw_payload is None:
-                    continue
-                env = QueuedNotificationEnvelope.model_validate_json(_decode(raw_payload))
-                reset_env = env.model_copy(
-                    update={"attempts_by_channel": {}, "enqueued_at": time.time()}
-                )
-                await redis_cli.xadd(
-                    self._stream_key,
-                    {"payload": reset_env.model_dump_json()},
-                    maxlen=self._settings.notification_stream_maxlen,
-                    approximate=True,
-                )
-                await redis_cli.xdel(self._dlq_key, raw_id)
-                replayed += 1
+            if isinstance(rows, Sequence) and not isinstance(rows, (str, bytes)):
+                for row in rows:
+                    if not isinstance(row, Sequence) or isinstance(row, (str, bytes)) or len(row) < 2:
+                        continue
+                    raw_id, fields = row[0], row[1]
+                    if not isinstance(fields, Mapping):
+                        continue
+                    raw_payload = fields.get("payload") or fields.get(b"payload")
+                    if raw_payload is None:
+                        continue
+                    env = QueuedNotificationEnvelope.model_validate_json(_decode(raw_payload))
+                    reset_env = env.model_copy(
+                        update={"attempts_by_channel": {}, "enqueued_at": time.time()}
+                    )
+                    await redis_cli.xadd(
+                        self._stream_key,
+                        {"payload": reset_env.model_dump_json()},
+                        maxlen=self._settings.notification_stream_maxlen,
+                        approximate=True,
+                    )
+                    await redis_cli.xdel(self._dlq_key, _decode(raw_id))
+                    replayed += 1
             return replayed
 
-        remaining: deque[dict[str, Any]] = deque(maxlen=self._settings.notification_dlq_maxlen)
+        remaining: deque[dict[str, object]] = deque(maxlen=self._settings.notification_dlq_maxlen)
         for item in self._local_dlq:
             match = (entry_id is None and replayed < limit) or (item["entry_id"] == entry_id)
             if match:

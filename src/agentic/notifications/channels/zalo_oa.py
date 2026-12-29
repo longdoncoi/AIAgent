@@ -6,10 +6,12 @@ import asyncio
 import json
 import logging
 import uuid
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
-from typing import Any
+from typing import Protocol
 
 import httpx
+from redis.exceptions import RedisError
 
 from src.agentic.notifications.channels.base import build_async_client, parse_retry_after
 from src.agentic.notifications.formatting import Locale, build_zalo_messages
@@ -36,6 +38,24 @@ return 0
 """
 
 
+class _ZaloRedisClient(Protocol):
+    def get(self, key: str) -> Awaitable[str | bytes | None]: ...
+    def set(
+        self,
+        key: str,
+        value: str,
+        *,
+        nx: bool = False,
+        ex: int | None = None,
+    ) -> Awaitable[object]: ...
+    def eval(
+        self,
+        script: str,
+        numkeys: int,
+        *args: str | float | int,
+    ) -> Awaitable[object]: ...
+
+
 class ZaloOAChannel:
     """Delivers CS messages via Zalo OA API v3 with safe single-use refresh rotation."""
 
@@ -55,7 +75,7 @@ class ZaloOAChannel:
         locale: Locale = "vi",
         timeout_seconds: float = 8.0,
         allow_http: bool = False,
-        redis_client_getter: Any | None = None,
+        redis_client_getter: Callable[[], _ZaloRedisClient | None] | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self._access_token = access_token.strip()
@@ -98,7 +118,7 @@ class ZaloOAChannel:
             (self._access_token, self._refresh_token, self._app_secret),
         )
 
-    def _redis(self) -> Any | None:
+    def _redis(self) -> _ZaloRedisClient | None:
         return self._redis_client_getter() if callable(self._redis_client_getter) else None
 
     async def _load_tokens(self) -> tuple[str, str]:
@@ -113,7 +133,7 @@ class ZaloOAChannel:
                     if access and refresh:
                         self._access_token = access
                         self._refresh_token = refresh
-            except Exception as exc:
+            except (RedisError, OSError, RuntimeError, ValueError, TypeError) as exc:
                 logger.warning("Could not read Zalo OA tokens from Redis: %s", self._mask(str(exc)))
         return self._access_token, self._refresh_token
 
@@ -129,7 +149,7 @@ class ZaloOAChannel:
                         {"access_token": access_token, "refresh_token": refresh_token}
                     ),
                 )
-            except Exception as exc:
+            except (RedisError, OSError, RuntimeError, ValueError, TypeError) as exc:
                 logger.warning("Could not persist rotated Zalo OA tokens to Redis: %s", self._mask(str(exc)))
 
     async def _refresh_access_token(self, stale_access_token: str) -> bool:
@@ -147,7 +167,7 @@ class ZaloOAChannel:
                         await asyncio.sleep(0.3)
                         new_access, _ = await self._load_tokens()
                         return bool(new_access and new_access != stale_access_token)
-                except Exception as exc:
+                except (RedisError, OSError, RuntimeError, ValueError, TypeError) as exc:
                     logger.warning("Zalo OA Redis lock failed: %s", self._mask(str(exc)))
             try:
                 current_access, current_refresh = await self._load_tokens()
@@ -174,7 +194,7 @@ class ZaloOAChannel:
                     return False
                 await self._store_tokens(new_access, new_refresh)
                 return True
-            except Exception as exc:
+            except (httpx.HTTPError, RedisError, OSError, RuntimeError, ValueError, TypeError) as exc:
                 logger.warning("Zalo OA token refresh failed: %s", self._mask(str(exc)))
                 return False
             finally:
@@ -206,7 +226,7 @@ class ZaloOAChannel:
                 error_message=self._mask(str(exc) or "Zalo OA transport error"),
             )
 
-        data: dict[str, Any] = {}
+        data: dict[str, object] = {}
         try:
             parsed = resp.json()
             if isinstance(parsed, dict):

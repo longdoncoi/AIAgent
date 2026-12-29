@@ -13,6 +13,9 @@ Verify against the current revision. Add only confirmed, reusable failures with 
 - Windows pytest-cov stall → iterate with --no-cov. Allow at least 25 minutes for full coverage. For a near miss check the exact per-file percentage in the coverage checker.
 - uv settings warning → check `uv --version` against the project and CI before changing pyproject.toml or the lockfile. Use `uv run --no-sync` with the project environment.
 - CI-only mypy error in DeepEval → compare installed extras and TYPE_CHECKING paths. Keep eval exports lazy and prerequisites lightweight. Smoke search uses asearch_policy with neural reranking disabled.
+- Pre-push prevention → run `uv run --no-sync python scripts/preflight_ci.py` (enabled via `git config core.hooksPath .githooks`) before pushing. It covers Gitleaks, `uv lock --check`, Ruff, mypy, architecture contract, Bandit, quality budgets, and deploy YAML invariants.
+- Muted `agentic-platform` logs / `caplog` miss after migrations → `migrations/env.py` must pass `disable_existing_loggers=False` to `fileConfig(...)` so Alembic never disables already-imported loggers.
+- Lifespan/finalize test fails with `AttributeError` or extra background task → update `SimpleNamespace` fakes and scheduled task assertions when adding `Settings` fields or background hooks.
 
 ## Persistence and delivery
 

@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Sequence
-from typing import Any
 
 from opentelemetry import trace
 
@@ -53,8 +52,8 @@ def set_genai_span_attributes(
     tenant_id: str | None = None,
     tags: Sequence[str] | None = None,
     run_kind: str = "llm",
-    prompts: Any | None = None,
-    completions: Any | None = None,
+    prompts: object | None = None,
+    completions: object | None = None,
     settings: Settings | None = None,
 ) -> None:
     """Attach vendor-neutral ``gen_ai.*`` plus Langfuse/LangSmith span attributes.
@@ -94,7 +93,7 @@ def set_genai_span_attributes(
     if agent_name:
         span.set_attribute("agent.name", str(agent_name))
 
-    invocation_params: dict[str, Any] = {}
+    invocation_params: dict[str, float | int] = {}
     if temperature is not None:
         span.set_attribute("gen_ai.request.temperature", float(temperature))
         invocation_params["temperature"] = float(temperature)

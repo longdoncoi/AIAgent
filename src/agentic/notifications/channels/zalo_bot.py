@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 import httpx
 
 from src.agentic.notifications.channels.base import build_async_client, parse_retry_after
@@ -84,7 +82,7 @@ class ZaloBotChannel:
                     error_message=self._mask(str(exc) or "Zalo Bot transport error"),
                 )
 
-            data: dict[str, Any] = {}
+            data: dict[str, object] = {}
             try:
                 parsed = resp.json()
                 if isinstance(parsed, dict):

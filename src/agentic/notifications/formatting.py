@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import html
 from datetime import UTC, datetime, timedelta, timezone
-from typing import Any, Literal
+from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from src.agentic.notifications.models import NotificationEvent, NotificationSeverity
@@ -161,13 +161,13 @@ def _status_banner(event: NotificationEvent, locale: Locale) -> tuple[str, str]:
     return badge, f"{emoji} {labels[event.status]}"
 
 
-def build_slack_payload(event: NotificationEvent, *, locale: Locale = "vi") -> dict[str, Any]:
+def build_slack_payload(event: NotificationEvent, *, locale: Locale = "vi") -> dict[str, object]:
     """Build a Slack Incoming Webhook Block Kit payload with escaped ``mrkdwn``."""
     labels = _LABELS[locale]
     _, status_text = _status_banner(event, locale)
     header_text = f"{status_text} | {event.title}"[:150]
     fallback = f"[{event.severity.upper()}] {event.title}: {event.summary}"[:2900]
-    blocks: list[dict[str, Any]] = [
+    blocks: list[dict[str, object]] = [
         {
             "type": "header",
             "text": {"type": "plain_text", "text": header_text, "emoji": True},

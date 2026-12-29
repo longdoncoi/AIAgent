@@ -4,9 +4,9 @@ import functools
 import logging
 import os
 import socket
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, Protocol
 
 from langgraph.errors import GraphInterrupt
 from opentelemetry import trace
@@ -21,9 +21,14 @@ from src.agentic.observability.metrics import OBSERVABILITY_ERRORS_TOTAL
 
 logger = logging.getLogger(__name__)
 
-_otlp_logger_provider: Any | None = None
+class _FlushableProvider(Protocol):
+    def force_flush(self) -> bool: ...
+    def shutdown(self) -> None: ...
+
+
+_otlp_logger_provider: _FlushableProvider | None = None
 _otlp_log_handler: logging.Handler | None = None
-_otlp_meter_provider: Any | None = None
+_otlp_meter_provider: _FlushableProvider | None = None
 
 
 def _parse_resource_attributes(raw: str) -> dict[str, str]:
@@ -86,7 +91,7 @@ def _configure_otlp_logs(cfg: Settings, resource: Resource) -> None:
         _otlp_logger_provider = provider
         _otlp_log_handler = handler
         logger.info("Initialized OTLPLogExporter to %s", cfg.otel_exporter_otlp_endpoint)
-    except Exception as exc:
+    except (ImportError, OSError, RuntimeError, ValueError, TypeError) as exc:
         OBSERVABILITY_ERRORS_TOTAL.labels(component="otel_logs").inc()
         logger.warning("OTLPLogExporter unavailable: %s", exc)
 
@@ -113,7 +118,7 @@ def _configure_otlp_metrics(cfg: Settings, resource: Resource) -> None:
         metrics.set_meter_provider(provider)
         _otlp_meter_provider = provider
         logger.info("Initialized OTLPMetricExporter to %s", cfg.otel_exporter_otlp_endpoint)
-    except Exception as exc:
+    except (ImportError, OSError, RuntimeError, ValueError, TypeError) as exc:
         OBSERVABILITY_ERRORS_TOTAL.labels(component="otel_metrics").inc()
         logger.warning("OTLPMetricExporter unavailable: %s", exc)
 
@@ -184,14 +189,14 @@ def shutdown_tracing() -> bool:
         try:
             _otlp_logger_provider.force_flush()
             _otlp_logger_provider.shutdown()
-        except Exception as exc:
+        except (OSError, RuntimeError, ValueError, TypeError) as exc:
             logger.debug("Error shutting down OTLP LoggerProvider: %s", exc)
         _otlp_logger_provider = None
     if _otlp_meter_provider is not None:
         try:
             _otlp_meter_provider.force_flush()
             _otlp_meter_provider.shutdown()
-        except Exception as exc:
+        except (OSError, RuntimeError, ValueError, TypeError) as exc:
             logger.debug("Error shutting down OTLP MeterProvider: %s", exc)
         _otlp_meter_provider = None
 
@@ -217,7 +222,7 @@ def get_tracer(name: str = "agentic-platform") -> trace.Tracer:
 
 @asynccontextmanager
 async def trace_span(
-    name: str, attributes: dict[str, Any] | None = None
+    name: str, attributes: Mapping[str, object] | None = None
 ) -> AsyncIterator[trace.Span]:
     """Async context manager for tracing a specific code block."""
     tracer = get_tracer()
@@ -267,6 +272,6 @@ def inject_trace_context(carrier: dict[str, str]) -> None:
         TraceContextTextMapPropagator().inject(carrier)
 
 
-def extract_trace_context(carrier: Any) -> Any:
+def extract_trace_context(carrier: Mapping[str, str]) -> object:
     """Extracts OpenTelemetry context from request headers/carrier."""
     return TraceContextTextMapPropagator().extract(carrier=carrier)
