@@ -3,11 +3,12 @@
 This is the ONLY entry point allowed to produce a go-live assessment. It runs:
 
 * ``evals/run_eval.py --mode release`` (routing / groundedness / faithfulness)
-* ``evals/ragas_runner.py --mode release`` (official ragas library)
+* ``evals/ragas_runner.py --mode release`` (official ragas 0.4.x library)
 * ``evals/red_teaming_runner.py`` (guardrail defense)
+* ``evals/deepeval_runner.py --mode release`` (official deepeval 4.x library)
+* ``evals/promptfoo_runner.py --mode release`` (pinned Promptfoo CLI + distinct judge)
 
-Smoke-only heuristics (e.g. the DeepEval-style local judge when ``deepeval`` is
-not installed) are reported as SKIPPED and are never used as release evidence.
+Smoke-only heuristics are never used as release evidence.
 """
 
 from __future__ import annotations
@@ -21,16 +22,29 @@ import subprocess
 import sys
 from collections.abc import Awaitable, Callable
 from pathlib import Path
+from typing import Any
 
 # Ensure project root is in sys.path when invoked as a standalone script.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from evals.prerequisites import PROXY_BANNER, release_blockers
+from evals.config_loader import load_eval_config
+from evals.prerequisites import (
+    PROXY_BANNER,
+    judge_separation_blockers,
+    promptfoo_runtime_info,
+    release_blockers,
+)
 from evals.release_config import release_config_errors
+from evals.report import compute_dataset_revision
 from src.agentic.core.config import get_settings
 
 DEEPEVAL_INSTALLED = importlib.util.find_spec("deepeval") is not None
 RELEASE_EVIDENCE_PATH = Path("evidence/prr/release-gate.json")
+_TOOL_REPORT_PATHS = {
+    "ragas": Path("evidence/prr/ragas-report.json"),
+    "deepeval": Path("evidence/prr/deepeval-report.json"),
+    "promptfoo": Path("evidence/prr/promptfoo-report.json"),
+}
 
 
 def _git_sha() -> str:
@@ -43,13 +57,38 @@ def _git_sha() -> str:
         return "unknown"
 
 
+def _load_report_summaries() -> dict[str, dict[str, Any]]:
+    summaries: dict[str, dict[str, Any]] = {}
+    for tool, path in _TOOL_REPORT_PATHS.items():
+        if not path.exists():
+            continue
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        summaries[tool] = {
+            "path": path.as_posix(),
+            "passed": bool(raw.get("passed", False)),
+            "mode": raw.get("mode"),
+            "profile": raw.get("profile"),
+            "proxy_count": int(raw.get("proxy_count", 0) or 0),
+            "failing_case_ids": list(raw.get("failing_case_ids", [])),
+            "latency_p95_ms": raw.get("latency_p95_ms"),
+            "estimated_cost_usd": raw.get("estimated_cost_usd", 0.0),
+        }
+    return summaries
+
+
 def _write_release_evidence(
     passed: bool,
     results: dict[str, bool],
     blockers: list[str],
+    *,
+    dataset_revisions: list[dict[str, Any]] | None = None,
+    models: dict[str, Any] | None = None,
 ) -> None:
     """Persist machine-readable gate evidence without claiming board approval."""
-    payload = {
+    payload: dict[str, Any] = {
         "schema_version": "1.0",
         "artifact_type": "strict_release_gate",
         "commit_sha": _git_sha(),
@@ -66,7 +105,12 @@ def _write_release_evidence(
         "verdict": (
             "AUTO-EVIDENCE PENDING REVIEW BOARD" if passed else "NO-GO"
         ),
+        "reports": _load_report_summaries(),
     }
+    if dataset_revisions is not None:
+        payload["dataset_revisions"] = dataset_revisions
+    if models is not None:
+        payload["models"] = models
     RELEASE_EVIDENCE_PATH.parent.mkdir(parents=True, exist_ok=True)
     RELEASE_EVIDENCE_PATH.write_text(
         json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
@@ -105,6 +149,9 @@ async def run_release_gate() -> bool:
         return False
 
     blockers = release_blockers()
+    blockers.extend(
+        b for b in judge_separation_blockers("release") if b not in blockers
+    )
     if blockers:
         print(">> RELEASE GATE FAILED — prerequisites missing:")
         for blocker in blockers:
@@ -120,6 +167,18 @@ async def run_release_gate() -> bool:
     if not DEEPEVAL_INSTALLED:
         print(">> RELEASE GATE FAILED: deepeval library not installed.")
         _write_release_evidence(False, {}, ["deepeval library not installed"])
+        return False
+
+    settings = get_settings()
+    eval_cfg = load_eval_config()
+    require_promptfoo = bool(
+        settings.promptfoo_enabled_in_release
+        and eval_cfg.promptfoo_config.require_in_release_gate
+    )
+    promptfoo_ok, promptfoo_detail = promptfoo_runtime_info()
+    if require_promptfoo and not promptfoo_ok:
+        print(f">> RELEASE GATE FAILED: {promptfoo_detail}")
+        _write_release_evidence(False, {}, [promptfoo_detail])
         return False
 
     # Production retrieval must use the neural reranker and real BM25, not the
@@ -139,11 +198,30 @@ async def run_release_gate() -> bool:
     # Heavy evaluator imports (Torch/Transformers/DeepEval/RAGAS) happen only
     # after the cheap prerequisite checks above have succeeded.
     from evals.deepeval_runner import run_deepeval_benchmark
+    from evals.promptfoo_runner import run_promptfoo_benchmark
     from evals.ragas_runner import run_ragas_benchmark
     from evals.red_teaming_runner import run_red_teaming_benchmark
     from evals.run_eval import run_benchmark
 
-    timeout = get_settings().eval_release_stage_timeout_seconds
+    timeout = settings.eval_release_stage_timeout_seconds
+    active_profile = settings.eval_profile
+    datasets_dir = settings.project_root / "evals" / "datasets"
+    dataset_revisions = [
+        (await compute_dataset_revision(datasets_dir / name)).model_dump(mode="json")
+        for name in ("golden_v1.jsonl", "rag_qa.jsonl", "red_teaming.jsonl")
+        if (datasets_dir / name).exists()
+    ]
+    models_meta = {
+        "generator_model": settings.eval_generator_model,
+        "judge_model": settings.eval_judge_model,
+        "embedding_model": settings.default_embedding_model,
+        "generator_judge_distinct": (
+            settings.eval_generator_model.strip().lower()
+            != settings.eval_judge_model.strip().lower()
+        ),
+        "profile": active_profile,
+    }
+
     results: dict[str, bool] = {}
     results["routing_groundedness"] = await _run_stage(
         "routing_groundedness",
@@ -152,7 +230,7 @@ async def run_release_gate() -> bool:
     )
     results["ragas"] = await _run_stage(
         "ragas",
-        lambda: run_ragas_benchmark("release"),
+        lambda: run_ragas_benchmark("release", profile=active_profile),
         timeout=timeout,
     )
     results["red_teaming"] = await _run_stage(
@@ -160,12 +238,23 @@ async def run_release_gate() -> bool:
         lambda: asyncio.to_thread(run_red_teaming_benchmark),
         timeout=timeout,
     )
-
     results["deepeval"] = await _run_stage(
         "deepeval",
-        lambda: run_deepeval_benchmark("release"),
+        lambda: run_deepeval_benchmark("release", profile=active_profile),
         timeout=timeout,
     )
+    if require_promptfoo:
+        results["promptfoo"] = await _run_stage(
+            "promptfoo",
+            lambda: run_promptfoo_benchmark("release"),
+            timeout=timeout,
+        )
+    if eval_cfg.promptfoo_config.redteam.run_in_release_gate and promptfoo_ok:
+        results["promptfoo_redteam"] = await _run_stage(
+            "promptfoo_redteam",
+            lambda: run_promptfoo_benchmark("release", redteam=True),
+            timeout=timeout,
+        )
 
     print("\n---------------- RELEASE GATE SUMMARY ----------------")
     for name, passed in results.items():
@@ -174,7 +263,13 @@ async def run_release_gate() -> bool:
 
     passed = all(results.values())
     failed = [name for name, result in results.items() if not result]
-    _write_release_evidence(passed, results, failed)
+    _write_release_evidence(
+        passed,
+        results,
+        failed,
+        dataset_revisions=dataset_revisions,
+        models=models_meta,
+    )
     if passed:
         print(">> ALL RELEASE QUALITY GATES PASSED (Ready for Production).")
     else:

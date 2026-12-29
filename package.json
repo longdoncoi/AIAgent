@@ -1,0 +1,17 @@
+{
+  "name": "agentic-platform-evals",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Pinned Promptfoo CLI tooling for AIAgent evaluation and local-only red teaming (never shipped in runtime images).",
+  "engines": {
+    "node": ">=22.22.2"
+  },
+  "scripts": {
+    "promptfoo:validate": "promptfoo validate config -c evals/promptfoo/promptfooconfig.yaml",
+    "promptfoo:eval": "promptfoo eval -c evals/promptfoo/promptfooconfig.yaml --no-cache --no-share -o evidence/prr/promptfoo-raw.json",
+    "promptfoo:redteam": "promptfoo redteam run -c evals/promptfoo/promptfooconfig.redteam.yaml --no-share -o evidence/prr/promptfoo-redteam-raw.json"
+  },
+  "devDependencies": {
+    "promptfoo": "0.128.0"
+  }
+}

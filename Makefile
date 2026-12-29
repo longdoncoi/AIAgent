@@ -1,4 +1,4 @@
-.PHONY: install infra-up infra-down serve-vllm serve-llama-chat serve-llama-embed serve-mcp serve-agents dev lint architecture audit test test-prepare eval eval-smoke eval-release eval-deep eval-ragas prr-evidence ingest docker-build load-test db-migrate db-upgrade clean memory-status pre-flight
+.PHONY: install infra-up infra-down serve-vllm serve-llama-chat serve-llama-embed serve-mcp serve-agents dev lint architecture audit test test-prepare eval eval-smoke eval-release eval-deep eval-deep-full eval-ragas eval-ragas-full eval-promptfoo eval-promptfoo-redteam prr-evidence ingest docker-build load-test db-migrate db-upgrade clean memory-status pre-flight
 
 PYTHON := uv run --no-sync python
 PYTEST := uv run --no-sync pytest
@@ -65,8 +65,20 @@ eval-release:
 eval-deep:
 	$(PYTHON) evals/deepeval_runner.py --mode smoke
 
+eval-deep-full:
+	$(PYTHON) evals/deepeval_runner.py --mode release --profile full
+
 eval-ragas:
 	$(PYTHON) evals/ragas_runner.py --mode smoke
+
+eval-ragas-full:
+	$(PYTHON) evals/ragas_runner.py --mode release --profile full
+
+eval-promptfoo:
+	$(PYTHON) evals/promptfoo_runner.py --mode smoke
+
+eval-promptfoo-redteam:
+	$(PYTHON) evals/promptfoo_runner.py --mode release --redteam
 
 prr-evidence:
 	$(PYTHON) scripts/generate_prr_evidence.py

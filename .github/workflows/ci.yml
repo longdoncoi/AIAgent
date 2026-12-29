@@ -168,7 +168,9 @@ jobs:
           ENABLE_DOCKER_SANDBOX: "false"
 
       - name: Run Smoke Quality Benchmark (NOT a release gate)
-        run: uv run --no-sync python evals/run_eval.py --mode smoke
+        run: |
+          uv run --no-sync python evals/run_eval.py --mode smoke
+          uv run --no-sync python evals/promptfoo_runner.py --mode smoke
         env:
           ENVIRONMENT: "test"
           CI: "true"
@@ -449,6 +451,15 @@ jobs:
       REQUIRE_NEURAL_RERANKER: "true"
       REQUIRE_MODEL_GATEWAY_READY: "true"
       RAG_DEFAULT_TENANT_ID: "release-eval"
+      DEEPEVAL_TELEMETRY_OPT_OUT: "YES"
+      DEEPEVAL_DISABLE_PROGRESS_BAR: "1"
+      DEEPEVAL_ERROR_REPORTING: "NO"
+      PROMPTFOO_DISABLE_TELEMETRY: "1"
+      PROMPTFOO_DISABLE_UPDATE: "1"
+      PROMPTFOO_DISABLE_ERROR_LOG: "1"
+      PROMPTFOO_NO_SHARE: "true"
+      PROMPTFOO_DISABLE_REMOTE_GENERATION: "true"
+      PROMPTFOO_DISABLE_REDTEAM_REMOTE_GENERATION: "true"
     steps:
       - name: Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -463,8 +474,21 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Set up Node.js (Promptfoo CLI)
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+
       - name: Install Release Dependencies (dev + eval + neural + real DeepEval)
         run: uv sync --frozen --extra dev --extra eval --extra neural --extra deepeval
+
+      - name: Install Pinned Promptfoo CLI (lockfile required, fail closed)
+        run: |
+          if [ ! -f package-lock.json ]; then
+            echo "::error::package-lock.json missing; run 'npm install --package-lock-only' on Node >=22.22.2 and commit it"
+            exit 1
+          fi
+          npm ci --ignore-scripts
 
       - name: Validate Strict Release Configuration
         # Fail before importing the application settings so operators see every
@@ -481,7 +505,11 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-gate-evidence-${{ github.sha }}
-          path: evidence/prr/release-gate.json
+          path: |
+            evidence/prr/release-gate.json
+            evidence/prr/ragas-report.json
+            evidence/prr/deepeval-report.json
+            evidence/prr/promptfoo-report.json
           if-no-files-found: warn
           retention-days: 90
 

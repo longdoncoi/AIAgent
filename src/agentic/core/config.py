@@ -364,6 +364,10 @@ class Settings(BaseSettings):
     # DeepEval & Advanced Quality Benchmarking
     eval_generator_model: str = "fast-llm"
     eval_judge_model: str = "reasoning-llm"
+    eval_require_distinct_judge: bool = True
+    eval_profile: Literal["core", "full"] = "full"
+    eval_max_concurrency: int = Field(default=4, ge=1, le=32)
+    eval_max_retries: int = Field(default=3, ge=0, le=10)
     eval_groundedness_threshold: float = 0.85
     eval_faithfulness_threshold: float = 0.85
     eval_routing_threshold: float = 0.95
@@ -372,6 +376,11 @@ class Settings(BaseSettings):
     eval_smoke_sample_timeout_seconds: float = Field(default=15.0, gt=0.0, le=120.0)
     eval_release_sample_timeout_seconds: float = Field(default=180.0, gt=0.0, le=600.0)
     eval_release_stage_timeout_seconds: float = Field(default=1800.0, ge=30.0, le=7200.0)
+
+    # Promptfoo CLI / container integration (isolated from runtime images)
+    promptfoo_bin: str = ""
+    promptfoo_docker_image: str = ""
+    promptfoo_enabled_in_release: bool = True
 
     # RAGAS Framework Quality Gate Thresholds
     ragas_faithfulness_threshold: float = 0.80

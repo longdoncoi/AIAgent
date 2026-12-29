@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import os
+import shutil
 import socket
+from pathlib import Path
 from urllib.parse import urlparse
 
+from evals.config_loader import load_eval_config, validate_generator_judge_separation
 from src.agentic.core.config import get_settings
 
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 PROXY_BANNER = "heuristic proxy — not a release-quality measurement"
 
 
@@ -47,6 +51,55 @@ def heuristic_mode_active() -> bool:
     )
 
 
+def promptfoo_runtime_info() -> tuple[bool, str]:
+    """Detect pinned Promptfoo CLI executable or configured digest-pinned image."""
+    settings = get_settings()
+    if settings.promptfoo_bin.strip():
+        candidate = Path(settings.promptfoo_bin.strip())
+        if candidate.exists():
+            return True, str(candidate)
+        found = shutil.which(settings.promptfoo_bin.strip())
+        if found:
+            return True, found
+        return False, f"configured promptfoo_bin not found: {settings.promptfoo_bin}"
+
+    local_bin_name = "promptfoo.cmd" if os.name == "nt" else "promptfoo"
+    local_node_bin = PROJECT_ROOT / "node_modules" / ".bin" / local_bin_name
+    if local_node_bin.exists():
+        return True, str(local_node_bin)
+
+    global_bin = shutil.which("promptfoo")
+    if global_bin:
+        return True, global_bin
+
+    docker_image = settings.promptfoo_docker_image.strip()
+    if docker_image:
+        if "@sha256:" not in docker_image:
+            return False, "promptfoo_docker_image must be digest-pinned with @sha256:"
+        docker_bin = shutil.which("docker")
+        if docker_bin:
+            return True, f"docker:{docker_image}"
+        return False, "promptfoo_docker_image configured but docker CLI not found"
+
+    return False, "promptfoo CLI not installed (run `npm ci` or configure PROMPTFOO_DOCKER_IMAGE)"
+
+
+def judge_separation_blockers(mode: str = "release") -> list[str]:
+    """Verify generator and judge model aliases are distinct in release mode."""
+    settings = get_settings()
+    cfg = load_eval_config()
+    enforce = bool(
+        settings.eval_require_distinct_judge
+        and cfg.evaluation_policy.enforce_distinct_generator_and_judge
+    )
+    return validate_generator_judge_separation(
+        settings.eval_generator_model,
+        settings.eval_judge_model,
+        mode=mode,
+        enforce=enforce,
+    )
+
+
 def release_blockers() -> list[str]:
     """List hard prerequisites for a release-quality evaluation run."""
     blockers: list[str] = []
@@ -70,4 +123,5 @@ def release_blockers() -> list[str]:
         blockers.append("FAST_HEURISTIC_PLANNER=true — planner routing is heuristic")
     if os.environ.get("ENVIRONMENT") == "test" or settings.environment == "test":
         blockers.append("ENVIRONMENT=test — release gate must run against production config")
+    blockers.extend(judge_separation_blockers("release"))
     return blockers

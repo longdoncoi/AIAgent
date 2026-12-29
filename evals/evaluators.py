@@ -5,6 +5,7 @@ import os
 
 from pydantic import BaseModel, Field
 
+from src.agentic.core.config import get_settings
 from src.agentic.llm.gateway import get_llm
 
 logger = logging.getLogger(__name__)
@@ -65,7 +66,12 @@ def evaluate_faithfulness(generated_answer: str, retrieved_context: str) -> floa
 
 
 async def evaluate_groundedness(
-    question: str, generated_answer: str, ground_truth: str, *, mode: str = "smoke"
+    question: str,
+    generated_answer: str,
+    ground_truth: str,
+    *,
+    mode: str = "smoke",
+    model_alias: str | None = None,
 ) -> float:
     """Mode-aware groundedness: judge failure in release mode is a hard error."""
     if not generated_answer.strip():
@@ -73,7 +79,8 @@ async def evaluate_groundedness(
 
     if os.environ.get("SKIP_LLM_JUDGE") != "true":
         try:
-            llm = get_llm(alias="reasoning-llm", temperature=0.0, max_tokens=512, timeout=120.0)
+            alias = model_alias or get_settings().eval_judge_model
+            llm = get_llm(alias=alias, temperature=0.0, max_tokens=512, timeout=120.0)
             structured_llm = llm.with_structured_output(GroundednessScore)
             prompt = (
                 f"Question: {question}\n\n"

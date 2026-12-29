@@ -33,6 +33,12 @@ ENV/
 .ruff_cache/
 .mypy_cache/
 .deepeval/
+.promptfoo/
+node_modules/
+evidence/prr/.promptfoo-tests/
+evidence/prr/*-raw.json
+evidence/prr/deepeval-raw/
+evidence/prr/*-smoke-report.json
 .coverage
 .coverage.*
 coverage.json
