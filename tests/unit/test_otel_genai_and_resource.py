@@ -5,11 +5,14 @@ from __future__ import annotations
 
 import json
 import logging
-from unittest.mock import MagicMock
+import sys
+import types
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 from src.agentic.core.config import Settings
+from src.agentic.observability import tracing
 from src.agentic.observability.genai_conventions import (
     hash_identifier,
     set_genai_span_attributes,
@@ -132,3 +135,156 @@ def test_json_log_formatter_includes_service_and_severity(monkeypatch: pytest.Mo
     assert "request_id" in payload
     assert "trace_id" in payload
     assert "span_id" in payload
+
+
+def test_parse_resource_attributes_skips_malformed_and_blank_pairs() -> None:
+    parsed = tracing._parse_resource_attributes("bad,empty=,=noval, ,team=platform")
+    assert parsed == {"team": "platform"}
+
+
+def test_configure_and_shutdown_otlp_logs_and_metrics_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = logging.getLogger()
+    existing_handlers = list(root.handlers)
+    monkeypatch.setattr(tracing, "_otlp_logger_provider", None)
+    monkeypatch.setattr(tracing, "_otlp_log_handler", None)
+    monkeypatch.setattr(tracing, "_otlp_meter_provider", None)
+
+    resource = build_otel_resource(Settings(environment="test"))
+    no_endpoint = Settings(
+        environment="test",
+        otel_logs_exporter_enabled=True,
+        otel_metrics_exporter_enabled=True,
+        otel_exporter_otlp_endpoint="",
+    )
+    tracing._configure_otlp_logs(no_endpoint, resource)
+    tracing._configure_otlp_metrics(no_endpoint, resource)
+    assert tracing._otlp_logger_provider is None
+    assert tracing._otlp_meter_provider is None
+
+    enabled_cfg = Settings(
+        environment="test",
+        otel_logs_exporter_enabled=True,
+        otel_metrics_exporter_enabled=True,
+        otel_exporter_otlp_endpoint="http://otel-collector-svc:4317",
+    )
+
+    fake_log_provider = MagicMock()
+    fake_log_handler = logging.NullHandler()
+    fake_logs_mod = types.ModuleType("opentelemetry._logs")
+    fake_logs_mod.set_logger_provider = MagicMock()  # type: ignore[attr-defined]
+    fake_log_exp_mod = types.ModuleType("opentelemetry.exporter.otlp.proto.grpc._log_exporter")
+    fake_log_exp_mod.OTLPLogExporter = MagicMock(return_value=MagicMock())  # type: ignore[attr-defined]
+    fake_sdk_logs_mod = types.ModuleType("opentelemetry.sdk._logs")
+    fake_sdk_logs_mod.LoggerProvider = MagicMock(return_value=fake_log_provider)  # type: ignore[attr-defined]
+    fake_sdk_logs_mod.LoggingHandler = MagicMock(return_value=fake_log_handler)  # type: ignore[attr-defined]
+    fake_sdk_logs_exp_mod = types.ModuleType("opentelemetry.sdk._logs.export")
+    fake_sdk_logs_exp_mod.BatchLogRecordProcessor = MagicMock(return_value=MagicMock())  # type: ignore[attr-defined]
+
+    fake_meter_provider = MagicMock()
+    fake_metrics_mod = types.ModuleType("opentelemetry.metrics")
+    fake_metrics_mod.set_meter_provider = MagicMock()  # type: ignore[attr-defined]
+    fake_metric_exp_mod = types.ModuleType("opentelemetry.exporter.otlp.proto.grpc.metric_exporter")
+    fake_metric_exp_mod.OTLPMetricExporter = MagicMock(return_value=MagicMock())  # type: ignore[attr-defined]
+    fake_sdk_metrics_mod = types.ModuleType("opentelemetry.sdk.metrics")
+    fake_sdk_metrics_mod.MeterProvider = MagicMock(return_value=fake_meter_provider)  # type: ignore[attr-defined]
+    fake_sdk_metrics_exp_mod = types.ModuleType("opentelemetry.sdk.metrics.export")
+    fake_sdk_metrics_exp_mod.PeriodicExportingMetricReader = MagicMock(return_value=MagicMock())  # type: ignore[attr-defined]
+
+    for name, mod in (
+        ("opentelemetry._logs", fake_logs_mod),
+        ("opentelemetry.exporter.otlp.proto.grpc._log_exporter", fake_log_exp_mod),
+        ("opentelemetry.sdk._logs", fake_sdk_logs_mod),
+        ("opentelemetry.sdk._logs.export", fake_sdk_logs_exp_mod),
+        ("opentelemetry.metrics", fake_metrics_mod),
+        ("opentelemetry.exporter.otlp.proto.grpc.metric_exporter", fake_metric_exp_mod),
+        ("opentelemetry.sdk.metrics", fake_sdk_metrics_mod),
+        ("opentelemetry.sdk.metrics.export", fake_sdk_metrics_exp_mod),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    try:
+        tracing._configure_otlp_logs(enabled_cfg, resource)
+        tracing._configure_otlp_metrics(enabled_cfg, resource)
+        assert tracing._otlp_logger_provider is fake_log_provider
+        assert tracing._otlp_log_handler is fake_log_handler
+        assert tracing._otlp_meter_provider is fake_meter_provider
+        assert fake_log_handler in root.handlers
+
+        with patch.object(tracing.trace, "get_tracer_provider", return_value=object()):
+            assert tracing.shutdown_tracing() is False
+        assert fake_log_handler not in root.handlers
+        fake_log_provider.force_flush.assert_called_once()
+        fake_log_provider.shutdown.assert_called_once()
+        fake_meter_provider.force_flush.assert_called_once()
+        fake_meter_provider.shutdown.assert_called_once()
+        assert tracing._otlp_logger_provider is None
+        assert tracing._otlp_log_handler is None
+        assert tracing._otlp_meter_provider is None
+    finally:
+        root.handlers[:] = existing_handlers
+
+
+def test_otlp_logs_metrics_errors_and_strict_shutdown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    resource = build_otel_resource(Settings(environment="test"))
+    cfg = Settings(
+        environment="test",
+        otel_logs_exporter_enabled=True,
+        otel_metrics_exporter_enabled=True,
+        otel_exporter_otlp_endpoint="http://otel-collector-svc:4317",
+    )
+    monkeypatch.setattr(tracing, "_otlp_logger_provider", None)
+    monkeypatch.setattr(tracing, "_otlp_log_handler", None)
+    monkeypatch.setattr(tracing, "_otlp_meter_provider", None)
+
+    broken_log_exp = types.ModuleType("opentelemetry.exporter.otlp.proto.grpc._log_exporter")
+    broken_log_exp.OTLPLogExporter = MagicMock(side_effect=RuntimeError("log boom"))  # type: ignore[attr-defined]
+    broken_metric_exp = types.ModuleType("opentelemetry.exporter.otlp.proto.grpc.metric_exporter")
+    broken_metric_exp.OTLPMetricExporter = MagicMock(side_effect=RuntimeError("metric boom"))  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "opentelemetry.exporter.otlp.proto.grpc._log_exporter", broken_log_exp)
+    monkeypatch.setitem(sys.modules, "opentelemetry.exporter.otlp.proto.grpc.metric_exporter", broken_metric_exp)
+
+    tracing._configure_otlp_logs(cfg, resource)
+    tracing._configure_otlp_metrics(cfg, resource)
+    assert tracing._otlp_logger_provider is None
+    assert tracing._otlp_meter_provider is None
+
+    failing_logger = MagicMock()
+    failing_logger.force_flush.side_effect = RuntimeError("flush log fail")
+    failing_meter = MagicMock()
+    failing_meter.force_flush.side_effect = RuntimeError("flush meter fail")
+    monkeypatch.setattr(tracing, "_otlp_logger_provider", failing_logger)
+    monkeypatch.setattr(tracing, "_otlp_meter_provider", failing_meter)
+    with patch.object(tracing.trace, "get_tracer_provider", return_value=object()):
+        assert tracing.shutdown_tracing() is False
+    assert tracing._otlp_logger_provider is None
+    assert tracing._otlp_meter_provider is None
+
+
+def test_configure_tracing_strict_uses_tuned_batch_processor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = Settings(
+        environment="test",
+        enable_tracing=True,
+        otel_exporter_otlp_endpoint="http://otel-collector-svc:4317",
+    )
+    fake_trace_exp = types.ModuleType("opentelemetry.exporter.otlp.proto.grpc.trace_exporter")
+    fake_trace_exp.OTLPSpanExporter = MagicMock(return_value=MagicMock())  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "opentelemetry.exporter.otlp.proto.grpc.trace_exporter", fake_trace_exp)
+    batch_mock = MagicMock(return_value=MagicMock())
+
+    with (
+        patch.object(tracing, "is_strict_env", return_value=True),
+        patch.object(tracing, "BatchSpanProcessor", batch_mock),
+        patch.object(tracing.trace, "get_tracer_provider", return_value=object()),
+        patch.object(tracing.trace, "set_tracer_provider"),
+    ):
+        provider = tracing.configure_tracing(cfg)
+        assert provider is not None
+        _, kwargs = batch_mock.call_args
+        assert kwargs["max_queue_size"] == 4096
+        assert kwargs["max_export_batch_size"] == 512

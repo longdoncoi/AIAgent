@@ -16,6 +16,7 @@ Verify against the current revision. Add only confirmed, reusable failures with 
 - Pre-push prevention → run `uv run --no-sync python scripts/preflight_ci.py` (enabled via `git config core.hooksPath .githooks`) before pushing. It covers Gitleaks, `uv lock --check`, Ruff, mypy, architecture contract, Bandit, quality budgets, and deploy YAML invariants.
 - Muted `agentic-platform` logs / `caplog` miss after migrations → `migrations/env.py` must pass `disable_existing_loggers=False` to `fileConfig(...)` so Alembic never disables already-imported loggers.
 - Lifespan/finalize test fails with `AttributeError` or extra background task → update `SimpleNamespace` fakes and scheduled task assertions when adding `Settings` fields or background hooks.
+- Critical coverage floor miss (`tracing.py`, `middleware.py`, etc. at 100%) → whenever editing a file listed in `scripts/check_coverage_thresholds.py`, run its unit tests with `--cov=<module> --cov-branch --cov-report=term-missing` before pushing.
 
 ## Persistence and delivery
 
