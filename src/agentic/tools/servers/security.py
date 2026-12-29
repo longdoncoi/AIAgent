@@ -453,6 +453,12 @@ def run_mcp_server(mcp: Any, *, transport: str, port: int) -> None:
 
     import uvicorn
 
+    from src.agentic.observability.logging import configure_json_logging
+    from src.agentic.observability.tracing import configure_tracing
+
+    configure_json_logging(logging.INFO)
+    configure_tracing(get_settings())
+
     if transport == "streamable-http":
         factory = getattr(mcp, "streamable_http_app", None)
         if callable(factory):

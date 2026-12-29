@@ -1,0 +1,64 @@
+# Generated from canonical files under deploy/grafana/, deploy/monitoring/,
+# and deploy/otel/ so kubectl kustomize stays compatible with default
+# LoadRestrictionsRootOnly. Verified by tests/unit/test_observability_stack.py.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: otel-collector-tail-config
+  namespace: agentic-platform
+  labels:
+    tier: l9-observability
+data:
+  config.yaml: "# ==============================================================================\n\
+    # OpenTelemetry Collector HA - Tier 2: Stateful Sampling & Connector Tier\n# ------------------------------------------------------------------------------\n\
+    # Receives traceID-sharded spans from otel-collector-gateway so every span of\n\
+    # the same trace lands on the same replica -> accurate servicegraph edges,\n#\
+    \ spanmetrics RED aggregation, and tail_sampling decisions.\n# ==============================================================================\n\
+    extensions:\n  health_check:\n    endpoint: 0.0.0.0:13133\n    path: /\n  pprof:\n\
+    \    endpoint: 127.0.0.1:1777\n  zpages:\n    endpoint: 127.0.0.1:55679\n  file_storage/queues:\n\
+    \    directory: /var/lib/otelcol/queue\n    create_directory: true\n    timeout:\
+    \ 10s\n    compaction:\n      on_start: true\n      on_rebound: true\n      directory:\
+    \ /var/lib/otelcol/queue\n\nreceivers:\n  otlp:\n    protocols:\n      grpc:\n\
+    \        endpoint: 0.0.0.0:4317\n        max_recv_msg_size_mib: 8\n\nprocessors:\n\
+    \  memory_limiter:\n    check_interval: 1s\n    limit_percentage: 80\n    spike_limit_percentage:\
+    \ 20\n\n  tail_sampling:\n    decision_wait: 10s\n    num_traces: 100000\n   \
+    \ expected_new_traces_per_sec: 2000\n    policies:\n      - name: errors-policy\n\
+    \        type: status_code\n        status_code:\n          status_codes: [ERROR]\n\
+    \      - name: slow-traces-policy\n        type: latency\n        latency:\n \
+    \         threshold_ms: 2000\n      - name: hitl-interrupts-policy\n        type:\
+    \ boolean_attribute\n        boolean_attribute:\n          key: graph.interrupt\n\
+    \          value: true\n      - name: model-fallback-policy\n        type: boolean_attribute\n\
+    \        boolean_attribute:\n          key: llm.fallback_used\n          value:\
+    \ true\n      - name: probabilistic-baseline\n        type: probabilistic\n  \
+    \      probabilistic:\n          sampling_percentage: 10\n\n  batch:\n    timeout:\
+    \ 2s\n    send_batch_size: 512\n    send_batch_max_size: 1024\n\nconnectors:\n\
+    \  forward/tempo: {}\n\n  spanmetrics:\n    namespace: traces.spanmetrics\n  \
+    \  aggregation_temporality: \"AGGREGATION_TEMPORALITY_CUMULATIVE\"\n    metrics_flush_interval:\
+    \ 15s\n    histogram:\n      explicit:\n        buckets: [10ms, 25ms, 50ms, 100ms,\
+    \ 250ms, 500ms, 1s, 2.5s, 5s, 10s, 30s]\n    dimensions:\n      - name: http.request.method\n\
+    \      - name: http.route\n      - name: http.response.status_code\n      - name:\
+    \ gen_ai.operation.name\n      - name: gen_ai.request.model\n      - name: agent.name\n\
+    \    exemplars:\n      enabled: true\n\n  servicegraph:\n    latency_histogram_buckets:\
+    \ [50ms, 100ms, 250ms, 500ms, 1s, 2.5s, 5s, 10s]\n    store:\n      ttl: 5s\n\
+    \      max_items: 25000\n\nexporters:\n  otlp/tempo:\n    endpoint: \"${env:TEMPO_OTLP_ENDPOINT}\"\
+    \n    tls:\n      insecure: true\n    compression: gzip\n    timeout: 10s\n  \
+    \  retry_on_failure:\n      enabled: true\n      initial_interval: 2s\n      randomization_factor:\
+    \ 0.5\n      multiplier: 1.5\n      max_interval: 30s\n      max_elapsed_time:\
+    \ 5m\n    sending_queue:\n      enabled: true\n      num_consumers: 8\n      queue_size:\
+    \ 10000\n      storage: file_storage/queues\n\n  prometheus:\n    endpoint: \"\
+    0.0.0.0:8889\"\n    namespace: \"agentic\"\n    send_timestamps: true\n    metric_expiration:\
+    \ 5m\n    enable_open_metrics: true\n    resource_to_telemetry_conversion:\n \
+    \     enabled: true\n\n  prometheusremotewrite:\n    endpoint: \"${env:PROMETHEUS_REMOTE_WRITE_URL}\"\
+    \n    timeout: 10s\n    send_metadata: true\n    add_metric_suffixes: true\n \
+    \   resource_to_telemetry_conversion:\n      enabled: true\n    retry_on_failure:\n\
+    \      enabled: true\n      initial_interval: 2s\n      max_interval: 30s\n  \
+    \    max_elapsed_time: 5m\n    remote_write_queue:\n      enabled: true\n    \
+    \  num_consumers: 8\n      queue_size: 5000\n\nservice:\n  extensions: [health_check,\
+    \ pprof, zpages, file_storage/queues]\n  telemetry:\n    logs:\n      level: info\n\
+    \      encoding: json\n    metrics:\n      level: detailed\n      address: 0.0.0.0:8888\n\
+    \  pipelines:\n    traces:\n      receivers: [otlp]\n      processors: [memory_limiter,\
+    \ batch]\n      exporters: [spanmetrics, servicegraph, forward/tempo]\n\n    traces/tempo:\n\
+    \      receivers: [forward/tempo]\n      processors: [memory_limiter, tail_sampling,\
+    \ batch]\n      exporters: [otlp/tempo]\n\n    metrics/derived:\n      receivers:\
+    \ [spanmetrics, servicegraph]\n      processors: [memory_limiter, batch]\n   \
+    \   exporters: [prometheus, prometheusremotewrite]\n"

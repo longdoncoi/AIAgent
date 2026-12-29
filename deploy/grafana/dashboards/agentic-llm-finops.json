@@ -1,0 +1,104 @@
+{
+  "uid": "agentic-llm-finops",
+  "title": "Agentic Platform — LLM, Tokens, FinOps & Resilience",
+  "tags": ["agentic", "llm", "finops", "tokens", "traceql"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "15s",
+  "time": { "from": "now-1h", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Token Throughput by Model Alias & Type (tok/s)",
+      "datasource": { "type": "prometheus", "uid": "prometheus-uid" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [
+        {
+          "refId": "A",
+          "legendFormat": "{{model_alias}} ({{token_type}})",
+          "expr": "sum(rate(agent_tokens_total[5m])) by (model_alias, token_type)"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Token Cost Rate USD/hour (Estimated)",
+      "datasource": { "type": "prometheus", "uid": "prometheus-uid" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "fieldConfig": { "defaults": { "unit": "currencyUSD" } },
+      "targets": [
+        {
+          "refId": "A",
+          "legendFormat": "{{model_alias}} ({{token_type}})",
+          "expr": "sum(rate(agent_token_cost_total[5m])) by (model_alias, token_type) * 3600"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Cost Allocation vs Billing-Grade Cost (USD/hour)",
+      "datasource": { "type": "prometheus", "uid": "prometheus-uid" },
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 8 },
+      "fieldConfig": { "defaults": { "unit": "currencyUSD" } },
+      "targets": [
+        {
+          "refId": "A",
+          "legendFormat": "alloc {{client_id}}/{{department}} ({{env}})",
+          "expr": "sum(rate(agent_cost_allocation_total[5m])) by (client_id, department, env) * 3600"
+        },
+        {
+          "refId": "B",
+          "legendFormat": "billing {{client_id}}/{{department}} ({{env}})",
+          "expr": "sum(rate(agent_cost_billing_total[5m])) by (client_id, department, env) * 3600"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "LiteLLM Proxy Fallbacks & Circuit Breaker Signals",
+      "datasource": { "type": "prometheus", "uid": "prometheus-uid" },
+      "gridPos": { "h": 7, "w": 6, "x": 12, "y": 8 },
+      "targets": [
+        {
+          "refId": "A",
+          "legendFormat": "{{requested_alias}} -> {{observed_model}}",
+          "expr": "sum(rate(agent_model_proxy_fallback_total[5m])) by (requested_alias, observed_model)"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "LLM Client Cache Hits vs Misses",
+      "datasource": { "type": "prometheus", "uid": "prometheus-uid" },
+      "gridPos": { "h": 7, "w": 6, "x": 18, "y": 8 },
+      "targets": [
+        {
+          "refId": "A",
+          "legendFormat": "{{result}}",
+          "expr": "sum(rate(agent_llm_client_cache_total[5m])) by (result)"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "table",
+      "title": "Slow GenAI Spans (TraceQL > 2s)",
+      "datasource": { "type": "tempo", "uid": "tempo-uid" },
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 15 },
+      "targets": [
+        {
+          "refId": "A",
+          "queryType": "traceql",
+          "query": "{span.gen_ai.operation.name=\"chat\" && duration > 2s}",
+          "limit": 20
+        }
+      ]
+    }
+  ]
+}

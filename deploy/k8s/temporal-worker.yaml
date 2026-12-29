@@ -96,6 +96,8 @@ spec:
           env:
             - name: SERVICE_ROLE
               value: "maintenance"
+            - name: OTEL_SERVICE_NAME
+              value: "agentic-temporal-worker"
             - name: TEMPORAL_WORKER_MODULE
               value: "src.agentic.workflows.worker"
             - name: TEMPORAL_WORKER_HEALTH_PORT

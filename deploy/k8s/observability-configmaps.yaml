@@ -1,0 +1,513 @@
+# Generated from canonical files under deploy/grafana/, deploy/monitoring/,
+# and deploy/otel/ so kubectl kustomize stays compatible with default
+# LoadRestrictionsRootOnly. Verified by tests/unit/test_observability_stack.py.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-datasources
+  namespace: agentic-platform
+  labels:
+    tier: l9-observability
+data:
+  datasources.yaml: "# ==============================================================================\n\
+    # Grafana Provisioning: Datasources (PromQL / LogQL / TraceQL)\n# ------------------------------------------------------------------------------\n\
+    # Fixed UIDs keep dashboards portable across Kubernetes and local Compose.\n#\
+    \ Cross-signal links:\n#   - Prometheus Exemplars -> Tempo TraceQL\n#   - Loki\
+    \ derivedFields (trace_id) -> Tempo TraceQL\n#   - Tempo tracesToLogsV2 -> Loki\
+    \ LogQL\n#   - Tempo tracesToMetrics -> Prometheus PromQL\n#   - Tempo serviceMap\
+    \ -> Prometheus service_graph metrics\n# ==============================================================================\n\
+    apiVersion: 1\n\ndatasources:\n  - name: Prometheus\n    type: prometheus\n  \
+    \  uid: prometheus-uid\n    url: http://prometheus-svc:9090\n    access: proxy\n\
+    \    isDefault: true\n    editable: false\n    jsonData:\n      httpMethod: POST\n\
+    \      timeInterval: \"15s\"\n      exemplarTraceIdDestinations:\n        - datasourceUid:\
+    \ tempo-uid\n          name: trace_id\n\n  - name: Loki\n    type: loki\n    uid:\
+    \ loki-uid\n    url: http://loki-svc:3100\n    access: proxy\n    isDefault: false\n\
+    \    editable: false\n    jsonData:\n      maxLines: 1000\n      derivedFields:\n\
+    \        - name: TraceID\n          datasourceUid: tempo-uid\n          matcherType:\
+    \ regex\n          matcherRegex: '\"trace_id\":\"([0-9a-f]{32})\"'\n         \
+    \ url: \"${__value.raw}\"\n          urlDisplayLabel: \"View Trace in Tempo\"\n\
+    \        - name: TraceIDLabel\n          datasourceUid: tempo-uid\n          matcherType:\
+    \ label\n          matcherRegex: trace_id\n          url: \"${__value.raw}\"\n\
+    \          urlDisplayLabel: \"View Trace (structured metadata)\"\n\n  - name:\
+    \ Tempo\n    type: tempo\n    uid: tempo-uid\n    url: http://tempo:3200\n   \
+    \ access: proxy\n    isDefault: false\n    editable: false\n    jsonData:\n  \
+    \    httpMethod: GET\n      nodeGraph:\n        enabled: true\n      serviceMap:\n\
+    \        datasourceUid: prometheus-uid\n      search:\n        hide: false\n \
+    \     lokiSearch:\n        datasourceUid: loki-uid\n      tracesToLogsV2:\n  \
+    \      datasourceUid: loki-uid\n        spanStartTimeShift: \"-5m\"\n        spanEndTimeShift:\
+    \ \"5m\"\n        filterByTraceID: false\n        filterBySpanID: false\n    \
+    \    customQuery: true\n        query: '{service_name=\"$${__span.tags[\\\"service.name\\\
+    \"]}\"} | trace_id=\"$${__trace.traceId}\"'\n        tags:\n          - key: service.name\n\
+    \            value: service_name\n      tracesToMetrics:\n        datasourceUid:\
+    \ prometheus-uid\n        spanStartTimeShift: \"-5m\"\n        spanEndTimeShift:\
+    \ \"5m\"\n        tags:\n          - key: service.name\n            value: service\n\
+    \          - key: gen_ai.request.model\n            value: gen_ai_request_model\n\
+    \        queries:\n          - name: \"Span Request Rate\"\n            query:\
+    \ \"sum(rate(traces_spanmetrics_calls_total{$$__tags}[5m]))\"\n          - name:\
+    \ \"Span Error Rate\"\n            query: 'sum(rate(traces_spanmetrics_calls_total{$$__tags,status_code=\"\
+    STATUS_CODE_ERROR\"}[5m]))'\n          - name: \"Span Duration P95 (s)\"\n   \
+    \         query: \"histogram_quantile(0.95, sum(rate(traces_spanmetrics_duration_milliseconds_bucket{$$__tags}[5m]))\
+    \ by (le)) / 1000\"\n"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-dashboards-provider
+  namespace: agentic-platform
+  labels:
+    tier: l9-observability
+data:
+  dashboards.yaml: "# ==============================================================================\n\
+    # Grafana Provisioning: Dashboards Provider\n# ==============================================================================\n\
+    apiVersion: 1\n\nproviders:\n  - name: agentic-platform\n    orgId: 1\n    folder:\
+    \ \"Agentic Platform\"\n    folderUid: agentic-platform-folder\n    type: file\n\
+    \    disableDeletion: true\n    updateIntervalSeconds: 30\n    allowUiUpdates:\
+    \ false\n    options:\n      path: /var/lib/grafana/dashboards/agentic\n     \
+    \ foldersFromFilesStructure: false\n"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-dashboards
+  namespace: agentic-platform
+  labels:
+    tier: l9-observability
+data:
+  agentic-overview-slo.json: "{\n  \"uid\": \"agentic-overview-slo\",\n  \"title\"\
+    : \"Agentic Platform — Overview & SLOs\",\n  \"tags\": [\"agentic\", \"slo\",\
+    \ \"overview\", \"promql\", \"logql\", \"traceql\"],\n  \"timezone\": \"browser\"\
+    ,\n  \"schemaVersion\": 39,\n  \"version\": 1,\n  \"refresh\": \"15s\",\n  \"\
+    time\": { \"from\": \"now-1h\", \"to\": \"now\" },\n  \"templating\": {\n    \"\
+    list\": [\n      {\n        \"name\": \"service_name\",\n        \"type\": \"\
+    query\",\n        \"datasource\": { \"type\": \"loki\", \"uid\": \"loki-uid\"\
+    \ },\n        \"query\": \"label_values(service_name)\",\n        \"includeAll\"\
+    : true,\n        \"allValue\": \".*\",\n        \"current\": { \"text\": \"All\"\
+    , \"value\": \"$__all\" },\n        \"refresh\": 2\n      }\n    ]\n  },\n  \"\
+    panels\": [\n    {\n      \"id\": 1,\n      \"type\": \"stat\",\n      \"title\"\
+    : \"API Availability (SLO >= 99.9%)\",\n      \"datasource\": { \"type\": \"prometheus\"\
+    , \"uid\": \"prometheus-uid\" },\n      \"gridPos\": { \"h\": 4, \"w\": 6, \"\
+    x\": 0, \"y\": 0 },\n      \"fieldConfig\": {\n        \"defaults\": {\n     \
+    \     \"unit\": \"percentunit\",\n          \"thresholds\": {\n            \"\
+    mode\": \"absolute\",\n            \"steps\": [\n              { \"color\": \"\
+    red\", \"value\": null },\n              { \"color\": \"yellow\", \"value\": 0.995\
+    \ },\n              { \"color\": \"green\", \"value\": 0.999 }\n            ]\n\
+    \          }\n        }\n      },\n      \"targets\": [\n        {\n         \
+    \ \"refId\": \"A\",\n          \"expr\": \"1 - (sum(rate(agent_request_duration_seconds_count{component=\\\
+    \"api\\\",status=\\\"error\\\"}[5m])) / clamp_min(sum(rate(agent_request_duration_seconds_count{component=\\\
+    \"api\\\"}[5m])), 1e-9))\"\n        }\n      ]\n    },\n    {\n      \"id\": 2,\n\
+    \      \"type\": \"stat\",\n      \"title\": \"API Request Rate (req/s)\",\n \
+    \     \"datasource\": { \"type\": \"prometheus\", \"uid\": \"prometheus-uid\"\
+    \ },\n      \"gridPos\": { \"h\": 4, \"w\": 6, \"x\": 6, \"y\": 0 },\n      \"\
+    fieldConfig\": { \"defaults\": { \"unit\": \"reqps\" } },\n      \"targets\":\
+    \ [\n        {\n          \"refId\": \"A\",\n          \"expr\": \"sum(rate(agent_request_duration_seconds_count{component=\\\
+    \"api\\\"}[5m]))\"\n        }\n      ]\n    },\n    {\n      \"id\": 3,\n    \
+    \  \"type\": \"stat\",\n      \"title\": \"Chat Queue Depth / Active Executions\"\
+    ,\n      \"datasource\": { \"type\": \"prometheus\", \"uid\": \"prometheus-uid\"\
+    \ },\n      \"gridPos\": { \"h\": 4, \"w\": 6, \"x\": 12, \"y\": 0 },\n      \"\
+    targets\": [\n        { \"refId\": \"A\", \"expr\": \"sum(agent_chat_queue_depth)\"\
+    , \"legendFormat\": \"Queue Depth\" },\n        { \"refId\": \"B\", \"expr\":\
+    \ \"sum(agent_chat_active_executions)\", \"legendFormat\": \"Active Executions\"\
+    \ },\n        { \"refId\": \"C\", \"expr\": \"sum(agent_chat_async_workers_alive)\"\
+    , \"legendFormat\": \"Workers Alive\" }\n      ]\n    },\n    {\n      \"id\"\
+    : 4,\n      \"type\": \"stat\",\n      \"title\": \"Queue Rejections (5m)\",\n\
+    \      \"datasource\": { \"type\": \"prometheus\", \"uid\": \"prometheus-uid\"\
+    \ },\n      \"gridPos\": { \"h\": 4, \"w\": 6, \"x\": 18, \"y\": 0 },\n      \"\
+    fieldConfig\": {\n        \"defaults\": {\n          \"thresholds\": {\n     \
+    \       \"mode\": \"absolute\",\n            \"steps\": [\n              { \"\
+    color\": \"green\", \"value\": null },\n              { \"color\": \"red\", \"\
+    value\": 1 }\n            ]\n          }\n        }\n      },\n      \"targets\"\
+    : [\n        { \"refId\": \"A\", \"expr\": \"sum(increase(agent_chat_queue_rejections_total[5m]))\
+    \ or vector(0)\" }\n      ]\n    },\n    {\n      \"id\": 5,\n      \"type\":\
+    \ \"timeseries\",\n      \"title\": \"API Latency P50 / P95 / P99 (s)\",\n   \
+    \   \"datasource\": { \"type\": \"prometheus\", \"uid\": \"prometheus-uid\" },\n\
+    \      \"gridPos\": { \"h\": 8, \"w\": 12, \"x\": 0, \"y\": 4 },\n      \"fieldConfig\"\
+    : { \"defaults\": { \"unit\": \"s\" } },\n      \"targets\": [\n        {\n  \
+    \        \"refId\": \"A\",\n          \"exemplar\": true,\n          \"legendFormat\"\
+    : \"P50\",\n          \"expr\": \"histogram_quantile(0.50, sum(rate(agent_request_duration_seconds_bucket{component=\\\
+    \"api\\\"}[5m])) by (le))\"\n        },\n        {\n          \"refId\": \"B\"\
+    ,\n          \"exemplar\": true,\n          \"legendFormat\": \"P95\",\n     \
+    \     \"expr\": \"histogram_quantile(0.95, sum(rate(agent_request_duration_seconds_bucket{component=\\\
+    \"api\\\"}[5m])) by (le))\"\n        },\n        {\n          \"refId\": \"C\"\
+    ,\n          \"exemplar\": true,\n          \"legendFormat\": \"P99\",\n     \
+    \     \"expr\": \"histogram_quantile(0.99, sum(rate(agent_request_duration_seconds_bucket{component=\\\
+    \"api\\\"}[5m])) by (le))\"\n        }\n      ]\n    },\n    {\n      \"id\":\
+    \ 6,\n      \"type\": \"timeseries\",\n      \"title\": \"Streaming TTFT P50 /\
+    \ P95 / P99 (s)\",\n      \"datasource\": { \"type\": \"prometheus\", \"uid\"\
+    : \"prometheus-uid\" },\n      \"gridPos\": { \"h\": 8, \"w\": 12, \"x\": 12,\
+    \ \"y\": 4 },\n      \"fieldConfig\": { \"defaults\": { \"unit\": \"s\" } },\n\
+    \      \"targets\": [\n        {\n          \"refId\": \"A\",\n          \"legendFormat\"\
+    : \"P50 {{endpoint}}\",\n          \"expr\": \"histogram_quantile(0.50, sum(rate(agent_time_to_first_token_seconds_bucket[5m]))\
+    \ by (le, endpoint))\"\n        },\n        {\n          \"refId\": \"B\",\n \
+    \         \"legendFormat\": \"P95 {{endpoint}}\",\n          \"expr\": \"histogram_quantile(0.95,\
+    \ sum(rate(agent_time_to_first_token_seconds_bucket[5m])) by (le, endpoint))\"\
+    \n        },\n        {\n          \"refId\": \"C\",\n          \"legendFormat\"\
+    : \"P99 {{endpoint}}\",\n          \"expr\": \"histogram_quantile(0.99, sum(rate(agent_time_to_first_token_seconds_bucket[5m]))\
+    \ by (le, endpoint))\"\n        }\n      ]\n    },\n    {\n      \"id\": 7,\n\
+    \      \"type\": \"timeseries\",\n      \"title\": \"Orchestrator Node Latency\
+    \ P95 by Node (s)\",\n      \"datasource\": { \"type\": \"prometheus\", \"uid\"\
+    : \"prometheus-uid\" },\n      \"gridPos\": { \"h\": 7, \"w\": 8, \"x\": 0, \"\
+    y\": 12 },\n      \"fieldConfig\": { \"defaults\": { \"unit\": \"s\" } },\n  \
+    \    \"targets\": [\n        {\n          \"refId\": \"A\",\n          \"legendFormat\"\
+    : \"{{node_name}}\",\n          \"expr\": \"histogram_quantile(0.95, sum(rate(agent_node_duration_seconds_bucket[5m]))\
+    \ by (le, node_name))\"\n        }\n      ]\n    },\n    {\n      \"id\": 8,\n\
+    \      \"type\": \"timeseries\",\n      \"title\": \"Chat Queue Wait Time P95\
+    \ (s)\",\n      \"datasource\": { \"type\": \"prometheus\", \"uid\": \"prometheus-uid\"\
+    \ },\n      \"gridPos\": { \"h\": 7, \"w\": 8, \"x\": 8, \"y\": 12 },\n      \"\
+    fieldConfig\": { \"defaults\": { \"unit\": \"s\" } },\n      \"targets\": [\n\
+    \        {\n          \"refId\": \"A\",\n          \"legendFormat\": \"Queue Wait\
+    \ P95\",\n          \"expr\": \"histogram_quantile(0.95, sum(rate(agent_chat_queue_wait_duration_seconds_bucket[5m]))\
+    \ by (le))\"\n        }\n      ]\n    },\n    {\n      \"id\": 9,\n      \"type\"\
+    : \"timeseries\",\n      \"title\": \"A2A Request Rate & SSE Parse Errors\",\n\
+    \      \"datasource\": { \"type\": \"prometheus\", \"uid\": \"prometheus-uid\"\
+    \ },\n      \"gridPos\": { \"h\": 7, \"w\": 8, \"x\": 16, \"y\": 12 },\n     \
+    \ \"targets\": [\n        {\n          \"refId\": \"A\",\n          \"legendFormat\"\
+    : \"{{target_agent}} ({{status}})\",\n          \"expr\": \"sum(rate(agent_a2a_requests_total[5m]))\
+    \ by (target_agent, status)\"\n        },\n        {\n          \"refId\": \"\
+    B\",\n          \"legendFormat\": \"SSE parse err {{target_agent}}\",\n      \
+    \    \"expr\": \"sum(rate(agent_a2a_sse_parse_errors_total[5m])) by (target_agent)\"\
+    \n        }\n      ]\n    },\n    {\n      \"id\": 10,\n      \"type\": \"timeseries\"\
+    ,\n      \"title\": \"Service Graph Call Rate (Tempo metrics_generator)\",\n \
+    \     \"datasource\": { \"type\": \"prometheus\", \"uid\": \"prometheus-uid\"\
+    \ },\n      \"gridPos\": { \"h\": 7, \"w\": 12, \"x\": 0, \"y\": 19 },\n     \
+    \ \"targets\": [\n        {\n          \"refId\": \"A\",\n          \"legendFormat\"\
+    : \"{{client}} -> {{server}}\",\n          \"expr\": \"sum(rate(traces_service_graph_request_total[5m]))\
+    \ by (client, server)\"\n        }\n      ]\n    },\n    {\n      \"id\": 11,\n\
+    \      \"type\": \"logs\",\n      \"title\": \"Recent Error Logs (LogQL -> Tempo\
+    \ Trace Link)\",\n      \"datasource\": { \"type\": \"loki\", \"uid\": \"loki-uid\"\
+    \ },\n      \"gridPos\": { \"h\": 7, \"w\": 12, \"x\": 12, \"y\": 19 },\n    \
+    \  \"options\": {\n        \"showTime\": true,\n        \"wrapLogMessage\": true,\n\
+    \        \"enableLogDetails\": true,\n        \"sortOrder\": \"Descending\"\n\
+    \      },\n      \"targets\": [\n        {\n          \"refId\": \"A\",\n    \
+    \      \"expr\": \"{service_name=~\\\"$service_name\\\"} | json | level=~\\\"\
+    ERROR|CRITICAL\\\"\"\n        }\n      ]\n    }\n  ]\n}\n"
+  agentic-llm-finops.json: "{\n  \"uid\": \"agentic-llm-finops\",\n  \"title\": \"\
+    Agentic Platform — LLM, Tokens, FinOps & Resilience\",\n  \"tags\": [\"agentic\"\
+    , \"llm\", \"finops\", \"tokens\", \"traceql\"],\n  \"timezone\": \"browser\"\
+    ,\n  \"schemaVersion\": 39,\n  \"version\": 1,\n  \"refresh\": \"15s\",\n  \"\
+    time\": { \"from\": \"now-1h\", \"to\": \"now\" },\n  \"panels\": [\n    {\n \
+    \     \"id\": 1,\n      \"type\": \"timeseries\",\n      \"title\": \"Token Throughput\
+    \ by Model Alias & Type (tok/s)\",\n      \"datasource\": { \"type\": \"prometheus\"\
+    , \"uid\": \"prometheus-uid\" },\n      \"gridPos\": { \"h\": 8, \"w\": 12, \"\
+    x\": 0, \"y\": 0 },\n      \"targets\": [\n        {\n          \"refId\": \"\
+    A\",\n          \"legendFormat\": \"{{model_alias}} ({{token_type}})\",\n    \
+    \      \"expr\": \"sum(rate(agent_tokens_total[5m])) by (model_alias, token_type)\"\
+    \n        }\n      ]\n    },\n    {\n      \"id\": 2,\n      \"type\": \"timeseries\"\
+    ,\n      \"title\": \"Token Cost Rate USD/hour (Estimated)\",\n      \"datasource\"\
+    : { \"type\": \"prometheus\", \"uid\": \"prometheus-uid\" },\n      \"gridPos\"\
+    : { \"h\": 8, \"w\": 12, \"x\": 12, \"y\": 0 },\n      \"fieldConfig\": { \"defaults\"\
+    : { \"unit\": \"currencyUSD\" } },\n      \"targets\": [\n        {\n        \
+    \  \"refId\": \"A\",\n          \"legendFormat\": \"{{model_alias}} ({{token_type}})\"\
+    ,\n          \"expr\": \"sum(rate(agent_token_cost_total[5m])) by (model_alias,\
+    \ token_type) * 3600\"\n        }\n      ]\n    },\n    {\n      \"id\": 3,\n\
+    \      \"type\": \"timeseries\",\n      \"title\": \"Cost Allocation vs Billing-Grade\
+    \ Cost (USD/hour)\",\n      \"datasource\": { \"type\": \"prometheus\", \"uid\"\
+    : \"prometheus-uid\" },\n      \"gridPos\": { \"h\": 7, \"w\": 12, \"x\": 0, \"\
+    y\": 8 },\n      \"fieldConfig\": { \"defaults\": { \"unit\": \"currencyUSD\"\
+    \ } },\n      \"targets\": [\n        {\n          \"refId\": \"A\",\n       \
+    \   \"legendFormat\": \"alloc {{client_id}}/{{department}} ({{env}})\",\n    \
+    \      \"expr\": \"sum(rate(agent_cost_allocation_total[5m])) by (client_id, department,\
+    \ env) * 3600\"\n        },\n        {\n          \"refId\": \"B\",\n        \
+    \  \"legendFormat\": \"billing {{client_id}}/{{department}} ({{env}})\",\n   \
+    \       \"expr\": \"sum(rate(agent_cost_billing_total[5m])) by (client_id, department,\
+    \ env) * 3600\"\n        }\n      ]\n    },\n    {\n      \"id\": 4,\n      \"\
+    type\": \"timeseries\",\n      \"title\": \"LiteLLM Proxy Fallbacks & Circuit\
+    \ Breaker Signals\",\n      \"datasource\": { \"type\": \"prometheus\", \"uid\"\
+    : \"prometheus-uid\" },\n      \"gridPos\": { \"h\": 7, \"w\": 6, \"x\": 12, \"\
+    y\": 8 },\n      \"targets\": [\n        {\n          \"refId\": \"A\",\n    \
+    \      \"legendFormat\": \"{{requested_alias}} -> {{observed_model}}\",\n    \
+    \      \"expr\": \"sum(rate(agent_model_proxy_fallback_total[5m])) by (requested_alias,\
+    \ observed_model)\"\n        }\n      ]\n    },\n    {\n      \"id\": 5,\n   \
+    \   \"type\": \"timeseries\",\n      \"title\": \"LLM Client Cache Hits vs Misses\"\
+    ,\n      \"datasource\": { \"type\": \"prometheus\", \"uid\": \"prometheus-uid\"\
+    \ },\n      \"gridPos\": { \"h\": 7, \"w\": 6, \"x\": 18, \"y\": 8 },\n      \"\
+    targets\": [\n        {\n          \"refId\": \"A\",\n          \"legendFormat\"\
+    : \"{{result}}\",\n          \"expr\": \"sum(rate(agent_llm_client_cache_total[5m]))\
+    \ by (result)\"\n        }\n      ]\n    },\n    {\n      \"id\": 6,\n      \"\
+    type\": \"table\",\n      \"title\": \"Slow GenAI Spans (TraceQL > 2s)\",\n  \
+    \    \"datasource\": { \"type\": \"tempo\", \"uid\": \"tempo-uid\" },\n      \"\
+    gridPos\": { \"h\": 8, \"w\": 24, \"x\": 0, \"y\": 15 },\n      \"targets\": [\n\
+    \        {\n          \"refId\": \"A\",\n          \"queryType\": \"traceql\"\
+    ,\n          \"query\": \"{span.gen_ai.operation.name=\\\"chat\\\" && duration\
+    \ > 2s}\",\n          \"limit\": 20\n        }\n      ]\n    }\n  ]\n}\n"
+  agentic-rag-safety-hitl.json: "{\n  \"uid\": \"agentic-rag-safety-hitl\",\n  \"\
+    title\": \"Agentic Platform — RAG, Cache, Guardrails & HITL\",\n  \"tags\": [\"\
+    agentic\", \"rag\", \"cache\", \"guardrails\", \"hitl\"],\n  \"timezone\": \"\
+    browser\",\n  \"schemaVersion\": 39,\n  \"version\": 1,\n  \"refresh\": \"15s\"\
+    ,\n  \"time\": { \"from\": \"now-1h\", \"to\": \"now\" },\n  \"panels\": [\n \
+    \   {\n      \"id\": 1,\n      \"type\": \"timeseries\",\n      \"title\": \"\
+    RAG & Prompt Cache Hit Rate\",\n      \"datasource\": { \"type\": \"prometheus\"\
+    , \"uid\": \"prometheus-uid\" },\n      \"gridPos\": { \"h\": 7, \"w\": 12, \"\
+    x\": 0, \"y\": 0 },\n      \"fieldConfig\": { \"defaults\": { \"unit\": \"percentunit\"\
+    , \"min\": 0, \"max\": 1 } },\n      \"targets\": [\n        {\n          \"refId\"\
+    : \"A\",\n          \"legendFormat\": \"RAG Cache Hit Rate\",\n          \"expr\"\
+    : \"sum(rate(agent_rag_cache_hits_total[5m])) / clamp_min(sum(rate(agent_rag_cache_hits_total[5m]))\
+    \ + sum(rate(agent_rag_cache_misses_total[5m])), 1e-9)\"\n        },\n       \
+    \ {\n          \"refId\": \"B\",\n          \"legendFormat\": \"Prompt Cache Hit\
+    \ Rate ({{model_alias}})\",\n          \"expr\": \"sum(rate(agent_prompt_cache_hits_total[5m]))\
+    \ by (model_alias) / clamp_min(sum(rate(agent_prompt_cache_hits_total[5m])) by\
+    \ (model_alias) + sum(rate(agent_prompt_cache_misses_total[5m])) by (model_alias),\
+    \ 1e-9)\"\n        }\n      ]\n    },\n    {\n      \"id\": 2,\n      \"type\"\
+    : \"timeseries\",\n      \"title\": \"Cache Tier Hits (RAG & Prompt)\",\n    \
+    \  \"datasource\": { \"type\": \"prometheus\", \"uid\": \"prometheus-uid\" },\n\
+    \      \"gridPos\": { \"h\": 7, \"w\": 12, \"x\": 12, \"y\": 0 },\n      \"targets\"\
+    : [\n        {\n          \"refId\": \"A\",\n          \"legendFormat\": \"RAG\
+    \ {{tier}}\",\n          \"expr\": \"sum(rate(agent_rag_cache_tier_hits_total[5m]))\
+    \ by (tier)\"\n        },\n        {\n          \"refId\": \"B\",\n          \"\
+    legendFormat\": \"Prompt {{model_alias}} {{tier}}\",\n          \"expr\": \"sum(rate(agent_prompt_cache_tier_hits_total[5m]))\
+    \ by (model_alias, tier)\"\n        }\n      ]\n    },\n    {\n      \"id\": 3,\n\
+    \      \"type\": \"timeseries\",\n      \"title\": \"RAG Degradation, Reranker\
+    \ Fallback & BM25 Truncations\",\n      \"datasource\": { \"type\": \"prometheus\"\
+    , \"uid\": \"prometheus-uid\" },\n      \"gridPos\": { \"h\": 7, \"w\": 12, \"\
+    x\": 0, \"y\": 7 },\n      \"targets\": [\n        { \"refId\": \"A\", \"legendFormat\"\
+    : \"degraded {{reason}}\", \"expr\": \"sum(rate(agent_rag_retrieval_degraded_total[5m]))\
+    \ by (reason)\" },\n        { \"refId\": \"B\", \"legendFormat\": \"dense_err\
+    \ {{reason}}\", \"expr\": \"sum(rate(agent_rag_dense_retrieval_errors_total[5m]))\
+    \ by (reason)\" },\n        { \"refId\": \"C\", \"legendFormat\": \"reranker_fb\
+    \ {{reason}}\", \"expr\": \"sum(rate(agent_rag_reranker_fallback_total[5m])) by\
+    \ (reason)\" },\n        { \"refId\": \"D\", \"legendFormat\": \"embed_err {{reason}}\"\
+    , \"expr\": \"sum(rate(agent_rag_embed_probe_errors_total[5m])) by (reason)\"\
+    \ },\n        { \"refId\": \"E\", \"legendFormat\": \"bm25_trunc {{reason}}\"\
+    , \"expr\": \"sum(rate(agent_rag_bm25_truncations_total[5m])) by (reason)\" }\n\
+    \      ]\n    },\n    {\n      \"id\": 4,\n      \"type\": \"timeseries\",\n \
+    \     \"title\": \"Semantic Guardrail Decisions, Fallbacks & P95 Latency\",\n\
+    \      \"datasource\": { \"type\": \"prometheus\", \"uid\": \"prometheus-uid\"\
+    \ },\n      \"gridPos\": { \"h\": 7, \"w\": 12, \"x\": 12, \"y\": 7 },\n     \
+    \ \"targets\": [\n        { \"refId\": \"A\", \"legendFormat\": \"decision {{path}}/{{outcome}}\"\
+    , \"expr\": \"sum(rate(agent_guardrail_semantic_decisions_total[5m])) by (path,\
+    \ outcome)\" },\n        { \"refId\": \"B\", \"legendFormat\": \"fallback {{mode}}\"\
+    , \"expr\": \"sum(rate(agent_guardrail_semantic_fallback_total[5m])) by (mode)\"\
+    \ },\n        { \"refId\": \"C\", \"legendFormat\": \"p95s {{path}}\", \"expr\"\
+    : \"histogram_quantile(0.95, sum(rate(agent_guardrail_semantic_duration_seconds_bucket[5m]))\
+    \ by (le, path))\" }\n      ]\n    },\n    {\n      \"id\": 5,\n      \"type\"\
+    : \"stat\",\n      \"title\": \"HITL Pending Approvals (Alert > 10)\",\n     \
+    \ \"datasource\": { \"type\": \"prometheus\", \"uid\": \"prometheus-uid\" },\n\
+    \      \"gridPos\": { \"h\": 6, \"w\": 6, \"x\": 0, \"y\": 14 },\n      \"fieldConfig\"\
+    : {\n        \"defaults\": {\n          \"thresholds\": {\n            \"mode\"\
+    : \"absolute\",\n            \"steps\": [\n              { \"color\": \"green\"\
+    , \"value\": null },\n              { \"color\": \"yellow\", \"value\": 5 },\n\
+    \              { \"color\": \"red\", \"value\": 10 }\n            ]\n        \
+    \  }\n        }\n      },\n      \"targets\": [{ \"refId\": \"A\", \"expr\": \"\
+    max(agent_hitl_pending_approvals) or vector(0)\" }]\n    },\n    {\n      \"id\"\
+    : 6,\n      \"type\": \"timeseries\",\n      \"title\": \"HITL Decisions, Approval\
+    \ Grants & Manual Review\",\n      \"datasource\": { \"type\": \"prometheus\"\
+    , \"uid\": \"prometheus-uid\" },\n      \"gridPos\": { \"h\": 6, \"w\": 9, \"\
+    x\": 6, \"y\": 14 },\n      \"targets\": [\n        { \"refId\": \"A\", \"legendFormat\"\
+    : \"hitl {{decision}}/{{risk_level}}\", \"expr\": \"sum(rate(agent_hitl_approvals_total[5m]))\
+    \ by (decision, risk_level)\" },\n        { \"refId\": \"B\", \"legendFormat\"\
+    : \"grant {{outcome}}\", \"expr\": \"sum(rate(agent_approval_grants_total[5m]))\
+    \ by (outcome)\" },\n        { \"refId\": \"C\", \"legendFormat\": \"manual_review\
+    \ {{reason}}\", \"expr\": \"sum(rate(agent_manual_review_required_total[5m]))\
+    \ by (reason)\" },\n        { \"refId\": \"D\", \"legendFormat\": \"reflect_fb\
+    \ {{reason}}\", \"expr\": \"sum(rate(agent_reflection_fallback_total[5m])) by\
+    \ (reason)\" }\n      ]\n    },\n    {\n      \"id\": 7,\n      \"type\": \"timeseries\"\
+    ,\n      \"title\": \"Checkpoint, LTM, Rate-Limit & MCP Tool Signals\",\n    \
+    \  \"datasource\": { \"type\": \"prometheus\", \"uid\": \"prometheus-uid\" },\n\
+    \      \"gridPos\": { \"h\": 6, \"w\": 9, \"x\": 15, \"y\": 14 },\n      \"targets\"\
+    : [\n        { \"refId\": \"A\", \"legendFormat\": \"chkpt {{backend}}/{{operation}}\"\
+    , \"expr\": \"sum(rate(agent_checkpoint_persist_errors_total[5m])) by (backend,\
+    \ operation)\" },\n        { \"refId\": \"B\", \"legendFormat\": \"ltm_write {{backend}}\"\
+    , \"expr\": \"sum(rate(agent_ltm_write_errors_total[5m])) by (backend)\" },\n\
+    \        { \"refId\": \"C\", \"legendFormat\": \"ltm_recall {{reason}}\", \"expr\"\
+    : \"sum(rate(agent_ltm_recall_errors_total[5m])) by (reason)\" },\n        { \"\
+    refId\": \"D\", \"legendFormat\": \"ratelimit {{layer}}\", \"expr\": \"sum(rate(agent_rate_limit_rejections_total[5m]))\
+    \ by (layer)\" },\n        { \"refId\": \"E\", \"legendFormat\": \"tool {{tool_name}}/{{status}}\"\
+    , \"expr\": \"sum(rate(agent_tool_executions_total[5m])) by (tool_name, status)\"\
+    \ }\n      ]\n    }\n  ]\n}\n"
+  agentic-otel-pipeline.json: "{\n  \"uid\": \"agentic-otel-pipeline\",\n  \"title\"\
+    : \"Agentic Platform — OTel Collector & Backends Health\",\n  \"tags\": [\"agentic\"\
+    , \"otel\", \"collector\", \"loki\", \"tempo\", \"prometheus\"],\n  \"timezone\"\
+    : \"browser\",\n  \"schemaVersion\": 39,\n  \"version\": 1,\n  \"refresh\": \"\
+    15s\",\n  \"time\": { \"from\": \"now-1h\", \"to\": \"now\" },\n  \"panels\":\
+    \ [\n    {\n      \"id\": 1,\n      \"type\": \"timeseries\",\n      \"title\"\
+    : \"Receiver Accepted vs Refused (Spans / Metrics / Logs per s)\",\n      \"datasource\"\
+    : { \"type\": \"prometheus\", \"uid\": \"prometheus-uid\" },\n      \"gridPos\"\
+    : { \"h\": 7, \"w\": 12, \"x\": 0, \"y\": 0 },\n      \"targets\": [\n       \
+    \ { \"refId\": \"A\", \"legendFormat\": \"accepted spans\", \"expr\": \"sum(rate(otelcol_receiver_accepted_spans[5m]))\"\
+    \ },\n        { \"refId\": \"B\", \"legendFormat\": \"refused spans\", \"expr\"\
+    : \"sum(rate(otelcol_receiver_refused_spans[5m]))\" },\n        { \"refId\": \"\
+    C\", \"legendFormat\": \"accepted metrics\", \"expr\": \"sum(rate(otelcol_receiver_accepted_metric_points[5m]))\"\
+    \ },\n        { \"refId\": \"D\", \"legendFormat\": \"accepted logs\", \"expr\"\
+    : \"sum(rate(otelcol_receiver_accepted_log_records[5m]))\" },\n        { \"refId\"\
+    : \"E\", \"legendFormat\": \"refused logs\", \"expr\": \"sum(rate(otelcol_receiver_refused_log_records[5m]))\"\
+    \ }\n      ]\n    },\n    {\n      \"id\": 2,\n      \"type\": \"timeseries\"\
+    ,\n      \"title\": \"Exporter Sent vs Failed by Exporter\",\n      \"datasource\"\
+    : { \"type\": \"prometheus\", \"uid\": \"prometheus-uid\" },\n      \"gridPos\"\
+    : { \"h\": 7, \"w\": 12, \"x\": 12, \"y\": 0 },\n      \"targets\": [\n      \
+    \  { \"refId\": \"A\", \"legendFormat\": \"sent spans {{exporter}}\", \"expr\"\
+    : \"sum(rate(otelcol_exporter_sent_spans[5m])) by (exporter)\" },\n        { \"\
+    refId\": \"B\", \"legendFormat\": \"failed spans {{exporter}}\", \"expr\": \"\
+    sum(rate(otelcol_exporter_send_failed_spans[5m])) by (exporter)\" },\n       \
+    \ { \"refId\": \"C\", \"legendFormat\": \"failed logs {{exporter}}\", \"expr\"\
+    : \"sum(rate(otelcol_exporter_send_failed_log_records[5m])) by (exporter)\" },\n\
+    \        { \"refId\": \"D\", \"legendFormat\": \"failed metrics {{exporter}}\"\
+    , \"expr\": \"sum(rate(otelcol_exporter_send_failed_metric_points[5m])) by (exporter)\"\
+    \ }\n      ]\n    },\n    {\n      \"id\": 3,\n      \"type\": \"timeseries\"\
+    ,\n      \"title\": \"Exporter Queue Utilization (Ratio)\",\n      \"datasource\"\
+    : { \"type\": \"prometheus\", \"uid\": \"prometheus-uid\" },\n      \"gridPos\"\
+    : { \"h\": 7, \"w\": 12, \"x\": 0, \"y\": 7 },\n      \"fieldConfig\": { \"defaults\"\
+    : { \"unit\": \"percentunit\", \"min\": 0, \"max\": 1 } },\n      \"targets\"\
+    : [\n        {\n          \"refId\": \"A\",\n          \"legendFormat\": \"{{exporter}}\"\
+    ,\n          \"expr\": \"max by (exporter) (otelcol_exporter_queue_size / clamp_min(otelcol_exporter_queue_capacity,\
+    \ 1))\"\n        }\n      ]\n    },\n    {\n      \"id\": 4,\n      \"type\":\
+    \ \"timeseries\",\n      \"title\": \"Collector Memory RSS & App Observability\
+    \ Errors\",\n      \"datasource\": { \"type\": \"prometheus\", \"uid\": \"prometheus-uid\"\
+    \ },\n      \"gridPos\": { \"h\": 7, \"w\": 12, \"x\": 12, \"y\": 7 },\n     \
+    \ \"targets\": [\n        { \"refId\": \"A\", \"legendFormat\": \"RSS bytes\"\
+    , \"expr\": \"max(otelcol_process_memory_rss)\" },\n        { \"refId\": \"B\"\
+    , \"legendFormat\": \"app_obs_err {{component}}\", \"expr\": \"sum(rate(agent_observability_errors_total[5m]))\
+    \ by (component)\" }\n      ]\n    },\n    {\n      \"id\": 5,\n      \"type\"\
+    : \"logs\",\n      \"title\": \"Observability Pipeline Error Logs (LogQL)\",\n\
+    \      \"datasource\": { \"type\": \"loki\", \"uid\": \"loki-uid\" },\n      \"\
+    gridPos\": { \"h\": 7, \"w\": 24, \"x\": 0, \"y\": 14 },\n      \"options\": {\n\
+    \        \"showTime\": true,\n        \"wrapLogMessage\": true,\n        \"enableLogDetails\"\
+    : true,\n        \"sortOrder\": \"Descending\"\n      },\n      \"targets\": [\n\
+    \        {\n          \"refId\": \"A\",\n          \"expr\": \"{service_name=~\\\
+    \"otel-collector|loki|tempo|agentic-.*\\\"} |= \\\"error\\\"\"\n        }\n  \
+    \    ]\n    }\n  ]\n}\n"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-alert-rules
+  namespace: agentic-platform
+  labels:
+    tier: l9-observability
+data:
+  alerts.yaml: "# ==============================================================================\n\
+    # Prometheus Alerting Rules for Agentic AI Platform\n# ==============================================================================\n\
+    groups:\n  - name: agentic_platform_alerts\n    rules:\n      # 1. API Error Rate\
+    \ Alert\n      - alert: HighAPIErrorRate\n        expr: |\n          sum(rate(agent_request_duration_seconds_count{status=\"\
+    error\"}[5m]))\n          /\n          sum(rate(agent_request_duration_seconds_count[5m]))\
+    \ > 0.001\n        for: 2m\n        labels:\n          severity: critical\n  \
+    \        tier: l1-interface\n        annotations:\n          summary: \"API error\
+    \ rate exceeds the 99.9% availability SLO\"\n          description: \"High rate\
+    \ of failed requests detected on Agentic Platform API.\"\n\n      - alert: APIErrorBudgetFastBurn\n\
+    \        expr: |\n          (\n            sum(rate(agent_request_duration_seconds_count{status=\"\
+    error\"}[5m]))\n            / sum(rate(agent_request_duration_seconds_count[5m]))\
+    \ > (14.4 * 0.001)\n          ) and (\n            sum(rate(agent_request_duration_seconds_count{status=\"\
+    error\"}[1h]))\n            / sum(rate(agent_request_duration_seconds_count[1h]))\
+    \ > (14.4 * 0.001)\n          )\n        for: 2m\n        labels: {severity: critical,\
+    \ tier: l1-interface}\n        annotations:\n          summary: \"API availability\
+    \ error budget is burning rapidly\"\n          description: \"The 5m and 1h windows\
+    \ both exceed the 14.4x burn-rate threshold.\"\n\n      - alert: BackupJobFailed\n\
+    \        expr: |\n          kube_job_status_failed{namespace=\"agentic-platform\"\
+    ,job_name=~\"agentic-(db|qdrant)-backup.*\"} > 0\n        for: 0m\n        labels:\
+    \ {severity: critical, tier: backup}\n        annotations:\n          summary:\
+    \ \"A production backup job failed\"\n          description: \"Inspect the failed\
+    \ Postgres or Qdrant backup job and offsite upload logs.\"\n\n      # 2. P99 Node/LLM\
+    \ Latency Degradation (excludes long-lived SSE streams)\n      - alert: HighLLMLatencyP99\n\
+    \        expr: |\n          histogram_quantile(0.99, sum(rate(agent_node_duration_seconds_bucket{node_name=~\"\
+    planner|reflector|finalize\"}[5m])) by (le)) > 5.0\n        for: 3m\n        labels:\n\
+    \          severity: warning\n          tier: l7-gateway\n        annotations:\n\
+    \          summary: \"LLM orchestration node P99 latency exceeds 5 seconds\"\n\
+    \          description: \"Planner/Reflector/Finalize reasoning latency is degraded.\"\
+    \n\n      # 3. vLLM container terminated by the kernel after exhausting GPU-host\
+    \ memory.\n      - alert: GPUOOMAlert\n        expr: |\n          increase(kube_pod_container_status_last_terminated_reason{namespace=\"\
+    agentic-platform\",container=\"vllm\",reason=\"OOMKilled\"}[5m]) > 0\n       \
+    \ for: 0m\n        labels:\n          severity: critical\n          tier: l7-serving\n\
+    \        annotations:\n          summary: \"vLLM container was OOM-killed\"\n\
+    \          description: \"The vLLM serving container exhausted memory and was\
+    \ terminated; inspect GPU/host memory pressure before restart loops exhaust capacity.\"\
+    \n\n      # 4. Model Circuit Breaker Tripped (client breaker OR LiteLLM server-side\
+    \ fallback)\n      - alert: ModelCircuitBreakerTripped\n        expr: |\n    \
+    \      (\n            increase(agent_tokens_total{model_alias=\"llama-chat-backup\"\
+    }[5m]) > 0\n            and\n            rate(agent_tokens_total{model_alias=\"\
+    reasoning-llm\"}[5m]) == 0\n          )\n          or\n          increase(agent_model_proxy_fallback_total[5m])\
+    \ > 0\n        for: 1m\n        labels:\n          severity: critical\n      \
+    \    tier: l7-gateway\n        annotations:\n          summary: \"Model Circuit\
+    \ Breaker tripped to CPU / Fallback endpoint\"\n          description: \"Primary\
+    \ reasoning-llm (GPU/vLLM) is unresponsive; traffic redirected to CPU fallback.\"\
+    \n\n      # 5. Excessive Pending HITL Approvals\n      # The old counter expression\
+    \ was never emitted and could never fire.\n      - alert: HighPendingApprovalsQueue\n\
+    \        expr: |\n          agent_hitl_pending_approvals > 10\n        for: 10m\n\
+    \        labels:\n          severity: warning\n          tier: l2-orchestration\n\
+    \        annotations:\n          summary: \"High volume of paused workflows waiting\
+    \ for Human-in-the-Loop review\"\n          description: \"Backlog of high-risk\
+    \ actions awaiting supervisor approval.\"\n\n      # 5b. Guard: surface a missing\
+    \ gauge instead of silently disabling the alert.\n      - alert: HITLPendingApprovalsMetricMissing\n\
+    \        expr: |\n          absent(agent_hitl_pending_approvals) == 1\n      \
+    \  for: 30m\n        labels:\n          severity: info\n          tier: l2-orchestration\n\
+    \        annotations:\n          summary: \"HITL pending-approval gauge is not\
+    \ exported\"\n          description: \"HighPendingApprovalsQueue cannot evaluate\
+    \ until the gauge is instrumented.\"\n\n      # 5. RAG Cache Miss Ratio Spike\n\
+    \      - alert: RAGCacheMissSpike\n        expr: |\n          rate(agent_rag_cache_misses_total[5m])\n\
+    \          /\n          (rate(agent_rag_cache_hits_total[5m]) + rate(agent_rag_cache_misses_total[5m]))\
+    \ > 0.8\n        for: 10m\n        labels:\n          severity: info\n       \
+    \   tier: l5-knowledge\n        annotations:\n          summary: \"RAG Semantic\
+    \ Cache miss rate exceeds 80%\"\n          description: \"Cache efficiency low;\
+    \ check vector store load and query diversity.\"\n\n      # 6. FinOps: anomalous\
+    \ token spend vs the same window last week\n      - alert: TokenSpikeAnomalyAlert\n\
+    \        expr: |\n          sum(increase(agent_tokens_total[15m]))\n         \
+    \ > 2 * sum(increase(agent_tokens_total[15m] offset 1w))\n          and sum(increase(agent_tokens_total[15m]))\
+    \ > 1000\n        for: 5m\n        labels:\n          severity: warning\n    \
+    \      tier: finops\n        annotations:\n          summary: \"Token consumption\
+    \ in the last 15m is >2x the same window last week\"\n          description: \"\
+    Possible runaway agent loop or abuse. Notify the FinOps channel and review per-tenant\
+    \ budgets in configs/litellm_config.yaml.\"\n\n      # 7. Checkpoint persistence\
+    \ failures\n      - alert: CheckpointPersistErrors\n        expr: |\n        \
+    \  increase(agent_checkpoint_persist_errors_total[5m]) > 0\n        for: 2m\n\
+    \        labels:\n          severity: critical\n          tier: l6-memory\n  \
+    \      annotations:\n          summary: \"LangGraph checkpoint persistence errors\
+    \ detected\"\n          description: \"PostgreSQL or Redis checkpointer failed\
+    \ to persist state.\"\n\n      # 8. Rate limiter unavailable (Redis outage)\n\
+    \      - alert: RateLimitUnavailable\n        expr: |\n          increase(agent_rate_limit_rejections_total{layer=\"\
+    unavailable\"}[5m]) > 0\n        for: 1m\n        labels:\n          severity:\
+    \ critical\n          tier: l1-interface\n        annotations:\n          summary:\
+    \ \"Distributed rate limiter unavailable (returning HTTP 503)\"\n          description:\
+    \ \"Redis rate limiter connectivity lost; API traffic is being rejected fail-closed.\"\
+    \n\n      # 9. RAG retrieval degraded or reranker fallback\n      - alert: RAGRetrievalDegraded\n\
+    \        expr: |\n          increase(agent_rag_retrieval_degraded_total[5m]) >\
+    \ 0\n          or\n          increase(agent_rag_reranker_fallback_total[5m]) >\
+    \ 0\n        for: 5m\n        labels:\n          severity: warning\n         \
+    \ tier: l5-knowledge\n        annotations:\n          summary: \"RAG retrieval\
+    \ degraded or neural reranker fell back\"\n          description: \"Dense/lexical/reranker\
+    \ subsystem is degraded; check Qdrant, embedding service, and neural reranker.\"\
+    \n\n      # 10. Scheduled checkpoint retention failures\n      - alert: CheckpointRetentionFailed\n\
+    \        expr: |\n          increase(agent_observability_errors_total{component=\"\
+    checkpoint_retention\"}[1h]) > 0\n        for: 0m\n        labels:\n         \
+    \ severity: warning\n          tier: l6-memory\n        annotations:\n       \
+    \   summary: \"Scheduled PostgreSQL checkpoint retention failed\"\n          description:\
+    \ \"Verify Alembic migration 002_checkpoint_retention is applied and PostgreSQL\
+    \ is healthy.\"\n\n      # 11. Durable billing ledger write/buffer failures\n\
+    \      - alert: BillingLedgerErrors\n        expr: |\n          increase(agent_observability_errors_total{component=\"\
+    billing_ledger\"}[15m]) > 0\n        for: 5m\n        labels:\n          severity:\
+    \ warning\n          tier: finops\n        annotations:\n          summary: \"\
+    Billing ledger encountered write failures or buffer overflow\"\n          description:\
+    \ \"Inspect agent_billing_ledger table migrations (006_billing_ledger) and PostgreSQL\
+    \ pool health.\"\n\n  - name: otel_collector_and_backends\n    rules:\n      -\
+    \ alert: OTelCollectorRefusedTelemetry\n        expr: |\n          rate(otelcol_receiver_refused_spans[5m])\
+    \ > 0\n          or rate(otelcol_receiver_refused_metric_points[5m]) > 0\n   \
+    \       or rate(otelcol_receiver_refused_log_records[5m]) > 0\n        for: 2m\n\
+    \        labels:\n          severity: warning\n          tier: l9-observability\n\
+    \        annotations:\n          summary: \"OTel Collector is refusing incoming\
+    \ telemetry\"\n          description: \"Check collector memory_limiter pressure,\
+    \ batch sizes, and backend availability.\"\n\n      - alert: OTelCollectorExporterFailures\n\
+    \        expr: |\n          rate(otelcol_exporter_send_failed_spans[5m]) > 0\n\
+    \          or rate(otelcol_exporter_send_failed_metric_points[5m]) > 0\n     \
+    \     or rate(otelcol_exporter_send_failed_log_records[5m]) > 0\n        for:\
+    \ 5m\n        labels:\n          severity: warning\n          tier: l9-observability\n\
+    \        annotations:\n          summary: \"OTel Collector exporter send failures\
+    \ detected\"\n          description: \"Inspect failing exporter (Tempo, Loki,\
+    \ Prometheus, Langfuse, or LangSmith) and retry queues.\"\n\n      - alert: OTelCollectorQueueSaturation\n\
+    \        expr: |\n          max by (exporter) (\n            otelcol_exporter_queue_size\
+    \ / clamp_min(otelcol_exporter_queue_capacity, 1)\n          ) > 0.8\n       \
+    \ for: 5m\n        labels:\n          severity: critical\n          tier: l9-observability\n\
+    \        annotations:\n          summary: \"OTel Collector exporter queue exceeds\
+    \ 80% capacity\"\n          description: \"Persistent telemetry drop risk if downstream\
+    \ exporter remains slow or unreachable.\"\n\n      - alert: OTelCollectorHighMemory\n\
+    \        expr: |\n          otelcol_process_memory_rss > 0.85 * 1073741824\n \
+    \       for: 5m\n        labels:\n          severity: warning\n          tier:\
+    \ l9-observability\n        annotations:\n          summary: \"OTel Collector\
+    \ RSS memory exceeds 85% of 1Gi base limit\"\n          description: \"Review\
+    \ GOMEMLIMIT, tail_sampling num_traces, and queue sizes.\"\n\n      - alert: TempoDistributorErrors\n\
+    \        expr: |\n          rate(tempo_distributor_spans_received_total[5m]) ==\
+    \ 0\n          and rate(otelcol_receiver_accepted_spans[5m]) > 0\n        for:\
+    \ 10m\n        labels:\n          severity: warning\n          tier: l9-observability\n\
+    \        annotations:\n          summary: \"Tempo stopped receiving spans while\
+    \ OTel Collector is ingesting\"\n          description: \"Verify tempo:4317 connectivity,\
+    \ NetworkPolicy, and tail_sampling rules.\"\n\n      - alert: LokiIngestErrors\n\
+    \        expr: |\n          rate(loki_distributor_ingester_append_failures_total[5m])\
+    \ > 0\n        for: 5m\n        labels:\n          severity: warning\n       \
+    \   tier: l9-observability\n        annotations:\n          summary: \"Loki ingester\
+    \ append failures detected\"\n          description: \"Inspect Loki storage quota,\
+    \ rate limits, and TSDB v13 compactor health.\"\n"

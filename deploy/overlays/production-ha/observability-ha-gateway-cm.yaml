@@ -1,0 +1,91 @@
+# Generated from canonical files under deploy/grafana/, deploy/monitoring/,
+# and deploy/otel/ so kubectl kustomize stays compatible with default
+# LoadRestrictionsRootOnly. Verified by tests/unit/test_observability_stack.py.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: otel-collector-config
+  namespace: agentic-platform
+  labels:
+    tier: l9-observability
+data:
+  config.yaml: "# ==============================================================================\n\
+    # OpenTelemetry Collector HA - Tier 1: Stateless Gateway Deployment\n# ------------------------------------------------------------------------------\n\
+    # Receives OTLP from all pods, enriches with Kubernetes metadata, forwards:\n\
+    #   - traces -> otel-collector-tail StatefulSet via loadbalancing (by traceID)\n\
+    #   - metrics -> Prometheus (scrape + remote_write)\n#   - logs -> Loki 3.x (native\
+    \ OTLP HTTP)\n# ==============================================================================\n\
+    extensions:\n  health_check:\n    endpoint: 0.0.0.0:13133\n    path: /\n  pprof:\n\
+    \    endpoint: 127.0.0.1:1777\n  zpages:\n    endpoint: 127.0.0.1:55679\n  file_storage/queues:\n\
+    \    directory: /var/lib/otelcol/queue\n    create_directory: true\n    timeout:\
+    \ 10s\n\nreceivers:\n  otlp:\n    protocols:\n      grpc:\n        endpoint: 0.0.0.0:4317\n\
+    \        max_recv_msg_size_mib: 8\n        keepalive:\n          server_parameters:\n\
+    \            max_connection_age: 5m\n            max_connection_age_grace: 30s\n\
+    \      http:\n        endpoint: 0.0.0.0:4318\n        max_request_body_size: 8388608\n\
+    \nprocessors:\n  memory_limiter:\n    check_interval: 1s\n    limit_percentage:\
+    \ 80\n    spike_limit_percentage: 20\n\n  k8sattributes:\n    auth_type: serviceAccount\n\
+    \    passthrough: false\n    filter:\n      node_from_env_var: K8S_NODE_NAME\n\
+    \    extract:\n      metadata:\n        - k8s.pod.name\n        - k8s.pod.uid\n\
+    \        - k8s.deployment.name\n        - k8s.namespace.name\n        - k8s.node.name\n\
+    \        - k8s.pod.start_time\n      labels:\n        - tag_name: app.name\n \
+    \         key: app\n          from: pod\n        - tag_name: app.tier\n      \
+    \    key: tier\n          from: pod\n    pod_association:\n      - sources:\n\
+    \          - from: resource_attribute\n            name: k8s.pod.ip\n      - sources:\n\
+    \          - from: connection\n\n  resourcedetection:\n    detectors: [env, system]\n\
+    \    timeout: 5s\n    override: false\n\n  resource/defaults:\n    attributes:\n\
+    \      - key: service.namespace\n        value: \"agentic-platform\"\n       \
+    \ action: insert\n      - key: deployment.environment.name\n        value: \"\
+    ${env:DEPLOYMENT_ENVIRONMENT}\"\n        action: insert\n\n  attributes/drop_sensitive:\n\
+    \    actions:\n      - key: http.request.header.authorization\n        action:\
+    \ delete\n      - key: http.request.header.cookie\n        action: delete\n  \
+    \    - key: http.request.header.x-internal-service-token\n        action: delete\n\
+    \      - key: http.request.header.x-approval-grant\n        action: delete\n \
+    \     - key: url.query\n        action: delete\n      - key: http.query\n    \
+    \    action: delete\n\n  transform/genai_normalize:\n    error_mode: ignore\n\
+    \    trace_statements:\n      - context: span\n        statements:\n         \
+    \ - set(attributes[\"gen_ai.provider.name\"], attributes[\"gen_ai.system\"]) where\
+    \ attributes[\"gen_ai.provider.name\"] == nil and attributes[\"gen_ai.system\"\
+    ] != nil\n          - set(attributes[\"gen_ai.system\"], attributes[\"gen_ai.provider.name\"\
+    ]) where attributes[\"gen_ai.system\"] == nil and attributes[\"gen_ai.provider.name\"\
+    ] != nil\n          - set(attributes[\"langfuse.observation.type\"], \"generation\"\
+    ) where attributes[\"langfuse.observation.type\"] == nil and attributes[\"gen_ai.operation.name\"\
+    ] == \"chat\"\n          - set(attributes[\"langsmith.span.kind\"], \"llm\") where\
+    \ attributes[\"langsmith.span.kind\"] == nil and attributes[\"gen_ai.operation.name\"\
+    ] == \"chat\"\n          - set(attributes[\"langsmith.span.kind\"], \"tool\")\
+    \ where attributes[\"langsmith.span.kind\"] == nil and IsMatch(name, \"^mcp\\\\\
+    .tool\\\\.\")\n          - set(attributes[\"langsmith.span.kind\"], \"retriever\"\
+    ) where attributes[\"langsmith.span.kind\"] == nil and IsMatch(name, \"^rag\\\\\
+    .\")\n          - set(attributes[\"langsmith.span.kind\"], \"chain\") where attributes[\"\
+    langsmith.span.kind\"] == nil and IsMatch(name, \"^(orchestrator|a2a)\\\\.\")\n\
+    \n  batch:\n    timeout: 2s\n    send_batch_size: 512\n    send_batch_max_size:\
+    \ 1024\n\nexporters:\n  loadbalancing/tail:\n    routing_key: traceID\n    protocol:\n\
+    \      otlp:\n        tls:\n          insecure: true\n        compression: gzip\n\
+    \        timeout: 10s\n        retry_on_failure:\n          enabled: true\n  \
+    \        initial_interval: 2s\n          max_interval: 30s\n          max_elapsed_time:\
+    \ 5m\n        sending_queue:\n          enabled: true\n          num_consumers:\
+    \ 8\n          queue_size: 5000\n          storage: file_storage/queues\n    resolver:\n\
+    \      dns:\n        hostname: otel-collector-tail-headless.agentic-platform.svc.cluster.local\n\
+    \        port: \"4317\"\n\n  prometheus:\n    endpoint: \"0.0.0.0:8889\"\n   \
+    \ namespace: \"agentic\"\n    send_timestamps: true\n    metric_expiration: 5m\n\
+    \    enable_open_metrics: true\n    resource_to_telemetry_conversion:\n      enabled:\
+    \ true\n\n  prometheusremotewrite:\n    endpoint: \"${env:PROMETHEUS_REMOTE_WRITE_URL}\"\
+    \n    timeout: 10s\n    send_metadata: true\n    add_metric_suffixes: true\n \
+    \   resource_to_telemetry_conversion:\n      enabled: true\n    retry_on_failure:\n\
+    \      enabled: true\n      initial_interval: 2s\n      max_interval: 30s\n  \
+    \    max_elapsed_time: 5m\n    remote_write_queue:\n      enabled: true\n    \
+    \  num_consumers: 8\n      queue_size: 5000\n\n  otlphttp/loki:\n    endpoint:\
+    \ \"${env:LOKI_OTLP_ENDPOINT}\"\n    compression: gzip\n    timeout: 10s\n   \
+    \ headers:\n      X-Scope-OrgID: \"${env:LOKI_TENANT_ID}\"\n    retry_on_failure:\n\
+    \      enabled: true\n      initial_interval: 2s\n      max_interval: 30s\n  \
+    \    max_elapsed_time: 5m\n    sending_queue:\n      enabled: true\n      num_consumers:\
+    \ 8\n      queue_size: 5000\n      storage: file_storage/queues\n\nservice:\n\
+    \  extensions: [health_check, pprof, zpages, file_storage/queues]\n  telemetry:\n\
+    \    logs:\n      level: info\n      encoding: json\n    metrics:\n      level:\
+    \ detailed\n      address: 0.0.0.0:8888\n  pipelines:\n    traces:\n      receivers:\
+    \ [otlp]\n      processors: [memory_limiter, k8sattributes, resourcedetection,\
+    \ resource/defaults, attributes/drop_sensitive, transform/genai_normalize, batch]\n\
+    \      exporters: [loadbalancing/tail]\n\n    metrics:\n      receivers: [otlp]\n\
+    \      processors: [memory_limiter, k8sattributes, resourcedetection, resource/defaults,\
+    \ batch]\n      exporters: [prometheus, prometheusremotewrite]\n\n    logs:\n\
+    \      receivers: [otlp]\n      processors: [memory_limiter, k8sattributes, resourcedetection,\
+    \ resource/defaults, attributes/drop_sensitive, batch]\n      exporters: [otlphttp/loki]\n"

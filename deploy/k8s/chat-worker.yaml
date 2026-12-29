@@ -64,6 +64,8 @@ spec:
           env:
             - name: SERVICE_ROLE
               value: "worker"
+            - name: OTEL_SERVICE_NAME
+              value: "agentic-chat-worker"
             - name: S2S_SERVICE_NAME
               value: "supervisor"
             - name: CHAT_WORKER_HEALTH_PORT

@@ -1,0 +1,206 @@
+# ==============================================================================
+# Prometheus 3.1: ServiceAccount + ConfigMap + StatefulSet + Service
+# ------------------------------------------------------------------------------
+# Canonical config: deploy/observability/prometheus.yaml
+# Canonical rules:  deploy/monitoring/alerts.yaml
+# Enables remote-write receiver (for Tempo metrics_generator & OTel Collector),
+# OpenMetrics exemplars, and native histograms.
+# ==============================================================================
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: prometheus-sa
+  namespace: agentic-platform
+  labels:
+    app: prometheus
+    tier: l9-observability
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-config
+  namespace: agentic-platform
+  labels:
+    app: prometheus
+    tier: l9-observability
+data:
+  prometheus.yaml: |
+    global:
+      scrape_interval: 15s
+      evaluation_interval: 15s
+      external_labels:
+        platform: agentic-platform
+
+    rule_files:
+      - /etc/prometheus/rules/alerts.yaml
+
+    scrape_configs:
+      - job_name: prometheus
+        static_configs:
+          - targets: ["localhost:9090"]
+
+      - job_name: otel-collector
+        metrics_path: /metrics
+        static_configs:
+          - targets: ["otel-collector-svc:8889"]
+
+      - job_name: otel-collector-internal
+        metrics_path: /metrics
+        static_configs:
+          - targets: ["otel-collector-svc:8888"]
+
+      - job_name: tempo
+        metrics_path: /metrics
+        static_configs:
+          - targets: ["tempo:3200"]
+
+      - job_name: loki
+        metrics_path: /metrics
+        static_configs:
+          - targets: ["loki-svc:3100"]
+
+      - job_name: agentic-api
+        metrics_path: /metrics
+        authorization:
+          type: Bearer
+          credentials_file: /etc/prometheus/secrets/metrics_token
+        static_configs:
+          - targets: ["agentic-api-svc:8000"]
+
+      - job_name: agentic-agents
+        metrics_path: /metrics
+        authorization:
+          type: Bearer
+          credentials_file: /etc/prometheus/secrets/metrics_token
+        static_configs:
+          - targets:
+              - "agentic-chat-svc:9100"
+              - "agentic-rag-svc:9101"
+              - "agentic-coding-svc:9102"
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: prometheus
+  namespace: agentic-platform
+  labels:
+    app: prometheus
+    tier: l9-observability
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  serviceName: prometheus-svc
+  replicas: 1
+  selector:
+    matchLabels:
+      app: prometheus
+  template:
+    metadata:
+      labels:
+        app: prometheus
+        tier: l9-observability
+    spec:
+      serviceAccountName: prometheus-sa
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: prometheus
+          image: prom/prometheus:v3.1.0@sha256:6559acbd5d770b15bb3c954629ce190ac3cbbdb2b7f1c30f0385c4e05104e218
+          imagePullPolicy: IfNotPresent
+          args:
+            - "--config.file=/etc/prometheus/prometheus.yaml"
+            - "--storage.tsdb.path=/prometheus"
+            - "--storage.tsdb.retention.time=15d"
+            - "--storage.tsdb.retention.size=15GB"
+            - "--web.enable-remote-write-receiver"
+            - "--enable-feature=exemplar-storage,native-histograms"
+          ports:
+            - name: http
+              containerPort: 9090
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 65534
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "2000m"
+              memory: "2Gi"
+          livenessProbe:
+            httpGet:
+              path: /-/healthy
+              port: 9090
+            initialDelaySeconds: 20
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /-/ready
+              port: 9090
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          volumeMounts:
+            - name: config
+              mountPath: /etc/prometheus/prometheus.yaml
+              subPath: prometheus.yaml
+              readOnly: true
+            - name: rules
+              mountPath: /etc/prometheus/rules
+              readOnly: true
+            - name: metrics-token
+              mountPath: /etc/prometheus/secrets
+              readOnly: true
+            - name: data
+              mountPath: /prometheus
+      volumes:
+        - name: config
+          configMap:
+            name: prometheus-config
+        - name: rules
+          configMap:
+            name: prometheus-alert-rules
+        - name: metrics-token
+          secret:
+            secretName: agentic-metrics-token
+            items:
+              - key: token
+                path: metrics_token
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 20Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus-svc
+  namespace: agentic-platform
+  labels:
+    app: prometheus
+    tier: l9-observability
+spec:
+  type: ClusterIP
+  selector:
+    app: prometheus
+  ports:
+    - name: http
+      port: 9090
+      targetPort: 9090
+      protocol: TCP

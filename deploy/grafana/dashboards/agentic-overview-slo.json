@@ -1,0 +1,234 @@
+{
+  "uid": "agentic-overview-slo",
+  "title": "Agentic Platform — Overview & SLOs",
+  "tags": ["agentic", "slo", "overview", "promql", "logql", "traceql"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "15s",
+  "time": { "from": "now-1h", "to": "now" },
+  "templating": {
+    "list": [
+      {
+        "name": "service_name",
+        "type": "query",
+        "datasource": { "type": "loki", "uid": "loki-uid" },
+        "query": "label_values(service_name)",
+        "includeAll": true,
+        "allValue": ".*",
+        "current": { "text": "All", "value": "$__all" },
+        "refresh": 2
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "API Availability (SLO >= 99.9%)",
+      "datasource": { "type": "prometheus", "uid": "prometheus-uid" },
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "yellow", "value": 0.995 },
+              { "color": "green", "value": 0.999 }
+            ]
+          }
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "1 - (sum(rate(agent_request_duration_seconds_count{component=\"api\",status=\"error\"}[5m])) / clamp_min(sum(rate(agent_request_duration_seconds_count{component=\"api\"}[5m])), 1e-9))"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "API Request Rate (req/s)",
+      "datasource": { "type": "prometheus", "uid": "prometheus-uid" },
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "fieldConfig": { "defaults": { "unit": "reqps" } },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(agent_request_duration_seconds_count{component=\"api\"}[5m]))"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Chat Queue Depth / Active Executions",
+      "datasource": { "type": "prometheus", "uid": "prometheus-uid" },
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "targets": [
+        { "refId": "A", "expr": "sum(agent_chat_queue_depth)", "legendFormat": "Queue Depth" },
+        { "refId": "B", "expr": "sum(agent_chat_active_executions)", "legendFormat": "Active Executions" },
+        { "refId": "C", "expr": "sum(agent_chat_async_workers_alive)", "legendFormat": "Workers Alive" }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Queue Rejections (5m)",
+      "datasource": { "type": "prometheus", "uid": "prometheus-uid" },
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 1 }
+            ]
+          }
+        }
+      },
+      "targets": [
+        { "refId": "A", "expr": "sum(increase(agent_chat_queue_rejections_total[5m])) or vector(0)" }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "API Latency P50 / P95 / P99 (s)",
+      "datasource": { "type": "prometheus", "uid": "prometheus-uid" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "fieldConfig": { "defaults": { "unit": "s" } },
+      "targets": [
+        {
+          "refId": "A",
+          "exemplar": true,
+          "legendFormat": "P50",
+          "expr": "histogram_quantile(0.50, sum(rate(agent_request_duration_seconds_bucket{component=\"api\"}[5m])) by (le))"
+        },
+        {
+          "refId": "B",
+          "exemplar": true,
+          "legendFormat": "P95",
+          "expr": "histogram_quantile(0.95, sum(rate(agent_request_duration_seconds_bucket{component=\"api\"}[5m])) by (le))"
+        },
+        {
+          "refId": "C",
+          "exemplar": true,
+          "legendFormat": "P99",
+          "expr": "histogram_quantile(0.99, sum(rate(agent_request_duration_seconds_bucket{component=\"api\"}[5m])) by (le))"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Streaming TTFT P50 / P95 / P99 (s)",
+      "datasource": { "type": "prometheus", "uid": "prometheus-uid" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "fieldConfig": { "defaults": { "unit": "s" } },
+      "targets": [
+        {
+          "refId": "A",
+          "legendFormat": "P50 {{endpoint}}",
+          "expr": "histogram_quantile(0.50, sum(rate(agent_time_to_first_token_seconds_bucket[5m])) by (le, endpoint))"
+        },
+        {
+          "refId": "B",
+          "legendFormat": "P95 {{endpoint}}",
+          "expr": "histogram_quantile(0.95, sum(rate(agent_time_to_first_token_seconds_bucket[5m])) by (le, endpoint))"
+        },
+        {
+          "refId": "C",
+          "legendFormat": "P99 {{endpoint}}",
+          "expr": "histogram_quantile(0.99, sum(rate(agent_time_to_first_token_seconds_bucket[5m])) by (le, endpoint))"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Orchestrator Node Latency P95 by Node (s)",
+      "datasource": { "type": "prometheus", "uid": "prometheus-uid" },
+      "gridPos": { "h": 7, "w": 8, "x": 0, "y": 12 },
+      "fieldConfig": { "defaults": { "unit": "s" } },
+      "targets": [
+        {
+          "refId": "A",
+          "legendFormat": "{{node_name}}",
+          "expr": "histogram_quantile(0.95, sum(rate(agent_node_duration_seconds_bucket[5m])) by (le, node_name))"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Chat Queue Wait Time P95 (s)",
+      "datasource": { "type": "prometheus", "uid": "prometheus-uid" },
+      "gridPos": { "h": 7, "w": 8, "x": 8, "y": 12 },
+      "fieldConfig": { "defaults": { "unit": "s" } },
+      "targets": [
+        {
+          "refId": "A",
+          "legendFormat": "Queue Wait P95",
+          "expr": "histogram_quantile(0.95, sum(rate(agent_chat_queue_wait_duration_seconds_bucket[5m])) by (le))"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "A2A Request Rate & SSE Parse Errors",
+      "datasource": { "type": "prometheus", "uid": "prometheus-uid" },
+      "gridPos": { "h": 7, "w": 8, "x": 16, "y": 12 },
+      "targets": [
+        {
+          "refId": "A",
+          "legendFormat": "{{target_agent}} ({{status}})",
+          "expr": "sum(rate(agent_a2a_requests_total[5m])) by (target_agent, status)"
+        },
+        {
+          "refId": "B",
+          "legendFormat": "SSE parse err {{target_agent}}",
+          "expr": "sum(rate(agent_a2a_sse_parse_errors_total[5m])) by (target_agent)"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Service Graph Call Rate (Tempo metrics_generator)",
+      "datasource": { "type": "prometheus", "uid": "prometheus-uid" },
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 19 },
+      "targets": [
+        {
+          "refId": "A",
+          "legendFormat": "{{client}} -> {{server}}",
+          "expr": "sum(rate(traces_service_graph_request_total[5m])) by (client, server)"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "type": "logs",
+      "title": "Recent Error Logs (LogQL -> Tempo Trace Link)",
+      "datasource": { "type": "loki", "uid": "loki-uid" },
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 19 },
+      "options": {
+        "showTime": true,
+        "wrapLogMessage": true,
+        "enableLogDetails": true,
+        "sortOrder": "Descending"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "{service_name=~\"$service_name\"} | json | level=~\"ERROR|CRITICAL\""
+        }
+      ]
+    }
+  ]
+}

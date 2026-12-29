@@ -1,0 +1,95 @@
+# ==============================================================================
+# Grafana Provisioning: Datasources (PromQL / LogQL / TraceQL)
+# ------------------------------------------------------------------------------
+# Fixed UIDs keep dashboards portable across Kubernetes and local Compose.
+# Cross-signal links:
+#   - Prometheus Exemplars -> Tempo TraceQL
+#   - Loki derivedFields (trace_id) -> Tempo TraceQL
+#   - Tempo tracesToLogsV2 -> Loki LogQL
+#   - Tempo tracesToMetrics -> Prometheus PromQL
+#   - Tempo serviceMap -> Prometheus service_graph metrics
+# ==============================================================================
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    type: prometheus
+    uid: prometheus-uid
+    url: http://prometheus-svc:9090
+    access: proxy
+    isDefault: true
+    editable: false
+    jsonData:
+      httpMethod: POST
+      timeInterval: "15s"
+      exemplarTraceIdDestinations:
+        - datasourceUid: tempo-uid
+          name: trace_id
+
+  - name: Loki
+    type: loki
+    uid: loki-uid
+    url: http://loki-svc:3100
+    access: proxy
+    isDefault: false
+    editable: false
+    jsonData:
+      maxLines: 1000
+      derivedFields:
+        - name: TraceID
+          datasourceUid: tempo-uid
+          matcherType: regex
+          matcherRegex: '"trace_id":"([0-9a-f]{32})"'
+          url: "${__value.raw}"
+          urlDisplayLabel: "View Trace in Tempo"
+        - name: TraceIDLabel
+          datasourceUid: tempo-uid
+          matcherType: label
+          matcherRegex: trace_id
+          url: "${__value.raw}"
+          urlDisplayLabel: "View Trace (structured metadata)"
+
+  - name: Tempo
+    type: tempo
+    uid: tempo-uid
+    url: http://tempo:3200
+    access: proxy
+    isDefault: false
+    editable: false
+    jsonData:
+      httpMethod: GET
+      nodeGraph:
+        enabled: true
+      serviceMap:
+        datasourceUid: prometheus-uid
+      search:
+        hide: false
+      lokiSearch:
+        datasourceUid: loki-uid
+      tracesToLogsV2:
+        datasourceUid: loki-uid
+        spanStartTimeShift: "-5m"
+        spanEndTimeShift: "5m"
+        filterByTraceID: false
+        filterBySpanID: false
+        customQuery: true
+        query: '{service_name="$${__span.tags[\"service.name\"]}"} | trace_id="$${__trace.traceId}"'
+        tags:
+          - key: service.name
+            value: service_name
+      tracesToMetrics:
+        datasourceUid: prometheus-uid
+        spanStartTimeShift: "-5m"
+        spanEndTimeShift: "5m"
+        tags:
+          - key: service.name
+            value: service
+          - key: gen_ai.request.model
+            value: gen_ai_request_model
+        queries:
+          - name: "Span Request Rate"
+            query: "sum(rate(traces_spanmetrics_calls_total{$$__tags}[5m]))"
+          - name: "Span Error Rate"
+            query: 'sum(rate(traces_spanmetrics_calls_total{$$__tags,status_code="STATUS_CODE_ERROR"}[5m]))'
+          - name: "Span Duration P95 (s)"
+            query: "histogram_quantile(0.95, sum(rate(traces_spanmetrics_duration_milliseconds_bucket{$$__tags}[5m])) by (le)) / 1000"

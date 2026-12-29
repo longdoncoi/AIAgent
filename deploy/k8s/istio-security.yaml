@@ -110,3 +110,150 @@ spec:
 # sandbox-network-policy.yaml. Istio AuthorizationPolicy is evaluated on the
 # destination workload's inbound path and cannot express a source-side egress
 # deny; the previous policy therefore advertised protection it did not provide.
+---
+# ------------------------------------------------------------------------------
+# 4. AuthorizationPolicy: Observability Tier (OTel, Tempo, Loki, Prometheus, Grafana)
+# ------------------------------------------------------------------------------
+apiVersion: security.istio.io/v1beta1
+kind: AuthorizationPolicy
+metadata:
+  name: allow-otel-collector-ingest
+  namespace: agentic-platform
+spec:
+  selector:
+    matchLabels:
+      app: otel-collector
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            principals:
+              - "cluster.local/ns/agentic-platform/sa/agentic-api-sa"
+              - "cluster.local/ns/agentic-platform/sa/agentic-chat-agent-sa"
+              - "cluster.local/ns/agentic-platform/sa/agentic-rag-agent-sa"
+              - "cluster.local/ns/agentic-platform/sa/agentic-coding-agent-sa"
+              - "cluster.local/ns/agentic-platform/sa/agentic-mcp-sa"
+              - "cluster.local/ns/agentic-platform/sa/agentic-mcp-code-exec-sa"
+              - "cluster.local/ns/agentic-platform/sa/agentic-temporal-worker-sa"
+              - "cluster.local/ns/agentic-platform/sa/agentic-chat-worker-sa"
+      to:
+        - operation:
+            ports: ["4317", "4318"]
+    - from:
+        - source:
+            namespaces: ["monitoring"]
+        - source:
+            principals:
+              - "cluster.local/ns/agentic-platform/sa/prometheus-sa"
+      to:
+        - operation:
+            ports: ["8889", "8888"]
+            methods: ["GET"]
+            paths: ["/metrics"]
+---
+apiVersion: security.istio.io/v1beta1
+kind: AuthorizationPolicy
+metadata:
+  name: allow-tempo-access
+  namespace: agentic-platform
+spec:
+  selector:
+    matchLabels:
+      app: tempo
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            principals:
+              - "cluster.local/ns/agentic-platform/sa/otel-collector-sa"
+              - "cluster.local/ns/agentic-platform/sa/otel-collector-tail-sa"
+      to:
+        - operation:
+            ports: ["4317", "4318"]
+    - from:
+        - source:
+            principals:
+              - "cluster.local/ns/agentic-platform/sa/grafana-sa"
+              - "cluster.local/ns/agentic-platform/sa/prometheus-sa"
+        - source:
+            namespaces: ["monitoring"]
+      to:
+        - operation:
+            ports: ["3200"]
+            methods: ["GET", "POST"]
+---
+apiVersion: security.istio.io/v1beta1
+kind: AuthorizationPolicy
+metadata:
+  name: allow-loki-access
+  namespace: agentic-platform
+spec:
+  selector:
+    matchLabels:
+      app: loki
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            principals:
+              - "cluster.local/ns/agentic-platform/sa/otel-collector-sa"
+      to:
+        - operation:
+            ports: ["3100"]
+            methods: ["POST"]
+            paths: ["/otlp/v1/logs"]
+    - from:
+        - source:
+            principals:
+              - "cluster.local/ns/agentic-platform/sa/grafana-sa"
+              - "cluster.local/ns/agentic-platform/sa/prometheus-sa"
+        - source:
+            namespaces: ["monitoring"]
+      to:
+        - operation:
+            ports: ["3100"]
+            methods: ["GET", "POST"]
+---
+apiVersion: security.istio.io/v1beta1
+kind: AuthorizationPolicy
+metadata:
+  name: allow-prometheus-access
+  namespace: agentic-platform
+spec:
+  selector:
+    matchLabels:
+      app: prometheus
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            principals:
+              - "cluster.local/ns/agentic-platform/sa/grafana-sa"
+              - "cluster.local/ns/agentic-platform/sa/otel-collector-sa"
+              - "cluster.local/ns/agentic-platform/sa/otel-collector-tail-sa"
+              - "cluster.local/ns/agentic-platform/sa/tempo-sa"
+      to:
+        - operation:
+            ports: ["9090"]
+            methods: ["GET", "POST"]
+---
+apiVersion: security.istio.io/v1beta1
+kind: AuthorizationPolicy
+metadata:
+  name: allow-grafana-access
+  namespace: agentic-platform
+spec:
+  selector:
+    matchLabels:
+      app: grafana
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            principals:
+              - "cluster.local/ns/istio-system/sa/istio-ingressgateway-service-account"
+              - "cluster.local/ns/ingress-nginx/sa/ingress-nginx"
+      to:
+        - operation:
+            ports: ["3000"]
+            methods: ["GET", "POST", "PUT", "DELETE"]

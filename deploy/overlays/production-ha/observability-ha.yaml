@@ -1,0 +1,256 @@
+# ==============================================================================
+# Production HA Observability: Two-Tier OTel Collector + RBAC + PDB + NetPol
+# ------------------------------------------------------------------------------
+# Tier 1 (`otel-collector` Deployment, replicas=2):
+#   Stateless gateway enriched via k8sattributes, forwards spans via
+#   loadbalancing(routing_key=traceID) to Tier 2.
+# Tier 2 (`otel-collector-tail` StatefulSet, replicas=2):
+#   Consistent-hashed by traceID -> accurate servicegraph, spanmetrics, and
+#   tail_sampling across replicas with PVC-backed persistent queues.
+# ==============================================================================
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: otel-collector-k8s-reader
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "namespaces", "nodes"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apps"]
+    resources: ["replicasets", "deployments", "statefulsets"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: otel-collector-k8s-reader-binding
+subjects:
+  - kind: ServiceAccount
+    name: otel-collector-sa
+    namespace: agentic-platform
+roleRef:
+  kind: ClusterRole
+  apiGroup: rbac.authorization.k8s.io
+  name: otel-collector-k8s-reader
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: otel-collector-tail-sa
+  namespace: agentic-platform
+  labels:
+    app: otel-collector-tail
+    tier: l9-observability
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: otel-collector-tail-headless
+  namespace: agentic-platform
+  labels:
+    app: otel-collector-tail
+    tier: l9-observability
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: false
+  selector:
+    app: otel-collector-tail
+  ports:
+    - name: grpc-otlp
+      port: 4317
+      targetPort: 4317
+      protocol: TCP
+    - name: prometheus
+      port: 8889
+      targetPort: 8889
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: otel-collector-tail
+  namespace: agentic-platform
+  labels:
+    app: otel-collector-tail
+    tier: l9-observability
+spec:
+  serviceName: otel-collector-tail-headless
+  replicas: 2
+  selector:
+    matchLabels:
+      app: otel-collector-tail
+  template:
+    metadata:
+      labels:
+        app: otel-collector-tail
+        tier: l9-observability
+    spec:
+      serviceAccountName: otel-collector-tail-sa
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: otel-collector-tail
+          image: otel/opentelemetry-collector-contrib:0.114.0@sha256:37fa87091cfaaec7234a27e4e395a40c31c2bfaea97a349a4afef6d9e9681197
+          imagePullPolicy: IfNotPresent
+          args: ["--config=/etc/otelcol/config.yaml"]
+          env:
+            - name: GOMEMLIMIT
+              value: "1600MiB"
+            - name: TEMPO_OTLP_ENDPOINT
+              value: "tempo:4317"
+            - name: PROMETHEUS_REMOTE_WRITE_URL
+              value: "http://prometheus-svc:9090/api/v1/write"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 10001
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          ports:
+            - name: grpc-otlp
+              containerPort: 4317
+            - name: prometheus
+              containerPort: 8889
+            - name: health
+              containerPort: 13133
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "1500m"
+              memory: "2Gi"
+          livenessProbe:
+            httpGet:
+              path: /
+              port: 13133
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 13133
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          volumeMounts:
+            - name: config
+              mountPath: /etc/otelcol
+              readOnly: true
+            - name: queue-storage
+              mountPath: /var/lib/otelcol/queue
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: otel-collector-tail-config
+        - name: tmp
+          emptyDir: {}
+  volumeClaimTemplates:
+    - metadata:
+        name: queue-storage
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 5Gi
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: otel-collector-pdb
+  namespace: agentic-platform
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: otel-collector
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: otel-collector-tail-pdb
+  namespace: agentic-platform
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: otel-collector-tail
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-otel-collector-tail
+  namespace: agentic-platform
+spec:
+  podSelector:
+    matchLabels:
+      app: otel-collector-tail
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: otel-collector
+      ports:
+        - {protocol: TCP, port: 4317}
+    - from:
+        - podSelector:
+            matchLabels:
+              app: prometheus
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - {protocol: TCP, port: 8889}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: tempo
+      ports:
+        - {protocol: TCP, port: 4317}
+    - to:
+        - podSelector:
+            matchLabels:
+              app: prometheus
+      ports:
+        - {protocol: TCP, port: 9090}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-otel-gateway-k8s-and-tail
+  namespace: agentic-platform
+spec:
+  podSelector:
+    matchLabels:
+      app: otel-collector
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: otel-collector-tail
+      ports:
+        - {protocol: TCP, port: 4317}
+    - to:
+        - ipBlock:
+            cidr: 10.0.0.0/8
+            except: ["169.254.169.254/32"]
+        - ipBlock:
+            cidr: 172.16.0.0/12
+            except: ["169.254.169.254/32"]
+      ports:
+        - {protocol: TCP, port: 443}
+        - {protocol: TCP, port: 6443}

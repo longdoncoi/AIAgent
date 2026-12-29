@@ -61,6 +61,52 @@ spec:
       path: /metrics
       interval: 15s
       scrapeTimeout: 10s
+    - port: telemetry
+      path: /metrics
+      interval: 15s
+      scrapeTimeout: 10s
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: tempo-servicemonitor
+  namespace: agentic-platform
+  labels:
+    app: tempo
+    release: prometheus
+spec:
+  namespaceSelector:
+    matchNames:
+      - agentic-platform
+  selector:
+    matchLabels:
+      app: tempo
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 15s
+      scrapeTimeout: 10s
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: loki-servicemonitor
+  namespace: agentic-platform
+  labels:
+    app: loki
+    release: prometheus
+spec:
+  namespaceSelector:
+    matchNames:
+      - agentic-platform
+  selector:
+    matchLabels:
+      app: loki
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 15s
+      scrapeTimeout: 10s
 ---
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
@@ -240,3 +286,73 @@ spec:
           annotations:
             summary: "Billing ledger encountered write failures or buffer overflow"
             description: "Inspect agent_billing_ledger table migrations (006_billing_ledger) and PostgreSQL pool health."
+
+    - name: otel_collector_and_backends
+      rules:
+        - alert: OTelCollectorRefusedTelemetry
+          expr: |
+            rate(otelcol_receiver_refused_spans[5m]) > 0
+            or rate(otelcol_receiver_refused_metric_points[5m]) > 0
+            or rate(otelcol_receiver_refused_log_records[5m]) > 0
+          for: 2m
+          labels:
+            severity: warning
+            tier: l9-observability
+          annotations:
+            summary: "OTel Collector is refusing incoming telemetry"
+            description: "Check collector memory_limiter pressure, batch sizes, and backend availability."
+        - alert: OTelCollectorExporterFailures
+          expr: |
+            rate(otelcol_exporter_send_failed_spans[5m]) > 0
+            or rate(otelcol_exporter_send_failed_metric_points[5m]) > 0
+            or rate(otelcol_exporter_send_failed_log_records[5m]) > 0
+          for: 5m
+          labels:
+            severity: warning
+            tier: l9-observability
+          annotations:
+            summary: "OTel Collector exporter send failures detected"
+            description: "Inspect failing exporter (Tempo, Loki, Prometheus, Langfuse, or LangSmith) and retry queues."
+        - alert: OTelCollectorQueueSaturation
+          expr: |
+            max by (exporter) (
+              otelcol_exporter_queue_size / clamp_min(otelcol_exporter_queue_capacity, 1)
+            ) > 0.8
+          for: 5m
+          labels:
+            severity: critical
+            tier: l9-observability
+          annotations:
+            summary: "OTel Collector exporter queue exceeds 80% capacity"
+            description: "Persistent telemetry drop risk if downstream exporter remains slow or unreachable."
+        - alert: OTelCollectorHighMemory
+          expr: |
+            otelcol_process_memory_rss > 0.85 * 1073741824
+          for: 5m
+          labels:
+            severity: warning
+            tier: l9-observability
+          annotations:
+            summary: "OTel Collector RSS memory exceeds 85% of 1Gi base limit"
+            description: "Review GOMEMLIMIT, tail_sampling num_traces, and queue sizes."
+        - alert: TempoDistributorErrors
+          expr: |
+            rate(tempo_distributor_spans_received_total[5m]) == 0
+            and rate(otelcol_receiver_accepted_spans[5m]) > 0
+          for: 10m
+          labels:
+            severity: warning
+            tier: l9-observability
+          annotations:
+            summary: "Tempo stopped receiving spans while OTel Collector is ingesting"
+            description: "Verify tempo:4317 connectivity, NetworkPolicy, and tail_sampling rules."
+        - alert: LokiIngestErrors
+          expr: |
+            rate(loki_distributor_ingester_append_failures_total[5m]) > 0
+          for: 5m
+          labels:
+            severity: warning
+            tier: l9-observability
+          annotations:
+            summary: "Loki ingester append failures detected"
+            description: "Inspect Loki storage quota, rate limits, and TSDB v13 compactor health."

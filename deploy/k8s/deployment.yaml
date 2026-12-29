@@ -71,6 +71,8 @@ spec:
           env:
             - name: SERVICE_ROLE
               value: "api"
+            - name: OTEL_SERVICE_NAME
+              value: "agentic-api"
             - name: S2S_SERVICE_NAME
               value: "supervisor"
             - name: METRICS_AUTH_TOKEN
@@ -207,6 +209,8 @@ spec:
           env:
             - name: SERVICE_ROLE
               value: "agent"
+            - name: OTEL_SERVICE_NAME
+              value: "agentic-chat-agent"
             - name: S2S_SERVICE_NAME
               value: "chat_agent"
             - name: ENABLE_QDRANT
@@ -356,6 +360,8 @@ spec:
           env:
             - name: SERVICE_ROLE
               value: "agent"
+            - name: OTEL_SERVICE_NAME
+              value: "agentic-rag-agent"
             - name: S2S_SERVICE_NAME
               value: "rag_agent"
             - name: AGENT_MODULE
@@ -508,6 +514,8 @@ spec:
           env:
             - name: SERVICE_ROLE
               value: "agent"
+            - name: OTEL_SERVICE_NAME
+              value: "agentic-coding-agent"
             - name: S2S_SERVICE_NAME
               value: "coding_agent"
             - name: ENABLE_QDRANT
@@ -650,6 +658,8 @@ spec:
           env:
             - name: SERVICE_ROLE
               value: "mcp"
+            - name: OTEL_SERVICE_NAME
+              value: "agentic-mcp-code-exec"
             - name: S2S_SERVICE_NAME
               value: "mcp_code_exec"
             - name: MCP_SERVER_MODULE
@@ -770,6 +780,8 @@ spec:
           env:
             - name: SERVICE_ROLE
               value: "mcp"
+            - name: OTEL_SERVICE_NAME
+              value: "agentic-mcp-repo"
             - name: S2S_SERVICE_NAME
               value: "mcp_repo"
             - name: MCP_SERVER_MODULE
@@ -878,6 +890,8 @@ spec:
           env:
             - name: SERVICE_ROLE
               value: "mcp"
+            - name: OTEL_SERVICE_NAME
+              value: "agentic-mcp-web-search"
             - name: S2S_SERVICE_NAME
               value: "mcp_web_search"
             - name: MCP_SERVER_MODULE

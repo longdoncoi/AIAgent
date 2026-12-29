@@ -1,18 +1,68 @@
+# ==============================================================================
+# Grafana Tempo 2.6: ConfigMap + StatefulSet + Service
+# ------------------------------------------------------------------------------
+# Canonical config: deploy/observability/tempo.yaml (keep in exact sync).
+# Provides OTLP gRPC/HTTP ingestion, TraceQL queries, and metrics_generator
+# (service-graphs, span-metrics, local-blocks) remote-writing to Prometheus.
+# ==============================================================================
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: tempo-config
   namespace: agentic-platform
+  labels:
+    app: tempo
+    tier: l9-observability
 data:
   tempo.yaml: |
     server:
       http_listen_port: 3200
+      grpc_listen_port: 9095
+      log_level: info
+
     distributor:
       receivers:
         otlp:
           protocols:
             grpc:
               endpoint: 0.0.0.0:4317
+            http:
+              endpoint: 0.0.0.0:4318
+
+    ingester:
+      max_block_duration: 5m
+
+    compactor:
+      compaction:
+        block_retention: 168h
+
+    metrics_generator:
+      registry:
+        external_labels:
+          source: tempo
+          cluster: agentic-platform
+        collection_interval: 15s
+      storage:
+        path: /var/tempo/generator/wal
+        remote_write:
+          - url: http://prometheus-svc:9090/api/v1/write
+            send_exemplars: true
+      traces_storage:
+        path: /var/tempo/generator/traces
+      processor:
+        span_metrics:
+          dimensions:
+            - http.request.method
+            - http.route
+            - http.response.status_code
+            - gen_ai.operation.name
+            - gen_ai.request.model
+            - agent.name
+        service_graphs:
+          dimensions:
+            - http.request.method
+            - gen_ai.operation.name
+
     storage:
       trace:
         backend: local
@@ -20,62 +70,129 @@ data:
           path: /var/tempo/traces
         wal:
           path: /var/tempo/wal
-    compactor:
-      compaction:
-        block_retention: 168h
+
+    overrides:
+      defaults:
+        metrics_generator:
+          processors: [service-graphs, span-metrics, local-blocks]
+          generate_native_histograms: both
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: tempo-sa
+  namespace: agentic-platform
+  labels:
+    app: tempo
+    tier: l9-observability
+automountServiceAccountToken: false
 ---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: tempo
   namespace: agentic-platform
+  labels:
+    app: tempo
+    tier: l9-observability
   annotations:
     argocd.argoproj.io/sync-wave: "1"
 spec:
   replicas: 1
   selector:
-    matchLabels: {app: tempo}
+    matchLabels:
+      app: tempo
   template:
     metadata:
-      labels: {app: tempo, tier: observability}
+      labels:
+        app: tempo
+        tier: l9-observability
     spec:
+      serviceAccountName: tempo-sa
       automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
         runAsGroup: 10001
         fsGroup: 10001
-        seccompProfile: {type: RuntimeDefault}
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: tempo
           image: grafana/tempo:2.6.1@sha256:ef4384fce6e8ad22b95b243d8fc165628cda655376fd50e7850536ad89d71d50
+          imagePullPolicy: IfNotPresent
           args: ["-config.file=/etc/tempo/tempo.yaml"]
           ports:
-            - {name: otlp-grpc, containerPort: 4317}
-            - {name: http, containerPort: 3200}
+            - name: otlp-grpc
+              containerPort: 4317
+            - name: otlp-http
+              containerPort: 4318
+            - name: http
+              containerPort: 3200
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
-            capabilities: {drop: ["ALL"]}
+            runAsNonRoot: true
+            runAsUser: 10001
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
           resources:
-            requests: {cpu: "100m", memory: "256Mi"}
-            limits: {cpu: "1", memory: "1Gi"}
+            requests:
+              cpu: "100m"
+              memory: "256Mi"
+            limits:
+              cpu: "1000m"
+              memory: "1Gi"
+          livenessProbe:
+            httpGet:
+              path: /ready
+              port: 3200
+            initialDelaySeconds: 20
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 3200
+            initialDelaySeconds: 10
+            periodSeconds: 10
           volumeMounts:
-            - {name: config, mountPath: /etc/tempo, readOnly: true}
-            - {name: data, mountPath: /var/tempo}
+            - name: config
+              mountPath: /etc/tempo
+              readOnly: true
+            - name: data
+              mountPath: /var/tempo
       volumes:
         - name: config
-          configMap: {name: tempo-config}
+          configMap:
+            name: tempo-config
         - name: data
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: 10Gi
 ---
 apiVersion: v1
 kind: Service
 metadata:
   name: tempo
   namespace: agentic-platform
+  labels:
+    app: tempo
+    tier: l9-observability
 spec:
-  selector: {app: tempo}
+  type: ClusterIP
+  selector:
+    app: tempo
   ports:
-    - {name: otlp-grpc, port: 4317, targetPort: 4317}
-    - {name: http, port: 3200, targetPort: 3200}
+    - name: otlp-grpc
+      port: 4317
+      targetPort: 4317
+      protocol: TCP
+    - name: otlp-http
+      port: 4318
+      targetPort: 4318
+      protocol: TCP
+    - name: http
+      port: 3200
+      targetPort: 3200
+      protocol: TCP

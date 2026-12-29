@@ -30,6 +30,10 @@ resources:
   - istio-security.yaml
   - otel-collector.yaml
   - tempo.yaml
+  - loki.yaml
+  - prometheus.yaml
+  - grafana.yaml
+  - observability-configmaps.yaml
   - monitoring.yaml
 
 labels:

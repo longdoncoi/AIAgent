@@ -383,15 +383,43 @@ spec:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: monitoring
+        - podSelector:
+            matchLabels:
+              app: prometheus
       ports:
         - {protocol: TCP, port: 8889}
+        - {protocol: TCP, port: 8888}
   egress:
     - to:
-        - ipBlock:
-            cidr: 10.0.0.0/8
-            except: ["169.254.169.254/32"]
+        - podSelector:
+            matchLabels:
+              app: tempo
       ports:
         - {protocol: TCP, port: 4317}  # Tempo backend
+    - to:
+        - podSelector:
+            matchLabels:
+              app: loki
+      ports:
+        - {protocol: TCP, port: 3100}  # Loki native OTLP HTTP
+    - to:
+        - podSelector:
+            matchLabels:
+              app: prometheus
+      ports:
+        - {protocol: TCP, port: 9090}  # Prometheus remote_write
+    # External Langfuse / LangSmith OTLP/HTTPS egress (blocks RFC1918 & metadata SSRF).
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 169.254.169.254/32
+              - 127.0.0.0/8
+      ports:
+        - {protocol: TCP, port: 443}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -401,13 +429,148 @@ metadata:
 spec:
   podSelector:
     matchLabels: {app: tempo}
-  policyTypes: [Ingress]
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {app: otel-collector}
+        - podSelector:
+            matchLabels: {app: otel-collector-tail}
+      ports:
+        - {protocol: TCP, port: 4317}
+        - {protocol: TCP, port: 4318}
+    - from:
+        - podSelector:
+            matchLabels: {app: grafana}
+        - podSelector:
+            matchLabels: {app: prometheus}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - {protocol: TCP, port: 3200}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {app: prometheus}
+      ports:
+        - {protocol: TCP, port: 9090}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-loki
+  namespace: agentic-platform
+spec:
+  podSelector:
+    matchLabels: {app: loki}
+  policyTypes: [Ingress, Egress]
   ingress:
     - from:
         - podSelector:
             matchLabels: {app: otel-collector}
       ports:
-        - {protocol: TCP, port: 4317}
+        - {protocol: TCP, port: 3100}
+    - from:
+        - podSelector:
+            matchLabels: {app: grafana}
+        - podSelector:
+            matchLabels: {app: prometheus}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - {protocol: TCP, port: 3100}
+  egress: []
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-prometheus
+  namespace: agentic-platform
+spec:
+  podSelector:
+    matchLabels: {app: prometheus}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {app: grafana}
+        - podSelector:
+            matchLabels: {app: otel-collector}
+        - podSelector:
+            matchLabels: {app: otel-collector-tail}
+        - podSelector:
+            matchLabels: {app: tempo}
+      ports:
+        - {protocol: TCP, port: 9090}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {app: otel-collector}
+        - podSelector:
+            matchLabels: {app: otel-collector-tail}
+      ports:
+        - {protocol: TCP, port: 8889}
+        - {protocol: TCP, port: 8888}
+    - to:
+        - podSelector:
+            matchLabels: {app: tempo}
+      ports:
+        - {protocol: TCP, port: 3200}
+    - to:
+        - podSelector:
+            matchLabels: {app: loki}
+      ports:
+        - {protocol: TCP, port: 3100}
+    - to:
+        - podSelector:
+            matchLabels: {app: agentic-api}
+      ports:
+        - {protocol: TCP, port: 8000}
+    - to:
+        - podSelector:
+            matchLabels: {tier: l3-agent}
+      ports:
+        - {protocol: TCP, port: 9100}
+        - {protocol: TCP, port: 9101}
+        - {protocol: TCP, port: 9102}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-grafana
+  namespace: agentic-platform
+spec:
+  podSelector:
+    matchLabels: {app: grafana}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: istio-system
+      ports:
+        - {protocol: TCP, port: 3000}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {app: prometheus}
+      ports:
+        - {protocol: TCP, port: 9090}
+    - to:
+        - podSelector:
+            matchLabels: {app: loki}
+      ports:
+        - {protocol: TCP, port: 3100}
+    - to:
+        - podSelector:
+            matchLabels: {app: tempo}
+      ports:
+        - {protocol: TCP, port: 3200}
 ---
 # Database backup workload: may read Postgres via pgBouncer/postgres and write
 # encrypted objects to approved object storage over TLS. No inbound needed.

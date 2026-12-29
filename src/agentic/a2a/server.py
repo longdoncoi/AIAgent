@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
@@ -77,9 +78,11 @@ def create_a2a_server(
     executor: A2AAgentExecutor = A2AAgentExecutor(card=card, graph=graph)
     settings = get_settings()
     configure_agent_card_urls(settings)
+    from src.agentic.observability.logging import configure_json_logging
     from src.agentic.observability.tracing import configure_tracing
 
     # Agent servers are standalone ASGI processes without the API lifespan.
+    configure_json_logging(logging.INFO)
     configure_tracing(settings)
     if task_store is not None:
         effective_task_store = task_store

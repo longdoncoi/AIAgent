@@ -1,0 +1,124 @@
+{
+  "uid": "agentic-rag-safety-hitl",
+  "title": "Agentic Platform — RAG, Cache, Guardrails & HITL",
+  "tags": ["agentic", "rag", "cache", "guardrails", "hitl"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "15s",
+  "time": { "from": "now-1h", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "RAG & Prompt Cache Hit Rate",
+      "datasource": { "type": "prometheus", "uid": "prometheus-uid" },
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 0 },
+      "fieldConfig": { "defaults": { "unit": "percentunit", "min": 0, "max": 1 } },
+      "targets": [
+        {
+          "refId": "A",
+          "legendFormat": "RAG Cache Hit Rate",
+          "expr": "sum(rate(agent_rag_cache_hits_total[5m])) / clamp_min(sum(rate(agent_rag_cache_hits_total[5m])) + sum(rate(agent_rag_cache_misses_total[5m])), 1e-9)"
+        },
+        {
+          "refId": "B",
+          "legendFormat": "Prompt Cache Hit Rate ({{model_alias}})",
+          "expr": "sum(rate(agent_prompt_cache_hits_total[5m])) by (model_alias) / clamp_min(sum(rate(agent_prompt_cache_hits_total[5m])) by (model_alias) + sum(rate(agent_prompt_cache_misses_total[5m])) by (model_alias), 1e-9)"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Cache Tier Hits (RAG & Prompt)",
+      "datasource": { "type": "prometheus", "uid": "prometheus-uid" },
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 0 },
+      "targets": [
+        {
+          "refId": "A",
+          "legendFormat": "RAG {{tier}}",
+          "expr": "sum(rate(agent_rag_cache_tier_hits_total[5m])) by (tier)"
+        },
+        {
+          "refId": "B",
+          "legendFormat": "Prompt {{model_alias}} {{tier}}",
+          "expr": "sum(rate(agent_prompt_cache_tier_hits_total[5m])) by (model_alias, tier)"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "RAG Degradation, Reranker Fallback & BM25 Truncations",
+      "datasource": { "type": "prometheus", "uid": "prometheus-uid" },
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 7 },
+      "targets": [
+        { "refId": "A", "legendFormat": "degraded {{reason}}", "expr": "sum(rate(agent_rag_retrieval_degraded_total[5m])) by (reason)" },
+        { "refId": "B", "legendFormat": "dense_err {{reason}}", "expr": "sum(rate(agent_rag_dense_retrieval_errors_total[5m])) by (reason)" },
+        { "refId": "C", "legendFormat": "reranker_fb {{reason}}", "expr": "sum(rate(agent_rag_reranker_fallback_total[5m])) by (reason)" },
+        { "refId": "D", "legendFormat": "embed_err {{reason}}", "expr": "sum(rate(agent_rag_embed_probe_errors_total[5m])) by (reason)" },
+        { "refId": "E", "legendFormat": "bm25_trunc {{reason}}", "expr": "sum(rate(agent_rag_bm25_truncations_total[5m])) by (reason)" }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Semantic Guardrail Decisions, Fallbacks & P95 Latency",
+      "datasource": { "type": "prometheus", "uid": "prometheus-uid" },
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 7 },
+      "targets": [
+        { "refId": "A", "legendFormat": "decision {{path}}/{{outcome}}", "expr": "sum(rate(agent_guardrail_semantic_decisions_total[5m])) by (path, outcome)" },
+        { "refId": "B", "legendFormat": "fallback {{mode}}", "expr": "sum(rate(agent_guardrail_semantic_fallback_total[5m])) by (mode)" },
+        { "refId": "C", "legendFormat": "p95s {{path}}", "expr": "histogram_quantile(0.95, sum(rate(agent_guardrail_semantic_duration_seconds_bucket[5m])) by (le, path))" }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "HITL Pending Approvals (Alert > 10)",
+      "datasource": { "type": "prometheus", "uid": "prometheus-uid" },
+      "gridPos": { "h": 6, "w": 6, "x": 0, "y": 14 },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 5 },
+              { "color": "red", "value": 10 }
+            ]
+          }
+        }
+      },
+      "targets": [{ "refId": "A", "expr": "max(agent_hitl_pending_approvals) or vector(0)" }]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "HITL Decisions, Approval Grants & Manual Review",
+      "datasource": { "type": "prometheus", "uid": "prometheus-uid" },
+      "gridPos": { "h": 6, "w": 9, "x": 6, "y": 14 },
+      "targets": [
+        { "refId": "A", "legendFormat": "hitl {{decision}}/{{risk_level}}", "expr": "sum(rate(agent_hitl_approvals_total[5m])) by (decision, risk_level)" },
+        { "refId": "B", "legendFormat": "grant {{outcome}}", "expr": "sum(rate(agent_approval_grants_total[5m])) by (outcome)" },
+        { "refId": "C", "legendFormat": "manual_review {{reason}}", "expr": "sum(rate(agent_manual_review_required_total[5m])) by (reason)" },
+        { "refId": "D", "legendFormat": "reflect_fb {{reason}}", "expr": "sum(rate(agent_reflection_fallback_total[5m])) by (reason)" }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Checkpoint, LTM, Rate-Limit & MCP Tool Signals",
+      "datasource": { "type": "prometheus", "uid": "prometheus-uid" },
+      "gridPos": { "h": 6, "w": 9, "x": 15, "y": 14 },
+      "targets": [
+        { "refId": "A", "legendFormat": "chkpt {{backend}}/{{operation}}", "expr": "sum(rate(agent_checkpoint_persist_errors_total[5m])) by (backend, operation)" },
+        { "refId": "B", "legendFormat": "ltm_write {{backend}}", "expr": "sum(rate(agent_ltm_write_errors_total[5m])) by (backend)" },
+        { "refId": "C", "legendFormat": "ltm_recall {{reason}}", "expr": "sum(rate(agent_ltm_recall_errors_total[5m])) by (reason)" },
+        { "refId": "D", "legendFormat": "ratelimit {{layer}}", "expr": "sum(rate(agent_rate_limit_rejections_total[5m])) by (layer)" },
+        { "refId": "E", "legendFormat": "tool {{tool_name}}/{{status}}", "expr": "sum(rate(agent_tool_executions_total[5m])) by (tool_name, status)" }
+      ]
+    }
+  ]
+}

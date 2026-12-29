@@ -643,12 +643,35 @@ class TokenMetricsCallbackHandler(AsyncCallbackHandler):
             TOKENS_TOTAL.labels(model_alias=self._bounded_alias, token_type="completion").inc(
                 completion_tokens
             )
+        provider_cost_usd = _extract_provider_cost(response)
         _record_cost(
             self.model_alias,
             prompt_tokens,
             completion_tokens,
-            provider_cost_usd=_extract_provider_cost(response),
+            provider_cost_usd=provider_cost_usd,
         )
+        try:
+            from opentelemetry import trace as otel_trace
+
+            from src.agentic.observability.genai_conventions import set_genai_span_attributes
+
+            set_genai_span_attributes(
+                otel_trace.get_current_span(),
+                operation="chat",
+                provider="openai",
+                request_model=self.model_alias,
+                response_model=observed_model or self.model_alias,
+                input_tokens=prompt_tokens,
+                output_tokens=completion_tokens,
+                cost_usd=provider_cost_usd,
+                fallback_used=bool(
+                    client_routed_to_fallback
+                    or self._is_proxy_fallback(self.model_alias, observed_model)
+                ),
+                run_kind="llm",
+            )
+        except Exception as exc:  # pragma: no cover - telemetry must never break LLM calls
+            logger.debug("GenAI span attribute enrichment skipped: %s", exc)
 
     def _record_error(self, error: BaseException) -> None:
         """Trip the shared breaker from real provider failures (5xx/connection), ignoring 4xx client errors."""

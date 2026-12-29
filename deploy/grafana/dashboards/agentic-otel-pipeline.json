@@ -1,0 +1,84 @@
+{
+  "uid": "agentic-otel-pipeline",
+  "title": "Agentic Platform — OTel Collector & Backends Health",
+  "tags": ["agentic", "otel", "collector", "loki", "tempo", "prometheus"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "15s",
+  "time": { "from": "now-1h", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Receiver Accepted vs Refused (Spans / Metrics / Logs per s)",
+      "datasource": { "type": "prometheus", "uid": "prometheus-uid" },
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 0 },
+      "targets": [
+        { "refId": "A", "legendFormat": "accepted spans", "expr": "sum(rate(otelcol_receiver_accepted_spans[5m]))" },
+        { "refId": "B", "legendFormat": "refused spans", "expr": "sum(rate(otelcol_receiver_refused_spans[5m]))" },
+        { "refId": "C", "legendFormat": "accepted metrics", "expr": "sum(rate(otelcol_receiver_accepted_metric_points[5m]))" },
+        { "refId": "D", "legendFormat": "accepted logs", "expr": "sum(rate(otelcol_receiver_accepted_log_records[5m]))" },
+        { "refId": "E", "legendFormat": "refused logs", "expr": "sum(rate(otelcol_receiver_refused_log_records[5m]))" }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Exporter Sent vs Failed by Exporter",
+      "datasource": { "type": "prometheus", "uid": "prometheus-uid" },
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 0 },
+      "targets": [
+        { "refId": "A", "legendFormat": "sent spans {{exporter}}", "expr": "sum(rate(otelcol_exporter_sent_spans[5m])) by (exporter)" },
+        { "refId": "B", "legendFormat": "failed spans {{exporter}}", "expr": "sum(rate(otelcol_exporter_send_failed_spans[5m])) by (exporter)" },
+        { "refId": "C", "legendFormat": "failed logs {{exporter}}", "expr": "sum(rate(otelcol_exporter_send_failed_log_records[5m])) by (exporter)" },
+        { "refId": "D", "legendFormat": "failed metrics {{exporter}}", "expr": "sum(rate(otelcol_exporter_send_failed_metric_points[5m])) by (exporter)" }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Exporter Queue Utilization (Ratio)",
+      "datasource": { "type": "prometheus", "uid": "prometheus-uid" },
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 7 },
+      "fieldConfig": { "defaults": { "unit": "percentunit", "min": 0, "max": 1 } },
+      "targets": [
+        {
+          "refId": "A",
+          "legendFormat": "{{exporter}}",
+          "expr": "max by (exporter) (otelcol_exporter_queue_size / clamp_min(otelcol_exporter_queue_capacity, 1))"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Collector Memory RSS & App Observability Errors",
+      "datasource": { "type": "prometheus", "uid": "prometheus-uid" },
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 7 },
+      "targets": [
+        { "refId": "A", "legendFormat": "RSS bytes", "expr": "max(otelcol_process_memory_rss)" },
+        { "refId": "B", "legendFormat": "app_obs_err {{component}}", "expr": "sum(rate(agent_observability_errors_total[5m])) by (component)" }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "logs",
+      "title": "Observability Pipeline Error Logs (LogQL)",
+      "datasource": { "type": "loki", "uid": "loki-uid" },
+      "gridPos": { "h": 7, "w": 24, "x": 0, "y": 14 },
+      "options": {
+        "showTime": true,
+        "wrapLogMessage": true,
+        "enableLogDetails": true,
+        "sortOrder": "Descending"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "{service_name=~\"otel-collector|loki|tempo|agentic-.*\"} |= \"error\""
+        }
+      ]
+    }
+  ]
+}

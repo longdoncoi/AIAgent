@@ -1,0 +1,166 @@
+# ==============================================================================
+# OpenTelemetry Collector HA - Tier 2: Stateful Sampling & Connector Tier
+# ------------------------------------------------------------------------------
+# Receives traceID-sharded spans from otel-collector-gateway so every span of
+# the same trace lands on the same replica -> accurate servicegraph edges,
+# spanmetrics RED aggregation, and tail_sampling decisions.
+# ==============================================================================
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+    path: /
+  pprof:
+    endpoint: 127.0.0.1:1777
+  zpages:
+    endpoint: 127.0.0.1:55679
+  file_storage/queues:
+    directory: /var/lib/otelcol/queue
+    create_directory: true
+    timeout: 10s
+    compaction:
+      on_start: true
+      on_rebound: true
+      directory: /var/lib/otelcol/queue
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+        max_recv_msg_size_mib: 8
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 80
+    spike_limit_percentage: 20
+
+  tail_sampling:
+    decision_wait: 10s
+    num_traces: 100000
+    expected_new_traces_per_sec: 2000
+    policies:
+      - name: errors-policy
+        type: status_code
+        status_code:
+          status_codes: [ERROR]
+      - name: slow-traces-policy
+        type: latency
+        latency:
+          threshold_ms: 2000
+      - name: hitl-interrupts-policy
+        type: boolean_attribute
+        boolean_attribute:
+          key: graph.interrupt
+          value: true
+      - name: model-fallback-policy
+        type: boolean_attribute
+        boolean_attribute:
+          key: llm.fallback_used
+          value: true
+      - name: probabilistic-baseline
+        type: probabilistic
+        probabilistic:
+          sampling_percentage: 10
+
+  batch:
+    timeout: 2s
+    send_batch_size: 512
+    send_batch_max_size: 1024
+
+connectors:
+  forward/tempo: {}
+
+  spanmetrics:
+    namespace: traces.spanmetrics
+    aggregation_temporality: "AGGREGATION_TEMPORALITY_CUMULATIVE"
+    metrics_flush_interval: 15s
+    histogram:
+      explicit:
+        buckets: [10ms, 25ms, 50ms, 100ms, 250ms, 500ms, 1s, 2.5s, 5s, 10s, 30s]
+    dimensions:
+      - name: http.request.method
+      - name: http.route
+      - name: http.response.status_code
+      - name: gen_ai.operation.name
+      - name: gen_ai.request.model
+      - name: agent.name
+    exemplars:
+      enabled: true
+
+  servicegraph:
+    latency_histogram_buckets: [50ms, 100ms, 250ms, 500ms, 1s, 2.5s, 5s, 10s]
+    store:
+      ttl: 5s
+      max_items: 25000
+
+exporters:
+  otlp/tempo:
+    endpoint: "${env:TEMPO_OTLP_ENDPOINT}"
+    tls:
+      insecure: true
+    compression: gzip
+    timeout: 10s
+    retry_on_failure:
+      enabled: true
+      initial_interval: 2s
+      randomization_factor: 0.5
+      multiplier: 1.5
+      max_interval: 30s
+      max_elapsed_time: 5m
+    sending_queue:
+      enabled: true
+      num_consumers: 8
+      queue_size: 10000
+      storage: file_storage/queues
+
+  prometheus:
+    endpoint: "0.0.0.0:8889"
+    namespace: "agentic"
+    send_timestamps: true
+    metric_expiration: 5m
+    enable_open_metrics: true
+    resource_to_telemetry_conversion:
+      enabled: true
+
+  prometheusremotewrite:
+    endpoint: "${env:PROMETHEUS_REMOTE_WRITE_URL}"
+    timeout: 10s
+    send_metadata: true
+    add_metric_suffixes: true
+    resource_to_telemetry_conversion:
+      enabled: true
+    retry_on_failure:
+      enabled: true
+      initial_interval: 2s
+      max_interval: 30s
+      max_elapsed_time: 5m
+    remote_write_queue:
+      enabled: true
+      num_consumers: 8
+      queue_size: 5000
+
+service:
+  extensions: [health_check, pprof, zpages, file_storage/queues]
+  telemetry:
+    logs:
+      level: info
+      encoding: json
+    metrics:
+      level: detailed
+      address: 0.0.0.0:8888
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [spanmetrics, servicegraph, forward/tempo]
+
+    traces/tempo:
+      receivers: [forward/tempo]
+      processors: [memory_limiter, tail_sampling, batch]
+      exporters: [otlp/tempo]
+
+    metrics/derived:
+      receivers: [spanmetrics, servicegraph]
+      processors: [memory_limiter, batch]
+      exporters: [prometheus, prometheusremotewrite]

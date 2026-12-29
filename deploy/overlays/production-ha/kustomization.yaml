@@ -23,6 +23,8 @@ resources:
   - qdrant-ha.yaml
   - temporal-ha.yaml
   - pitr-readiness.yaml
+  - observability-ha.yaml
+  - observability-ha-tail-cm.yaml
 
 # Overlay-added resources (Qdrant reconcile CronJob) are outside the base
 # image transformer. Pin them here as well; the release workflow updates this
@@ -39,6 +41,19 @@ images:
     newTag: sha-REPLACE_WITH_COMMIT_SHA
 
 patches:
+  # Replace base single-tier collector config with Tier 1 HA gateway config
+  # (k8sattributes + traceID loadbalancing -> otel-collector-tail StatefulSet).
+  - path: observability-ha-gateway-cm.yaml
+  - target:
+      kind: Deployment
+      name: otel-collector
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 2
+      - op: replace
+        path: /spec/template/spec/automountServiceAccountToken
+        value: true
   # The base single-node Postgres StatefulSet is replaced by the CNPG Cluster.
   # Keep the postgres-svc Service name so PgBouncer and migration jobs do not
   # need a site-specific endpoint change; repoint it at the CNPG primary.

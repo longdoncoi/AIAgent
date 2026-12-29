@@ -240,6 +240,7 @@ jobs:
       - name: Run deployment-hardening regression tests
         run: |
           uv run --no-sync python -m pytest tests/unit/test_deploy_hardening_v3.py -v
+          uv run --no-sync python -m pytest tests/unit/test_observability_stack.py -v
           uv run --no-sync python -m pytest tests/unit/test_production_hardening_v10.py -v
           uv run --no-sync python -m pytest tests/unit/test_production_hardening_v11.py -v
           uv run --no-sync python -m pytest tests/unit/test_production_ha_overlay.py -v
@@ -303,8 +304,9 @@ jobs:
           kust = yaml.safe_load(open('deploy/k8s/kustomization.yaml', encoding='utf-8'))
           resources = set(kust.get('resources', []))
           for required in ('namespace.yaml', 'ingress.yaml', 'network-policy.yaml',
-                           'otel-collector.yaml', 'monitoring.yaml', 'external-secret.yaml',
-                           'backup.yaml'):
+                           'otel-collector.yaml', 'tempo.yaml', 'loki.yaml',
+                           'prometheus.yaml', 'grafana.yaml', 'observability-configmaps.yaml',
+                           'monitoring.yaml', 'external-secret.yaml', 'backup.yaml'):
               if required not in resources:
                   errors.append(f'kustomization.yaml is missing {required}')
 

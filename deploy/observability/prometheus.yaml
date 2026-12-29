@@ -1,0 +1,55 @@
+# ==============================================================================
+# Prometheus 3.x Configuration (PromQL + Exemplars + Remote-Write Receiver)
+# ==============================================================================
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  external_labels:
+    platform: agentic-platform
+
+rule_files:
+  - /etc/prometheus/rules/alerts.yaml
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  - job_name: otel-collector
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["otel-collector-svc:8889"]
+
+  - job_name: otel-collector-internal
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["otel-collector-svc:8888"]
+
+  - job_name: tempo
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["tempo:3200"]
+
+  - job_name: loki
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["loki-svc:3100"]
+
+  - job_name: agentic-api
+    metrics_path: /metrics
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/secrets/metrics_token
+    static_configs:
+      - targets: ["agentic-api-svc:8000"]
+
+  - job_name: agentic-agents
+    metrics_path: /metrics
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/secrets/metrics_token
+    static_configs:
+      - targets:
+          - "agentic-chat-svc:9100"
+          - "agentic-rag-svc:9101"
+          - "agentic-coding-svc:9102"

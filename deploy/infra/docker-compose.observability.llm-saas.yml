@@ -1,0 +1,19 @@
+# ==============================================================================
+# Compose Override: Enable Langfuse + LangSmith OTLP Export in OTel Collector
+# ------------------------------------------------------------------------------
+# Usage:
+#   docker compose -f deploy/infra/docker-compose.observability.yml \
+#     -f deploy/infra/docker-compose.observability.llm-saas.yml up -d
+# ==============================================================================
+services:
+  otel-collector:
+    environment:
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:?set LANGFUSE_PUBLIC_KEY}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:?set LANGFUSE_SECRET_KEY}
+      LANGFUSE_OTEL_ENDPOINT: ${LANGFUSE_OTEL_ENDPOINT:-https://cloud.langfuse.com/api/public/otel}
+      LANGSMITH_API_KEY: ${LANGSMITH_API_KEY:?set LANGSMITH_API_KEY}
+      LANGSMITH_PROJECT: ${LANGSMITH_PROJECT:-agentic-platform}
+      LANGSMITH_OTEL_ENDPOINT: ${LANGSMITH_OTEL_ENDPOINT:-https://api.smith.langchain.com/otel}
+    volumes:
+      - ../otel/otel-collector-llm-saas.yaml:/etc/otelcol/config.yaml:ro
+      - otelcol-queue:/var/lib/otelcol/queue

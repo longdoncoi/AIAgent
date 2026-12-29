@@ -1,52 +1,266 @@
 # ==============================================================================
-# OpenTelemetry Collector Configuration (Enterprise Production Standard)
+# OpenTelemetry Collector Configuration (Canonical Production Standard)
 # ------------------------------------------------------------------------------
-# Canonical collector config. The runnable workload (ServiceAccount + ConfigMap
-# + Deployment + Service `otel-collector-svc:4317`) lives in
-# deploy/k8s/otel-collector.yaml and IS included in the kustomization.
+# Exports telemetry to:
+#   - Prometheus (PromQL): scrape on :8889 (OpenMetrics + exemplars) and
+#     remote_write to http://prometheus-svc:9090/api/v1/write
+#   - Grafana Loki (LogQL): native OTLP HTTP to http://loki-svc:3100/otlp
+#   - Grafana Tempo (TraceQL): OTLP gRPC to tempo:4317
+#
+# Optional external LLM SaaS pipelines (Langfuse + LangSmith) live in
+# deploy/otel/otel-collector-llm-saas.yaml so deployments without SaaS API keys
+# never trigger retry storms or queue backpressure.
+#
+# Two-tier HA configs live in:
+#   - deploy/otel/otel-collector-ha-gateway.yaml
+#   - deploy/otel/otel-collector-ha-tail.yaml
+#
+# Keep deploy/k8s/otel-collector.yaml ConfigMap in exact sync with this file
+# (enforced by tests/unit/test_observability_stack.py).
 # ==============================================================================
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+    path: /
+  pprof:
+    endpoint: 127.0.0.1:1777
+  zpages:
+    endpoint: 127.0.0.1:55679
+  file_storage/queues:
+    directory: /var/lib/otelcol/queue
+    create_directory: true
+    timeout: 10s
+    compaction:
+      on_start: true
+      on_rebound: true
+      directory: /var/lib/otelcol/queue
+
 receivers:
   otlp:
     protocols:
       grpc:
         endpoint: 0.0.0.0:4317
+        max_recv_msg_size_mib: 8
+        keepalive:
+          server_parameters:
+            max_connection_age: 5m
+            max_connection_age_grace: 30s
       http:
         endpoint: 0.0.0.0:4318
+        max_request_body_size: 8388608
 
 processors:
-  batch:
-    timeout: 1s
-    send_batch_size: 256
+  # Must ALWAYS be the first processor in every pipeline.
   memory_limiter:
     check_interval: 1s
     limit_percentage: 80
     spike_limit_percentage: 20
 
+  resourcedetection:
+    detectors: [env, system]
+    timeout: 5s
+    override: false
+
+  resource/defaults:
+    attributes:
+      - key: service.namespace
+        value: "agentic-platform"
+        action: insert
+      - key: deployment.environment.name
+        value: "${env:DEPLOYMENT_ENVIRONMENT}"
+        action: insert
+
+  attributes/drop_sensitive:
+    actions:
+      - key: http.request.header.authorization
+        action: delete
+      - key: http.request.header.cookie
+        action: delete
+      - key: http.request.header.x-internal-service-token
+        action: delete
+      - key: http.request.header.x-approval-grant
+        action: delete
+      - key: url.query
+        action: delete
+      - key: http.query
+        action: delete
+
+  transform/genai_normalize:
+    error_mode: ignore
+    trace_statements:
+      - context: span
+        statements:
+          - set(attributes["gen_ai.provider.name"], attributes["gen_ai.system"]) where attributes["gen_ai.provider.name"] == nil and attributes["gen_ai.system"] != nil
+          - set(attributes["gen_ai.system"], attributes["gen_ai.provider.name"]) where attributes["gen_ai.system"] == nil and attributes["gen_ai.provider.name"] != nil
+          - set(attributes["langfuse.observation.type"], "generation") where attributes["langfuse.observation.type"] == nil and attributes["gen_ai.operation.name"] == "chat"
+          - set(attributes["langsmith.span.kind"], "llm") where attributes["langsmith.span.kind"] == nil and attributes["gen_ai.operation.name"] == "chat"
+          - set(attributes["langsmith.span.kind"], "tool") where attributes["langsmith.span.kind"] == nil and IsMatch(name, "^mcp\\.tool\\.")
+          - set(attributes["langsmith.span.kind"], "retriever") where attributes["langsmith.span.kind"] == nil and IsMatch(name, "^rag\\.")
+          - set(attributes["langsmith.span.kind"], "chain") where attributes["langsmith.span.kind"] == nil and IsMatch(name, "^(orchestrator|a2a)\\.")
+
+  tail_sampling:
+    decision_wait: 10s
+    num_traces: 50000
+    expected_new_traces_per_sec: 1000
+    policies:
+      - name: errors-policy
+        type: status_code
+        status_code:
+          status_codes: [ERROR]
+      - name: slow-traces-policy
+        type: latency
+        latency:
+          threshold_ms: 2000
+      - name: hitl-interrupts-policy
+        type: boolean_attribute
+        boolean_attribute:
+          key: graph.interrupt
+          value: true
+      - name: model-fallback-policy
+        type: boolean_attribute
+        boolean_attribute:
+          key: llm.fallback_used
+          value: true
+      - name: probabilistic-baseline
+        type: probabilistic
+        probabilistic:
+          sampling_percentage: 10
+
+  batch:
+    timeout: 2s
+    send_batch_size: 512
+    send_batch_max_size: 1024
+
+connectors:
+  forward/tempo: {}
+
+  spanmetrics:
+    namespace: traces.spanmetrics
+    aggregation_temporality: "AGGREGATION_TEMPORALITY_CUMULATIVE"
+    metrics_flush_interval: 15s
+    histogram:
+      explicit:
+        buckets: [10ms, 25ms, 50ms, 100ms, 250ms, 500ms, 1s, 2.5s, 5s, 10s, 30s]
+    dimensions:
+      - name: http.request.method
+      - name: http.route
+      - name: http.response.status_code
+      - name: gen_ai.operation.name
+      - name: gen_ai.request.model
+      - name: agent.name
+    exemplars:
+      enabled: true
+
+  servicegraph:
+    latency_histogram_buckets: [50ms, 100ms, 250ms, 500ms, 1s, 2.5s, 5s, 10s]
+    store:
+      ttl: 5s
+      max_items: 10000
+
 exporters:
   prometheus:
     endpoint: "0.0.0.0:8889"
     namespace: "agentic"
+    send_timestamps: true
+    metric_expiration: 5m
+    enable_open_metrics: true
+    resource_to_telemetry_conversion:
+      enabled: true
+
+  prometheusremotewrite:
+    endpoint: "${env:PROMETHEUS_REMOTE_WRITE_URL}"
+    timeout: 10s
+    send_metadata: true
+    add_metric_suffixes: true
+    resource_to_telemetry_conversion:
+      enabled: true
+    retry_on_failure:
+      enabled: true
+      initial_interval: 2s
+      randomization_factor: 0.5
+      multiplier: 1.5
+      max_interval: 30s
+      max_elapsed_time: 5m
+    remote_write_queue:
+      enabled: true
+      num_consumers: 8
+      queue_size: 5000
+
   otlp/tempo:
-    endpoint: "tempo:4317"
+    endpoint: "${env:TEMPO_OTLP_ENDPOINT}"
     tls:
       insecure: true
-  logging:
-    verbosity: basic
+    compression: gzip
+    timeout: 10s
+    retry_on_failure:
+      enabled: true
+      initial_interval: 2s
+      randomization_factor: 0.5
+      multiplier: 1.5
+      max_interval: 30s
+      max_elapsed_time: 5m
+    sending_queue:
+      enabled: true
+      num_consumers: 8
+      queue_size: 5000
+      storage: file_storage/queues
 
-extensions:
-  health_check:
-    endpoint: 0.0.0.0:13133
-  zpages:
-    endpoint: 0.0.0.0:55679
+  otlphttp/loki:
+    endpoint: "${env:LOKI_OTLP_ENDPOINT}"
+    compression: gzip
+    timeout: 10s
+    headers:
+      X-Scope-OrgID: "${env:LOKI_TENANT_ID}"
+    retry_on_failure:
+      enabled: true
+      initial_interval: 2s
+      randomization_factor: 0.5
+      multiplier: 1.5
+      max_interval: 30s
+      max_elapsed_time: 5m
+    sending_queue:
+      enabled: true
+      num_consumers: 8
+      queue_size: 5000
+      storage: file_storage/queues
+
+  debug:
+    verbosity: basic
+    sampling_initial: 5
+    sampling_thereafter: 200
 
 service:
-  extensions: [health_check, zpages]
+  extensions: [health_check, pprof, zpages, file_storage/queues]
+  telemetry:
+    logs:
+      level: info
+      encoding: json
+    metrics:
+      level: detailed
+      address: 0.0.0.0:8888
   pipelines:
+    # Full stream feeds connectors (accurate RED & Service Graph) BEFORE tail sampling.
     traces:
       receivers: [otlp]
-      processors: [memory_limiter, batch]
-      exporters: [otlp/tempo, logging]
+      processors: [memory_limiter, resourcedetection, resource/defaults, attributes/drop_sensitive, transform/genai_normalize, batch]
+      exporters: [spanmetrics, servicegraph, forward/tempo]
+
+    traces/tempo:
+      receivers: [forward/tempo]
+      processors: [memory_limiter, tail_sampling, batch]
+      exporters: [otlp/tempo, debug]
+
     metrics:
       receivers: [otlp]
+      processors: [memory_limiter, resourcedetection, resource/defaults, batch]
+      exporters: [prometheus, prometheusremotewrite]
+
+    metrics/derived:
+      receivers: [spanmetrics, servicegraph]
       processors: [memory_limiter, batch]
-      exporters: [prometheus]
+      exporters: [prometheus, prometheusremotewrite]
+
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter, resourcedetection, resource/defaults, attributes/drop_sensitive, batch]
+      exporters: [otlphttp/loki, debug]

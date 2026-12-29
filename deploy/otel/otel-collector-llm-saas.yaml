@@ -1,0 +1,351 @@
+# ==============================================================================
+# OpenTelemetry Collector Configuration WITH External LLM SaaS Exporters
+# (PromQL + LogQL + TraceQL + Langfuse + LangSmith)
+# ------------------------------------------------------------------------------
+# Enable via deploy/overlays/observability-llm-saas or Docker Compose profile
+# `--profile llm-saas` once credentials are supplied via Vault/ESO or .env.
+#
+# Privacy invariant:
+#   - Langfuse & LangSmith run in isolated pipelines with independent bounded
+#     queues & retries so a SaaS outage never backpressures Tempo/Loki/Prom.
+#   - `redaction/external` scrubs secrets/tokens/PII and `transform/strip_llm_io`
+#     drops raw prompt/completion payloads (metadata, tokens, latency, model only).
+#   - Set LANGCHAIN_TRACING_V2=false on app workloads when exporting to LangSmith
+#     through this collector to prevent duplicate trace billing.
+# ==============================================================================
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+    path: /
+  pprof:
+    endpoint: 127.0.0.1:1777
+  zpages:
+    endpoint: 127.0.0.1:55679
+  file_storage/queues:
+    directory: /var/lib/otelcol/queue
+    create_directory: true
+    timeout: 10s
+    compaction:
+      on_start: true
+      on_rebound: true
+      directory: /var/lib/otelcol/queue
+  basicauth/langfuse:
+    client_auth:
+      username: "${env:LANGFUSE_PUBLIC_KEY}"
+      password: "${env:LANGFUSE_SECRET_KEY}"
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+        max_recv_msg_size_mib: 8
+        keepalive:
+          server_parameters:
+            max_connection_age: 5m
+            max_connection_age_grace: 30s
+      http:
+        endpoint: 0.0.0.0:4318
+        max_request_body_size: 8388608
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 80
+    spike_limit_percentage: 20
+
+  resourcedetection:
+    detectors: [env, system]
+    timeout: 5s
+    override: false
+
+  resource/defaults:
+    attributes:
+      - key: service.namespace
+        value: "agentic-platform"
+        action: insert
+      - key: deployment.environment.name
+        value: "${env:DEPLOYMENT_ENVIRONMENT}"
+        action: insert
+
+  attributes/drop_sensitive:
+    actions:
+      - key: http.request.header.authorization
+        action: delete
+      - key: http.request.header.cookie
+        action: delete
+      - key: http.request.header.x-internal-service-token
+        action: delete
+      - key: http.request.header.x-approval-grant
+        action: delete
+      - key: url.query
+        action: delete
+      - key: http.query
+        action: delete
+
+  transform/genai_normalize:
+    error_mode: ignore
+    trace_statements:
+      - context: span
+        statements:
+          - set(attributes["gen_ai.provider.name"], attributes["gen_ai.system"]) where attributes["gen_ai.provider.name"] == nil and attributes["gen_ai.system"] != nil
+          - set(attributes["gen_ai.system"], attributes["gen_ai.provider.name"]) where attributes["gen_ai.system"] == nil and attributes["gen_ai.provider.name"] != nil
+          - set(attributes["langfuse.observation.type"], "generation") where attributes["langfuse.observation.type"] == nil and attributes["gen_ai.operation.name"] == "chat"
+          - set(attributes["langsmith.span.kind"], "llm") where attributes["langsmith.span.kind"] == nil and attributes["gen_ai.operation.name"] == "chat"
+          - set(attributes["langsmith.span.kind"], "tool") where attributes["langsmith.span.kind"] == nil and IsMatch(name, "^mcp\\.tool\\.")
+          - set(attributes["langsmith.span.kind"], "retriever") where attributes["langsmith.span.kind"] == nil and IsMatch(name, "^rag\\.")
+          - set(attributes["langsmith.span.kind"], "chain") where attributes["langsmith.span.kind"] == nil and IsMatch(name, "^(orchestrator|a2a)\\.")
+
+  # Strip raw prompts/completions before exporting outside the trust boundary.
+  transform/strip_llm_io:
+    error_mode: ignore
+    trace_statements:
+      - context: span
+        statements:
+          - delete_key(attributes, "gen_ai.prompt")
+          - delete_key(attributes, "gen_ai.completion")
+          - delete_key(attributes, "gen_ai.input.messages")
+          - delete_key(attributes, "gen_ai.output.messages")
+          - delete_key(attributes, "input.value")
+          - delete_key(attributes, "output.value")
+          - delete_key(attributes, "llm.prompts")
+          - delete_key(attributes, "llm.completions")
+          - delete_matching_keys(attributes, "^gen_ai\\.prompt\\.")
+          - delete_matching_keys(attributes, "^gen_ai\\.completion\\.")
+
+  redaction/external:
+    allow_all_keys: true
+    blocked_values:
+      - "Bearer\\s+[A-Za-z0-9._~+/=-]+"
+      - "eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}"
+      - "sk-[A-Za-z0-9_-]{16,}"
+      - "lsv2_[A-Za-z0-9_-]{12,}"
+      - "(sk|pk)-lf-[A-Za-z0-9_-]{12,}"
+      - "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}"
+      - "\\b(?:\\+?84|0)(?:3|5|7|8|9)\\d{8}\\b"
+    summary: info
+
+  filter/llm_only:
+    error_mode: ignore
+    traces:
+      span:
+        - 'attributes["gen_ai.operation.name"] == nil and attributes["langsmith.span.kind"] == nil and attributes["langfuse.observation.type"] == nil and not IsMatch(name, "^(HTTP |orchestrator\\.|a2a\\.|mcp\\.tool\\.|rag\\.)")'
+
+  tail_sampling:
+    decision_wait: 10s
+    num_traces: 50000
+    expected_new_traces_per_sec: 1000
+    policies:
+      - name: errors-policy
+        type: status_code
+        status_code:
+          status_codes: [ERROR]
+      - name: slow-traces-policy
+        type: latency
+        latency:
+          threshold_ms: 2000
+      - name: hitl-interrupts-policy
+        type: boolean_attribute
+        boolean_attribute:
+          key: graph.interrupt
+          value: true
+      - name: model-fallback-policy
+        type: boolean_attribute
+        boolean_attribute:
+          key: llm.fallback_used
+          value: true
+      - name: probabilistic-baseline
+        type: probabilistic
+        probabilistic:
+          sampling_percentage: 10
+
+  batch:
+    timeout: 2s
+    send_batch_size: 512
+    send_batch_max_size: 1024
+
+connectors:
+  forward/tempo: {}
+  forward/langfuse: {}
+  forward/langsmith: {}
+
+  spanmetrics:
+    namespace: traces.spanmetrics
+    aggregation_temporality: "AGGREGATION_TEMPORALITY_CUMULATIVE"
+    metrics_flush_interval: 15s
+    histogram:
+      explicit:
+        buckets: [10ms, 25ms, 50ms, 100ms, 250ms, 500ms, 1s, 2.5s, 5s, 10s, 30s]
+    dimensions:
+      - name: http.request.method
+      - name: http.route
+      - name: http.response.status_code
+      - name: gen_ai.operation.name
+      - name: gen_ai.request.model
+      - name: agent.name
+    exemplars:
+      enabled: true
+
+  servicegraph:
+    latency_histogram_buckets: [50ms, 100ms, 250ms, 500ms, 1s, 2.5s, 5s, 10s]
+    store:
+      ttl: 5s
+      max_items: 10000
+
+exporters:
+  prometheus:
+    endpoint: "0.0.0.0:8889"
+    namespace: "agentic"
+    send_timestamps: true
+    metric_expiration: 5m
+    enable_open_metrics: true
+    resource_to_telemetry_conversion:
+      enabled: true
+
+  prometheusremotewrite:
+    endpoint: "${env:PROMETHEUS_REMOTE_WRITE_URL}"
+    timeout: 10s
+    send_metadata: true
+    add_metric_suffixes: true
+    resource_to_telemetry_conversion:
+      enabled: true
+    retry_on_failure:
+      enabled: true
+      initial_interval: 2s
+      randomization_factor: 0.5
+      multiplier: 1.5
+      max_interval: 30s
+      max_elapsed_time: 5m
+    remote_write_queue:
+      enabled: true
+      num_consumers: 8
+      queue_size: 5000
+
+  otlp/tempo:
+    endpoint: "${env:TEMPO_OTLP_ENDPOINT}"
+    tls:
+      insecure: true
+    compression: gzip
+    timeout: 10s
+    retry_on_failure:
+      enabled: true
+      initial_interval: 2s
+      randomization_factor: 0.5
+      multiplier: 1.5
+      max_interval: 30s
+      max_elapsed_time: 5m
+    sending_queue:
+      enabled: true
+      num_consumers: 8
+      queue_size: 5000
+      storage: file_storage/queues
+
+  otlphttp/loki:
+    endpoint: "${env:LOKI_OTLP_ENDPOINT}"
+    compression: gzip
+    timeout: 10s
+    headers:
+      X-Scope-OrgID: "${env:LOKI_TENANT_ID}"
+    retry_on_failure:
+      enabled: true
+      initial_interval: 2s
+      randomization_factor: 0.5
+      multiplier: 1.5
+      max_interval: 30s
+      max_elapsed_time: 5m
+    sending_queue:
+      enabled: true
+      num_consumers: 8
+      queue_size: 5000
+      storage: file_storage/queues
+
+  # Langfuse OTLP/HTTP endpoint expects base `/api/public/otel` (exporter appends `/v1/traces`).
+  otlphttp/langfuse:
+    endpoint: "${env:LANGFUSE_OTEL_ENDPOINT}"
+    auth:
+      authenticator: basicauth/langfuse
+    compression: gzip
+    timeout: 15s
+    retry_on_failure:
+      enabled: true
+      initial_interval: 5s
+      randomization_factor: 0.5
+      multiplier: 1.5
+      max_interval: 30s
+      max_elapsed_time: 5m
+    sending_queue:
+      enabled: true
+      num_consumers: 4
+      queue_size: 2048
+      storage: file_storage/queues
+
+  # LangSmith OTLP/HTTP endpoint expects base `/otel` (NEVER include `/v1/traces` here).
+  otlphttp/langsmith:
+    endpoint: "${env:LANGSMITH_OTEL_ENDPOINT}"
+    headers:
+      x-api-key: "${env:LANGSMITH_API_KEY}"
+      Langsmith-Project: "${env:LANGSMITH_PROJECT}"
+    compression: gzip
+    timeout: 15s
+    retry_on_failure:
+      enabled: true
+      initial_interval: 5s
+      randomization_factor: 0.5
+      multiplier: 1.5
+      max_interval: 30s
+      max_elapsed_time: 5m
+    sending_queue:
+      enabled: true
+      num_consumers: 4
+      queue_size: 2048
+      storage: file_storage/queues
+
+  debug:
+    verbosity: basic
+    sampling_initial: 5
+    sampling_thereafter: 200
+
+service:
+  extensions: [health_check, pprof, zpages, file_storage/queues, basicauth/langfuse]
+  telemetry:
+    logs:
+      level: info
+      encoding: json
+    metrics:
+      level: detailed
+      address: 0.0.0.0:8888
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, resourcedetection, resource/defaults, attributes/drop_sensitive, transform/genai_normalize, batch]
+      exporters: [spanmetrics, servicegraph, forward/tempo, forward/langfuse, forward/langsmith]
+
+    traces/tempo:
+      receivers: [forward/tempo]
+      processors: [memory_limiter, tail_sampling, batch]
+      exporters: [otlp/tempo, debug]
+
+    traces/langfuse:
+      receivers: [forward/langfuse]
+      processors: [memory_limiter, filter/llm_only, transform/strip_llm_io, redaction/external, batch]
+      exporters: [otlphttp/langfuse]
+
+    traces/langsmith:
+      receivers: [forward/langsmith]
+      processors: [memory_limiter, filter/llm_only, transform/strip_llm_io, redaction/external, batch]
+      exporters: [otlphttp/langsmith]
+
+    metrics:
+      receivers: [otlp]
+      processors: [memory_limiter, resourcedetection, resource/defaults, batch]
+      exporters: [prometheus, prometheusremotewrite]
+
+    metrics/derived:
+      receivers: [spanmetrics, servicegraph]
+      processors: [memory_limiter, batch]
+      exporters: [prometheus, prometheusremotewrite]
+
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter, resourcedetection, resource/defaults, attributes/drop_sensitive, batch]
+      exporters: [otlphttp/loki, debug]

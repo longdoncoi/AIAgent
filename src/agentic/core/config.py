@@ -379,14 +379,26 @@ class Settings(BaseSettings):
     ragas_context_precision_threshold: float = 0.75
     ragas_context_recall_threshold: float = 0.75
 
-    # Observability & LangSmith
+    # Observability, OpenTelemetry, Langfuse & LangSmith
     # Development/test tracing is opt-in to avoid retrying a nonexistent local
     # collector. Production forces this on and K8s supplies the OTLP endpoint.
     enable_tracing: bool = False
+    otel_service_name: str = "agentic-platform"
+    otel_service_version: str = "0.1.0"
+    otel_resource_attributes: str = ""
+    otel_logs_exporter_enabled: bool = False
+    otel_metrics_exporter_enabled: bool = False
+    # Never attach raw prompts/completions to OTel spans in strict environments.
+    otel_hide_llm_io: bool = True
     langchain_tracing_v2: bool = False
     langchain_api_key: str | None = None
     langchain_project: str = "agentic-platform"
     langchain_endpoint: str = "https://api.smith.langchain.com"
+    langsmith_otel_endpoint: str = "https://api.smith.langchain.com/otel"
+    langfuse_enabled: bool = False
+    langfuse_public_key: str | None = None
+    langfuse_secret_key: str | None = None
+    langfuse_otel_endpoint: str = "https://cloud.langfuse.com/api/public/otel"
     otel_exporter_otlp_endpoint: str = "http://localhost:4317"
     otel_exporter_insecure: bool = True
     enable_prometheus: bool = True
@@ -862,6 +874,7 @@ def _apply_strict_defaults(settings: "Settings") -> None:
     settings.enable_redis_rate_limit = True
     settings.enable_redis_cache = True
     settings.enable_tracing = True
+    settings.otel_hide_llm_io = True
     settings.require_embedding_service = True
     settings.require_neural_reranker = True
     settings.require_model_gateway_ready = True

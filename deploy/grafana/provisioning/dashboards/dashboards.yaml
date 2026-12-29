@@ -1,0 +1,17 @@
+# ==============================================================================
+# Grafana Provisioning: Dashboards Provider
+# ==============================================================================
+apiVersion: 1
+
+providers:
+  - name: agentic-platform
+    orgId: 1
+    folder: "Agentic Platform"
+    folderUid: agentic-platform-folder
+    type: file
+    disableDeletion: true
+    updateIntervalSeconds: 30
+    allowUiUpdates: false
+    options:
+      path: /var/lib/grafana/dashboards/agentic
+      foldersFromFilesStructure: false

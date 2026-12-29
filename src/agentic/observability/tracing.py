@@ -1,7 +1,9 @@
-"""Distributed Tracing integration with OpenTelemetry and LangSmith."""
+"""Distributed Tracing, OTLP Logs, and OTLP Metrics integration with OpenTelemetry and LangSmith."""
 
 import functools
 import logging
+import os
+import socket
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Any
@@ -19,6 +21,102 @@ from src.agentic.observability.metrics import OBSERVABILITY_ERRORS_TOTAL
 
 logger = logging.getLogger(__name__)
 
+_otlp_logger_provider: Any | None = None
+_otlp_log_handler: logging.Handler | None = None
+_otlp_meter_provider: Any | None = None
+
+
+def _parse_resource_attributes(raw: str) -> dict[str, str]:
+    """Parse W3C/OTel comma-separated ``key=value`` resource attributes."""
+    attrs: dict[str, str] = {}
+    for pair in (raw or "").split(","):
+        item = pair.strip()
+        if not item or "=" not in item:
+            continue
+        key, value = item.split("=", 1)
+        clean_key = key.strip()
+        clean_val = value.strip()
+        if clean_key and clean_val:
+            attrs[clean_key] = clean_val
+    return attrs
+
+
+def build_otel_resource(settings: Settings | None = None) -> Resource:
+    """Build a production OpenTelemetry Resource identifying the workload."""
+    cfg = settings or get_settings()
+    attrs: dict[str, str] = {
+        "service.namespace": "agentic-platform",
+        "service.version": str(getattr(cfg, "otel_service_version", "0.1.0")),
+        "deployment.environment.name": str(getattr(cfg, "environment", "development")),
+        "service.instance.id": os.getenv("HOSTNAME") or socket.gethostname(),
+    }
+    attrs.update(_parse_resource_attributes(str(getattr(cfg, "otel_resource_attributes", ""))))
+    attrs.update(_parse_resource_attributes(os.getenv("OTEL_RESOURCE_ATTRIBUTES", "")))
+    service_name = (
+        os.getenv("OTEL_SERVICE_NAME", "").strip()
+        or str(getattr(cfg, "otel_service_name", "") or "").strip()
+        or "agentic-platform"
+    )
+    attrs["service.name"] = service_name
+    return Resource.create(attrs)
+
+
+def _configure_otlp_logs(cfg: Settings, resource: Resource) -> None:
+    """Optionally attach an OTLP log handler to the root logger (for Loki via Collector)."""
+    global _otlp_logger_provider, _otlp_log_handler
+    if not getattr(cfg, "otel_logs_exporter_enabled", False):
+        return
+    if not cfg.otel_exporter_otlp_endpoint or _otlp_logger_provider is not None:
+        return
+    try:
+        from opentelemetry._logs import set_logger_provider
+        from opentelemetry.exporter.otlp.proto.grpc._log_exporter import OTLPLogExporter
+        from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
+        from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
+
+        provider = LoggerProvider(resource=resource)
+        exporter = OTLPLogExporter(
+            endpoint=cfg.otel_exporter_otlp_endpoint,
+            insecure=cfg.otel_exporter_insecure,
+        )
+        provider.add_log_record_processor(BatchLogRecordProcessor(exporter))
+        set_logger_provider(provider)
+        handler = LoggingHandler(level=logging.INFO, logger_provider=provider)
+        logging.getLogger().addHandler(handler)
+        _otlp_logger_provider = provider
+        _otlp_log_handler = handler
+        logger.info("Initialized OTLPLogExporter to %s", cfg.otel_exporter_otlp_endpoint)
+    except Exception as exc:
+        OBSERVABILITY_ERRORS_TOTAL.labels(component="otel_logs").inc()
+        logger.warning("OTLPLogExporter unavailable: %s", exc)
+
+
+def _configure_otlp_metrics(cfg: Settings, resource: Resource) -> None:
+    """Optionally push OTel metrics via OTLP gRPC to the Collector."""
+    global _otlp_meter_provider
+    if not getattr(cfg, "otel_metrics_exporter_enabled", False):
+        return
+    if not cfg.otel_exporter_otlp_endpoint or _otlp_meter_provider is not None:
+        return
+    try:
+        from opentelemetry import metrics
+        from opentelemetry.exporter.otlp.proto.grpc.metric_exporter import OTLPMetricExporter
+        from opentelemetry.sdk.metrics import MeterProvider
+        from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
+
+        exporter = OTLPMetricExporter(
+            endpoint=cfg.otel_exporter_otlp_endpoint,
+            insecure=cfg.otel_exporter_insecure,
+        )
+        reader = PeriodicExportingMetricReader(exporter, export_interval_millis=15000)
+        provider = MeterProvider(resource=resource, metric_readers=[reader])
+        metrics.set_meter_provider(provider)
+        _otlp_meter_provider = provider
+        logger.info("Initialized OTLPMetricExporter to %s", cfg.otel_exporter_otlp_endpoint)
+    except Exception as exc:
+        OBSERVABILITY_ERRORS_TOTAL.labels(component="otel_metrics").inc()
+        logger.warning("OTLPMetricExporter unavailable: %s", exc)
+
 
 def configure_tracing(settings: Settings | None = None) -> TracerProvider | None:
     """Configure the process tracer once and fail closed in strict environments."""
@@ -28,7 +126,7 @@ def configure_tracing(settings: Settings | None = None) -> TracerProvider | None
     if isinstance(trace.get_tracer_provider(), TracerProvider):
         return None
 
-    resource = Resource.create({"service.name": "agentic-platform"})
+    resource = build_otel_resource(cfg)
     provider = TracerProvider(resource=resource)
     if cfg.enable_tracing:
         # OTLP always wins over the debug console. In production an endpoint is
@@ -43,7 +141,17 @@ def configure_tracing(settings: Settings | None = None) -> TracerProvider | None
                     endpoint=cfg.otel_exporter_otlp_endpoint,
                     insecure=cfg.otel_exporter_insecure,
                 )
-                provider.add_span_processor(BatchSpanProcessor(otlp_exporter))
+                if is_strict_env(cfg):
+                    processor = BatchSpanProcessor(
+                        otlp_exporter,
+                        max_queue_size=4096,
+                        max_export_batch_size=512,
+                        schedule_delay_millis=2000,
+                        export_timeout_millis=10000,
+                    )
+                else:
+                    processor = BatchSpanProcessor(otlp_exporter)
+                provider.add_span_processor(processor)
                 logger.info("Initialized OTLPSpanExporter to %s", cfg.otel_exporter_otlp_endpoint)
             except Exception as exc:
                 OBSERVABILITY_ERRORS_TOTAL.labels(component="otel_otlp").inc()
@@ -61,11 +169,32 @@ def configure_tracing(settings: Settings | None = None) -> TracerProvider | None
             logger.error("Production tracing has no exporter configured")
             raise RuntimeError("Production tracing requires an OTLP exporter endpoint.")
     trace.set_tracer_provider(provider)
+    _configure_otlp_logs(cfg, resource)
+    _configure_otlp_metrics(cfg, resource)
     return provider
 
 
 def shutdown_tracing() -> bool:
-    """Flush and shut down the active TracerProvider on shutdown."""
+    """Flush and shut down active OTel trace, log, and metric providers on shutdown."""
+    global _otlp_logger_provider, _otlp_log_handler, _otlp_meter_provider
+    if _otlp_log_handler is not None:
+        logging.getLogger().removeHandler(_otlp_log_handler)
+        _otlp_log_handler = None
+    if _otlp_logger_provider is not None:
+        try:
+            _otlp_logger_provider.force_flush()
+            _otlp_logger_provider.shutdown()
+        except Exception as exc:
+            logger.debug("Error shutting down OTLP LoggerProvider: %s", exc)
+        _otlp_logger_provider = None
+    if _otlp_meter_provider is not None:
+        try:
+            _otlp_meter_provider.force_flush()
+            _otlp_meter_provider.shutdown()
+        except Exception as exc:
+            logger.debug("Error shutting down OTLP MeterProvider: %s", exc)
+        _otlp_meter_provider = None
+
     provider = trace.get_tracer_provider()
     if not isinstance(provider, TracerProvider):
         return False
