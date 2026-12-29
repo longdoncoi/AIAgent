@@ -49,17 +49,25 @@ data:
     ]) where attributes[\"gen_ai.system\"] == nil and attributes[\"gen_ai.provider.name\"\
     ] != nil\n          - set(attributes[\"langfuse.observation.type\"], \"generation\"\
     ) where attributes[\"langfuse.observation.type\"] == nil and attributes[\"gen_ai.operation.name\"\
-    ] == \"chat\"\n          - set(attributes[\"langsmith.span.kind\"], \"llm\") where\
-    \ attributes[\"langsmith.span.kind\"] == nil and attributes[\"gen_ai.operation.name\"\
-    ] == \"chat\"\n          - set(attributes[\"langsmith.span.kind\"], \"tool\")\
-    \ where attributes[\"langsmith.span.kind\"] == nil and IsMatch(name, \"^mcp\\\\\
-    .tool\\\\.\")\n          - set(attributes[\"langsmith.span.kind\"], \"retriever\"\
-    ) where attributes[\"langsmith.span.kind\"] == nil and IsMatch(name, \"^rag\\\\\
-    .\")\n          - set(attributes[\"langsmith.span.kind\"], \"chain\") where attributes[\"\
-    langsmith.span.kind\"] == nil and IsMatch(name, \"^(orchestrator|a2a)\\\\.\")\n\
-    \n  # Strip raw prompts/completions before exporting outside the trust boundary.\n\
-    \  transform/strip_llm_io:\n    error_mode: ignore\n    trace_statements:\n  \
-    \    - context: span\n        statements:\n          - delete_key(attributes,\
+    ] == \"chat\"\n          - set(attributes[\"langfuse.observation.type\"], \"tool\"\
+    ) where attributes[\"langfuse.observation.type\"] == nil and IsMatch(name, \"\
+    ^mcp\\\\.tool\\\\.\")\n          - set(attributes[\"langfuse.observation.type\"\
+    ], \"retriever\") where attributes[\"langfuse.observation.type\"] == nil and IsMatch(name,\
+    \ \"^rag\\\\.\")\n          - set(attributes[\"langfuse.observation.type\"], \"\
+    agent\") where attributes[\"langfuse.observation.type\"] == nil and IsMatch(name,\
+    \ \"^a2a\\\\.agent\\\\.\")\n          - set(attributes[\"langfuse.observation.type\"\
+    ], \"chain\") where attributes[\"langfuse.observation.type\"] == nil and IsMatch(name,\
+    \ \"^(orchestrator|a2a)\\\\.\")\n          - set(attributes[\"langsmith.span.kind\"\
+    ], \"llm\") where attributes[\"langsmith.span.kind\"] == nil and attributes[\"\
+    gen_ai.operation.name\"] == \"chat\"\n          - set(attributes[\"langsmith.span.kind\"\
+    ], \"tool\") where attributes[\"langsmith.span.kind\"] == nil and IsMatch(name,\
+    \ \"^mcp\\\\.tool\\\\.\")\n          - set(attributes[\"langsmith.span.kind\"\
+    ], \"retriever\") where attributes[\"langsmith.span.kind\"] == nil and IsMatch(name,\
+    \ \"^rag\\\\.\")\n          - set(attributes[\"langsmith.span.kind\"], \"chain\"\
+    ) where attributes[\"langsmith.span.kind\"] == nil and IsMatch(name, \"^(orchestrator|a2a)\\\
+    \\.\")\n\n  # Strip raw prompts/completions before exporting outside the trust\
+    \ boundary.\n  transform/strip_llm_io:\n    error_mode: ignore\n    trace_statements:\n\
+    \      - context: span\n        statements:\n          - delete_key(attributes,\
     \ \"gen_ai.prompt\")\n          - delete_key(attributes, \"gen_ai.completion\"\
     )\n          - delete_key(attributes, \"gen_ai.input.messages\")\n          -\
     \ delete_key(attributes, \"gen_ai.output.messages\")\n          - delete_key(attributes,\
@@ -116,39 +124,40 @@ data:
     \ 0.5\n      multiplier: 1.5\n      max_interval: 30s\n      max_elapsed_time:\
     \ 5m\n    sending_queue:\n      enabled: true\n      num_consumers: 8\n      queue_size:\
     \ 5000\n      storage: file_storage/queues\n\n  # Langfuse OTLP/HTTP endpoint\
-    \ expects base `/api/public/otel` (exporter appends `/v1/traces`).\n  otlphttp/langfuse:\n\
-    \    endpoint: \"${env:LANGFUSE_OTEL_ENDPOINT}\"\n    auth:\n      authenticator:\
-    \ basicauth/langfuse\n    compression: gzip\n    timeout: 15s\n    retry_on_failure:\n\
-    \      enabled: true\n      initial_interval: 5s\n      randomization_factor:\
-    \ 0.5\n      multiplier: 1.5\n      max_interval: 30s\n      max_elapsed_time:\
-    \ 5m\n    sending_queue:\n      enabled: true\n      num_consumers: 4\n      queue_size:\
-    \ 2048\n      storage: file_storage/queues\n\n  # LangSmith OTLP/HTTP endpoint\
-    \ expects base `/otel` (NEVER include `/v1/traces` here).\n  otlphttp/langsmith:\n\
-    \    endpoint: \"${env:LANGSMITH_OTEL_ENDPOINT}\"\n    headers:\n      x-api-key:\
-    \ \"${env:LANGSMITH_API_KEY}\"\n      Langsmith-Project: \"${env:LANGSMITH_PROJECT}\"\
-    \n    compression: gzip\n    timeout: 15s\n    retry_on_failure:\n      enabled:\
+    \ expects base `/api/public/otel` (exporter appends `/v1/traces`).\n  # `x-langfuse-ingestion-version:\
+    \ \"4\"` enables real-time ingestion in Langfuse v4.\n  otlphttp/langfuse:\n \
+    \   endpoint: \"${env:LANGFUSE_OTEL_ENDPOINT}\"\n    auth:\n      authenticator:\
+    \ basicauth/langfuse\n    headers:\n      x-langfuse-ingestion-version: \"4\"\n\
+    \    compression: gzip\n    timeout: 15s\n    retry_on_failure:\n      enabled:\
     \ true\n      initial_interval: 5s\n      randomization_factor: 0.5\n      multiplier:\
     \ 1.5\n      max_interval: 30s\n      max_elapsed_time: 5m\n    sending_queue:\n\
     \      enabled: true\n      num_consumers: 4\n      queue_size: 2048\n      storage:\
-    \ file_storage/queues\n\n  debug:\n    verbosity: basic\n    sampling_initial:\
-    \ 5\n    sampling_thereafter: 200\n\nservice:\n  extensions: [health_check, pprof,\
-    \ zpages, file_storage/queues, basicauth/langfuse]\n  telemetry:\n    logs:\n\
-    \      level: info\n      encoding: json\n    metrics:\n      level: detailed\n\
-    \      address: 0.0.0.0:8888\n  pipelines:\n    traces:\n      receivers: [otlp]\n\
-    \      processors: [memory_limiter, resourcedetection, resource/defaults, attributes/drop_sensitive,\
-    \ transform/genai_normalize, batch]\n      exporters: [spanmetrics, servicegraph,\
-    \ forward/tempo, forward/langfuse, forward/langsmith]\n\n    traces/tempo:\n \
-    \     receivers: [forward/tempo]\n      processors: [memory_limiter, tail_sampling,\
-    \ batch]\n      exporters: [otlp/tempo, debug]\n\n    traces/langfuse:\n     \
-    \ receivers: [forward/langfuse]\n      processors: [memory_limiter, filter/llm_only,\
-    \ transform/strip_llm_io, redaction/external, batch]\n      exporters: [otlphttp/langfuse]\n\
-    \n    traces/langsmith:\n      receivers: [forward/langsmith]\n      processors:\
+    \ file_storage/queues\n\n  # LangSmith OTLP/HTTP endpoint expects base `/otel`\
+    \ (NEVER include `/v1/traces` here).\n  otlphttp/langsmith:\n    endpoint: \"\
+    ${env:LANGSMITH_OTEL_ENDPOINT}\"\n    headers:\n      x-api-key: \"${env:LANGSMITH_API_KEY}\"\
+    \n      Langsmith-Project: \"${env:LANGSMITH_PROJECT}\"\n    compression: gzip\n\
+    \    timeout: 15s\n    retry_on_failure:\n      enabled: true\n      initial_interval:\
+    \ 5s\n      randomization_factor: 0.5\n      multiplier: 1.5\n      max_interval:\
+    \ 30s\n      max_elapsed_time: 5m\n    sending_queue:\n      enabled: true\n \
+    \     num_consumers: 4\n      queue_size: 2048\n      storage: file_storage/queues\n\
+    \n  debug:\n    verbosity: basic\n    sampling_initial: 5\n    sampling_thereafter:\
+    \ 200\n\nservice:\n  extensions: [health_check, pprof, zpages, file_storage/queues,\
+    \ basicauth/langfuse]\n  telemetry:\n    logs:\n      level: info\n      encoding:\
+    \ json\n    metrics:\n      level: detailed\n      address: 0.0.0.0:8888\n  pipelines:\n\
+    \    traces:\n      receivers: [otlp]\n      processors: [memory_limiter, resourcedetection,\
+    \ resource/defaults, attributes/drop_sensitive, transform/genai_normalize, batch]\n\
+    \      exporters: [spanmetrics, servicegraph, forward/tempo, forward/langfuse,\
+    \ forward/langsmith]\n\n    traces/tempo:\n      receivers: [forward/tempo]\n\
+    \      processors: [memory_limiter, tail_sampling, batch]\n      exporters: [otlp/tempo,\
+    \ debug]\n\n    traces/langfuse:\n      receivers: [forward/langfuse]\n      processors:\
     \ [memory_limiter, filter/llm_only, transform/strip_llm_io, redaction/external,\
-    \ batch]\n      exporters: [otlphttp/langsmith]\n\n    metrics:\n      receivers:\
-    \ [otlp]\n      processors: [memory_limiter, resourcedetection, resource/defaults,\
-    \ batch]\n      exporters: [prometheus, prometheusremotewrite]\n\n    metrics/derived:\n\
-    \      receivers: [spanmetrics, servicegraph]\n      processors: [memory_limiter,\
-    \ batch]\n      exporters: [prometheus, prometheusremotewrite]\n\n    logs:\n\
-    \      receivers: [otlp]\n      processors: [memory_limiter, resourcedetection,\
+    \ batch]\n      exporters: [otlphttp/langfuse]\n\n    traces/langsmith:\n    \
+    \  receivers: [forward/langsmith]\n      processors: [memory_limiter, filter/llm_only,\
+    \ transform/strip_llm_io, redaction/external, batch]\n      exporters: [otlphttp/langsmith]\n\
+    \n    metrics:\n      receivers: [otlp]\n      processors: [memory_limiter, resourcedetection,\
+    \ resource/defaults, batch]\n      exporters: [prometheus, prometheusremotewrite]\n\
+    \n    metrics/derived:\n      receivers: [spanmetrics, servicegraph]\n      processors:\
+    \ [memory_limiter, batch]\n      exporters: [prometheus, prometheusremotewrite]\n\
+    \n    logs:\n      receivers: [otlp]\n      processors: [memory_limiter, resourcedetection,\
     \ resource/defaults, attributes/drop_sensitive, batch]\n      exporters: [otlphttp/loki,\
     \ debug]\n"

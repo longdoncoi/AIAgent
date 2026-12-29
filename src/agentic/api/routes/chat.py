@@ -60,6 +60,7 @@ from src.agentic.memory.thread_registry import (
     ThreadRegistryUnavailable,
     get_thread_registry,
 )
+from src.agentic.observability.genai_conventions import langfuse_trace_context
 from src.agentic.observability.metrics import TTFT_DURATION
 from src.agentic.orchestrator.state import build_turn_input
 from src.agentic.safety.audit import record_audit_event
@@ -278,7 +279,16 @@ async def chat_endpoint(
         )
         allocation_token = set_tool_execution_context(exec_ctx)
         try:
-            with retry_budget_scope():
+            with (
+                langfuse_trace_context(
+                    user_id=owner_id,
+                    session_id=thread_id,
+                    tenant_id=tenant_id,
+                    department=str(user.get("department") or "public"),
+                    trace_name="chat.invoke",
+                ),
+                retry_budget_scope(),
+            ):
                 final_state = await run_with_deadline(
                     graph.ainvoke(initial_input, config=config),
                     timeout=float(settings.graph_execution_timeout_seconds),
@@ -626,6 +636,7 @@ async def _stream_event_generator(
         if span_ctx and span_ctx.is_valid
         else uuid.uuid4().hex[:16]
     )
+    langfuse_ctx: typing.Any = None
     try:
         if ownership_error:
             yield {
@@ -688,6 +699,14 @@ async def _stream_event_generator(
         bounded_events = _bounded_graph_events(
             graph, initial_input, config=config, lease_lost=lease_lost
         )
+        langfuse_ctx = langfuse_trace_context(
+            user_id=owner_id,
+            session_id=thread_id,
+            tenant_id=tenant_id,
+            department=str(user.get("department") or "public"),
+            trace_name="chat.stream",
+        )
+        langfuse_ctx.__enter__()
         async for event in bounded_events:
             stream_error = event.get("__stream_error__")
             if stream_error:
@@ -906,6 +925,8 @@ async def _stream_event_generator(
             ),
         }
     finally:
+        if langfuse_ctx is not None:
+            langfuse_ctx.__exit__(None, None, None)
         if bounded_events is not None:
             await bounded_events.aclose()
         _reset_execution_context(allocation_token)

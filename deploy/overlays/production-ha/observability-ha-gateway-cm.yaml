@@ -49,15 +49,23 @@ data:
     ]) where attributes[\"gen_ai.system\"] == nil and attributes[\"gen_ai.provider.name\"\
     ] != nil\n          - set(attributes[\"langfuse.observation.type\"], \"generation\"\
     ) where attributes[\"langfuse.observation.type\"] == nil and attributes[\"gen_ai.operation.name\"\
-    ] == \"chat\"\n          - set(attributes[\"langsmith.span.kind\"], \"llm\") where\
-    \ attributes[\"langsmith.span.kind\"] == nil and attributes[\"gen_ai.operation.name\"\
-    ] == \"chat\"\n          - set(attributes[\"langsmith.span.kind\"], \"tool\")\
-    \ where attributes[\"langsmith.span.kind\"] == nil and IsMatch(name, \"^mcp\\\\\
-    .tool\\\\.\")\n          - set(attributes[\"langsmith.span.kind\"], \"retriever\"\
-    ) where attributes[\"langsmith.span.kind\"] == nil and IsMatch(name, \"^rag\\\\\
-    .\")\n          - set(attributes[\"langsmith.span.kind\"], \"chain\") where attributes[\"\
-    langsmith.span.kind\"] == nil and IsMatch(name, \"^(orchestrator|a2a)\\\\.\")\n\
-    \n  batch:\n    timeout: 2s\n    send_batch_size: 512\n    send_batch_max_size:\
+    ] == \"chat\"\n          - set(attributes[\"langfuse.observation.type\"], \"tool\"\
+    ) where attributes[\"langfuse.observation.type\"] == nil and IsMatch(name, \"\
+    ^mcp\\\\.tool\\\\.\")\n          - set(attributes[\"langfuse.observation.type\"\
+    ], \"retriever\") where attributes[\"langfuse.observation.type\"] == nil and IsMatch(name,\
+    \ \"^rag\\\\.\")\n          - set(attributes[\"langfuse.observation.type\"], \"\
+    agent\") where attributes[\"langfuse.observation.type\"] == nil and IsMatch(name,\
+    \ \"^a2a\\\\.agent\\\\.\")\n          - set(attributes[\"langfuse.observation.type\"\
+    ], \"chain\") where attributes[\"langfuse.observation.type\"] == nil and IsMatch(name,\
+    \ \"^(orchestrator|a2a)\\\\.\")\n          - set(attributes[\"langsmith.span.kind\"\
+    ], \"llm\") where attributes[\"langsmith.span.kind\"] == nil and attributes[\"\
+    gen_ai.operation.name\"] == \"chat\"\n          - set(attributes[\"langsmith.span.kind\"\
+    ], \"tool\") where attributes[\"langsmith.span.kind\"] == nil and IsMatch(name,\
+    \ \"^mcp\\\\.tool\\\\.\")\n          - set(attributes[\"langsmith.span.kind\"\
+    ], \"retriever\") where attributes[\"langsmith.span.kind\"] == nil and IsMatch(name,\
+    \ \"^rag\\\\.\")\n          - set(attributes[\"langsmith.span.kind\"], \"chain\"\
+    ) where attributes[\"langsmith.span.kind\"] == nil and IsMatch(name, \"^(orchestrator|a2a)\\\
+    \\.\")\n\n  batch:\n    timeout: 2s\n    send_batch_size: 512\n    send_batch_max_size:\
     \ 1024\n\nexporters:\n  loadbalancing/tail:\n    routing_key: traceID\n    protocol:\n\
     \      otlp:\n        tls:\n          insecure: true\n        compression: gzip\n\
     \        timeout: 10s\n        retry_on_failure:\n          enabled: true\n  \

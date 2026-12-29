@@ -29,253 +29,119 @@ metadata:
     app: otel-collector
     tier: l9-observability
 data:
-  config.yaml: |
-    extensions:
-      health_check:
-        endpoint: 0.0.0.0:13133
-        path: /
-      pprof:
-        endpoint: 127.0.0.1:1777
-      zpages:
-        endpoint: 127.0.0.1:55679
-      file_storage/queues:
-        directory: /var/lib/otelcol/queue
-        create_directory: true
-        timeout: 10s
-        compaction:
-          on_start: true
-          on_rebound: true
-          directory: /var/lib/otelcol/queue
-
-    receivers:
-      otlp:
-        protocols:
-          grpc:
-            endpoint: 0.0.0.0:4317
-            max_recv_msg_size_mib: 8
-            keepalive:
-              server_parameters:
-                max_connection_age: 5m
-                max_connection_age_grace: 30s
-          http:
-            endpoint: 0.0.0.0:4318
-            max_request_body_size: 8388608
-
-    processors:
-      # Must ALWAYS be the first processor in every pipeline.
-      memory_limiter:
-        check_interval: 1s
-        limit_percentage: 80
-        spike_limit_percentage: 20
-
-      resourcedetection:
-        detectors: [env, system]
-        timeout: 5s
-        override: false
-
-      resource/defaults:
-        attributes:
-          - key: service.namespace
-            value: "agentic-platform"
-            action: insert
-          - key: deployment.environment.name
-            value: "${env:DEPLOYMENT_ENVIRONMENT}"
-            action: insert
-
-      attributes/drop_sensitive:
-        actions:
-          - key: http.request.header.authorization
-            action: delete
-          - key: http.request.header.cookie
-            action: delete
-          - key: http.request.header.x-internal-service-token
-            action: delete
-          - key: http.request.header.x-approval-grant
-            action: delete
-          - key: url.query
-            action: delete
-          - key: http.query
-            action: delete
-
-      transform/genai_normalize:
-        error_mode: ignore
-        trace_statements:
-          - context: span
-            statements:
-              - set(attributes["gen_ai.provider.name"], attributes["gen_ai.system"]) where attributes["gen_ai.provider.name"] == nil and attributes["gen_ai.system"] != nil
-              - set(attributes["gen_ai.system"], attributes["gen_ai.provider.name"]) where attributes["gen_ai.system"] == nil and attributes["gen_ai.provider.name"] != nil
-              - set(attributes["langfuse.observation.type"], "generation") where attributes["langfuse.observation.type"] == nil and attributes["gen_ai.operation.name"] == "chat"
-              - set(attributes["langsmith.span.kind"], "llm") where attributes["langsmith.span.kind"] == nil and attributes["gen_ai.operation.name"] == "chat"
-              - set(attributes["langsmith.span.kind"], "tool") where attributes["langsmith.span.kind"] == nil and IsMatch(name, "^mcp\\.tool\\.")
-              - set(attributes["langsmith.span.kind"], "retriever") where attributes["langsmith.span.kind"] == nil and IsMatch(name, "^rag\\.")
-              - set(attributes["langsmith.span.kind"], "chain") where attributes["langsmith.span.kind"] == nil and IsMatch(name, "^(orchestrator|a2a)\\.")
-
-      tail_sampling:
-        decision_wait: 10s
-        num_traces: 50000
-        expected_new_traces_per_sec: 1000
-        policies:
-          - name: errors-policy
-            type: status_code
-            status_code:
-              status_codes: [ERROR]
-          - name: slow-traces-policy
-            type: latency
-            latency:
-              threshold_ms: 2000
-          - name: hitl-interrupts-policy
-            type: boolean_attribute
-            boolean_attribute:
-              key: graph.interrupt
-              value: true
-          - name: model-fallback-policy
-            type: boolean_attribute
-            boolean_attribute:
-              key: llm.fallback_used
-              value: true
-          - name: probabilistic-baseline
-            type: probabilistic
-            probabilistic:
-              sampling_percentage: 10
-
-      batch:
-        timeout: 2s
-        send_batch_size: 512
-        send_batch_max_size: 1024
-
-    connectors:
-      forward/tempo: {}
-
-      spanmetrics:
-        namespace: traces.spanmetrics
-        aggregation_temporality: "AGGREGATION_TEMPORALITY_CUMULATIVE"
-        metrics_flush_interval: 15s
-        histogram:
-          explicit:
-            buckets: [10ms, 25ms, 50ms, 100ms, 250ms, 500ms, 1s, 2.5s, 5s, 10s, 30s]
-        dimensions:
-          - name: http.request.method
-          - name: http.route
-          - name: http.response.status_code
-          - name: gen_ai.operation.name
-          - name: gen_ai.request.model
-          - name: agent.name
-        exemplars:
-          enabled: true
-
-      servicegraph:
-        latency_histogram_buckets: [50ms, 100ms, 250ms, 500ms, 1s, 2.5s, 5s, 10s]
-        store:
-          ttl: 5s
-          max_items: 10000
-
-    exporters:
-      prometheus:
-        endpoint: "0.0.0.0:8889"
-        namespace: "agentic"
-        send_timestamps: true
-        metric_expiration: 5m
-        enable_open_metrics: true
-        resource_to_telemetry_conversion:
-          enabled: true
-
-      prometheusremotewrite:
-        endpoint: "${env:PROMETHEUS_REMOTE_WRITE_URL}"
-        timeout: 10s
-        send_metadata: true
-        add_metric_suffixes: true
-        resource_to_telemetry_conversion:
-          enabled: true
-        retry_on_failure:
-          enabled: true
-          initial_interval: 2s
-          randomization_factor: 0.5
-          multiplier: 1.5
-          max_interval: 30s
-          max_elapsed_time: 5m
-        remote_write_queue:
-          enabled: true
-          num_consumers: 8
-          queue_size: 5000
-
-      otlp/tempo:
-        endpoint: "${env:TEMPO_OTLP_ENDPOINT}"
-        tls:
-          insecure: true
-        compression: gzip
-        timeout: 10s
-        retry_on_failure:
-          enabled: true
-          initial_interval: 2s
-          randomization_factor: 0.5
-          multiplier: 1.5
-          max_interval: 30s
-          max_elapsed_time: 5m
-        sending_queue:
-          enabled: true
-          num_consumers: 8
-          queue_size: 5000
-          storage: file_storage/queues
-
-      otlphttp/loki:
-        endpoint: "${env:LOKI_OTLP_ENDPOINT}"
-        compression: gzip
-        timeout: 10s
-        headers:
-          X-Scope-OrgID: "${env:LOKI_TENANT_ID}"
-        retry_on_failure:
-          enabled: true
-          initial_interval: 2s
-          randomization_factor: 0.5
-          multiplier: 1.5
-          max_interval: 30s
-          max_elapsed_time: 5m
-        sending_queue:
-          enabled: true
-          num_consumers: 8
-          queue_size: 5000
-          storage: file_storage/queues
-
-      debug:
-        verbosity: basic
-        sampling_initial: 5
-        sampling_thereafter: 200
-
-    service:
-      extensions: [health_check, pprof, zpages, file_storage/queues]
-      telemetry:
-        logs:
-          level: info
-          encoding: json
-        metrics:
-          level: detailed
-          address: 0.0.0.0:8888
-      pipelines:
-        # Full stream feeds connectors (accurate RED & Service Graph) BEFORE tail sampling.
-        traces:
-          receivers: [otlp]
-          processors: [memory_limiter, resourcedetection, resource/defaults, attributes/drop_sensitive, transform/genai_normalize, batch]
-          exporters: [spanmetrics, servicegraph, forward/tempo]
-
-        traces/tempo:
-          receivers: [forward/tempo]
-          processors: [memory_limiter, tail_sampling, batch]
-          exporters: [otlp/tempo, debug]
-
-        metrics:
-          receivers: [otlp]
-          processors: [memory_limiter, resourcedetection, resource/defaults, batch]
-          exporters: [prometheus, prometheusremotewrite]
-
-        metrics/derived:
-          receivers: [spanmetrics, servicegraph]
-          processors: [memory_limiter, batch]
-          exporters: [prometheus, prometheusremotewrite]
-
-        logs:
-          receivers: [otlp]
-          processors: [memory_limiter, resourcedetection, resource/defaults, attributes/drop_sensitive, batch]
-          exporters: [otlphttp/loki, debug]
+  config.yaml: "# ==============================================================================\n\
+    # OpenTelemetry Collector Configuration (Canonical Production Standard)\n# ------------------------------------------------------------------------------\n\
+    # Exports telemetry to:\n#   - Prometheus (PromQL): scrape on :8889 (OpenMetrics\
+    \ + exemplars) and\n#     remote_write to http://prometheus-svc:9090/api/v1/write\n\
+    #   - Grafana Loki (LogQL): native OTLP HTTP to http://loki-svc:3100/otlp\n# \
+    \  - Grafana Tempo (TraceQL): OTLP gRPC to tempo:4317\n#\n# Optional external\
+    \ LLM SaaS pipelines (Langfuse + LangSmith) live in\n# deploy/otel/otel-collector-llm-saas.yaml\
+    \ so deployments without SaaS API keys\n# never trigger retry storms or queue\
+    \ backpressure.\n#\n# Two-tier HA configs live in:\n#   - deploy/otel/otel-collector-ha-gateway.yaml\n\
+    #   - deploy/otel/otel-collector-ha-tail.yaml\n#\n# Keep deploy/k8s/otel-collector.yaml\
+    \ ConfigMap in exact sync with this file\n# (enforced by tests/unit/test_observability_stack.py).\n\
+    # ==============================================================================\n\
+    extensions:\n  health_check:\n    endpoint: 0.0.0.0:13133\n    path: /\n  pprof:\n\
+    \    endpoint: 127.0.0.1:1777\n  zpages:\n    endpoint: 127.0.0.1:55679\n  file_storage/queues:\n\
+    \    directory: /var/lib/otelcol/queue\n    create_directory: true\n    timeout:\
+    \ 10s\n    compaction:\n      on_start: true\n      on_rebound: true\n      directory:\
+    \ /var/lib/otelcol/queue\n\nreceivers:\n  otlp:\n    protocols:\n      grpc:\n\
+    \        endpoint: 0.0.0.0:4317\n        max_recv_msg_size_mib: 8\n        keepalive:\n\
+    \          server_parameters:\n            max_connection_age: 5m\n          \
+    \  max_connection_age_grace: 30s\n      http:\n        endpoint: 0.0.0.0:4318\n\
+    \        max_request_body_size: 8388608\n\nprocessors:\n  # Must ALWAYS be the\
+    \ first processor in every pipeline.\n  memory_limiter:\n    check_interval: 1s\n\
+    \    limit_percentage: 80\n    spike_limit_percentage: 20\n\n  resourcedetection:\n\
+    \    detectors: [env, system]\n    timeout: 5s\n    override: false\n\n  resource/defaults:\n\
+    \    attributes:\n      - key: service.namespace\n        value: \"agentic-platform\"\
+    \n        action: insert\n      - key: deployment.environment.name\n        value:\
+    \ \"${env:DEPLOYMENT_ENVIRONMENT}\"\n        action: insert\n\n  attributes/drop_sensitive:\n\
+    \    actions:\n      - key: http.request.header.authorization\n        action:\
+    \ delete\n      - key: http.request.header.cookie\n        action: delete\n  \
+    \    - key: http.request.header.x-internal-service-token\n        action: delete\n\
+    \      - key: http.request.header.x-approval-grant\n        action: delete\n \
+    \     - key: url.query\n        action: delete\n      - key: http.query\n    \
+    \    action: delete\n\n  transform/genai_normalize:\n    error_mode: ignore\n\
+    \    trace_statements:\n      - context: span\n        statements:\n         \
+    \ - set(attributes[\"gen_ai.provider.name\"], attributes[\"gen_ai.system\"]) where\
+    \ attributes[\"gen_ai.provider.name\"] == nil and attributes[\"gen_ai.system\"\
+    ] != nil\n          - set(attributes[\"gen_ai.system\"], attributes[\"gen_ai.provider.name\"\
+    ]) where attributes[\"gen_ai.system\"] == nil and attributes[\"gen_ai.provider.name\"\
+    ] != nil\n          - set(attributes[\"langfuse.observation.type\"], \"generation\"\
+    ) where attributes[\"langfuse.observation.type\"] == nil and attributes[\"gen_ai.operation.name\"\
+    ] == \"chat\"\n          - set(attributes[\"langfuse.observation.type\"], \"tool\"\
+    ) where attributes[\"langfuse.observation.type\"] == nil and IsMatch(name, \"\
+    ^mcp\\\\.tool\\\\.\")\n          - set(attributes[\"langfuse.observation.type\"\
+    ], \"retriever\") where attributes[\"langfuse.observation.type\"] == nil and IsMatch(name,\
+    \ \"^rag\\\\.\")\n          - set(attributes[\"langfuse.observation.type\"], \"\
+    agent\") where attributes[\"langfuse.observation.type\"] == nil and IsMatch(name,\
+    \ \"^a2a\\\\.agent\\\\.\")\n          - set(attributes[\"langfuse.observation.type\"\
+    ], \"chain\") where attributes[\"langfuse.observation.type\"] == nil and IsMatch(name,\
+    \ \"^(orchestrator|a2a)\\\\.\")\n          - set(attributes[\"langsmith.span.kind\"\
+    ], \"llm\") where attributes[\"langsmith.span.kind\"] == nil and attributes[\"\
+    gen_ai.operation.name\"] == \"chat\"\n          - set(attributes[\"langsmith.span.kind\"\
+    ], \"tool\") where attributes[\"langsmith.span.kind\"] == nil and IsMatch(name,\
+    \ \"^mcp\\\\.tool\\\\.\")\n          - set(attributes[\"langsmith.span.kind\"\
+    ], \"retriever\") where attributes[\"langsmith.span.kind\"] == nil and IsMatch(name,\
+    \ \"^rag\\\\.\")\n          - set(attributes[\"langsmith.span.kind\"], \"chain\"\
+    ) where attributes[\"langsmith.span.kind\"] == nil and IsMatch(name, \"^(orchestrator|a2a)\\\
+    \\.\")\n\n  tail_sampling:\n    decision_wait: 10s\n    num_traces: 50000\n  \
+    \  expected_new_traces_per_sec: 1000\n    policies:\n      - name: errors-policy\n\
+    \        type: status_code\n        status_code:\n          status_codes: [ERROR]\n\
+    \      - name: slow-traces-policy\n        type: latency\n        latency:\n \
+    \         threshold_ms: 2000\n      - name: hitl-interrupts-policy\n        type:\
+    \ boolean_attribute\n        boolean_attribute:\n          key: graph.interrupt\n\
+    \          value: true\n      - name: model-fallback-policy\n        type: boolean_attribute\n\
+    \        boolean_attribute:\n          key: llm.fallback_used\n          value:\
+    \ true\n      - name: probabilistic-baseline\n        type: probabilistic\n  \
+    \      probabilistic:\n          sampling_percentage: 10\n\n  batch:\n    timeout:\
+    \ 2s\n    send_batch_size: 512\n    send_batch_max_size: 1024\n\nconnectors:\n\
+    \  forward/tempo: {}\n\n  spanmetrics:\n    namespace: traces.spanmetrics\n  \
+    \  aggregation_temporality: \"AGGREGATION_TEMPORALITY_CUMULATIVE\"\n    metrics_flush_interval:\
+    \ 15s\n    histogram:\n      explicit:\n        buckets: [10ms, 25ms, 50ms, 100ms,\
+    \ 250ms, 500ms, 1s, 2.5s, 5s, 10s, 30s]\n    dimensions:\n      - name: http.request.method\n\
+    \      - name: http.route\n      - name: http.response.status_code\n      - name:\
+    \ gen_ai.operation.name\n      - name: gen_ai.request.model\n      - name: agent.name\n\
+    \    exemplars:\n      enabled: true\n\n  servicegraph:\n    latency_histogram_buckets:\
+    \ [50ms, 100ms, 250ms, 500ms, 1s, 2.5s, 5s, 10s]\n    store:\n      ttl: 5s\n\
+    \      max_items: 10000\n\nexporters:\n  prometheus:\n    endpoint: \"0.0.0.0:8889\"\
+    \n    namespace: \"agentic\"\n    send_timestamps: true\n    metric_expiration:\
+    \ 5m\n    enable_open_metrics: true\n    resource_to_telemetry_conversion:\n \
+    \     enabled: true\n\n  prometheusremotewrite:\n    endpoint: \"${env:PROMETHEUS_REMOTE_WRITE_URL}\"\
+    \n    timeout: 10s\n    send_metadata: true\n    add_metric_suffixes: true\n \
+    \   resource_to_telemetry_conversion:\n      enabled: true\n    retry_on_failure:\n\
+    \      enabled: true\n      initial_interval: 2s\n      randomization_factor:\
+    \ 0.5\n      multiplier: 1.5\n      max_interval: 30s\n      max_elapsed_time:\
+    \ 5m\n    remote_write_queue:\n      enabled: true\n      num_consumers: 8\n \
+    \     queue_size: 5000\n\n  otlp/tempo:\n    endpoint: \"${env:TEMPO_OTLP_ENDPOINT}\"\
+    \n    tls:\n      insecure: true\n    compression: gzip\n    timeout: 10s\n  \
+    \  retry_on_failure:\n      enabled: true\n      initial_interval: 2s\n      randomization_factor:\
+    \ 0.5\n      multiplier: 1.5\n      max_interval: 30s\n      max_elapsed_time:\
+    \ 5m\n    sending_queue:\n      enabled: true\n      num_consumers: 8\n      queue_size:\
+    \ 5000\n      storage: file_storage/queues\n\n  otlphttp/loki:\n    endpoint:\
+    \ \"${env:LOKI_OTLP_ENDPOINT}\"\n    compression: gzip\n    timeout: 10s\n   \
+    \ headers:\n      X-Scope-OrgID: \"${env:LOKI_TENANT_ID}\"\n    retry_on_failure:\n\
+    \      enabled: true\n      initial_interval: 2s\n      randomization_factor:\
+    \ 0.5\n      multiplier: 1.5\n      max_interval: 30s\n      max_elapsed_time:\
+    \ 5m\n    sending_queue:\n      enabled: true\n      num_consumers: 8\n      queue_size:\
+    \ 5000\n      storage: file_storage/queues\n\n  debug:\n    verbosity: basic\n\
+    \    sampling_initial: 5\n    sampling_thereafter: 200\n\nservice:\n  extensions:\
+    \ [health_check, pprof, zpages, file_storage/queues]\n  telemetry:\n    logs:\n\
+    \      level: info\n      encoding: json\n    metrics:\n      level: detailed\n\
+    \      address: 0.0.0.0:8888\n  pipelines:\n    # Full stream feeds connectors\
+    \ (accurate RED & Service Graph) BEFORE tail sampling.\n    traces:\n      receivers:\
+    \ [otlp]\n      processors: [memory_limiter, resourcedetection, resource/defaults,\
+    \ attributes/drop_sensitive, transform/genai_normalize, batch]\n      exporters:\
+    \ [spanmetrics, servicegraph, forward/tempo]\n\n    traces/tempo:\n      receivers:\
+    \ [forward/tempo]\n      processors: [memory_limiter, tail_sampling, batch]\n\
+    \      exporters: [otlp/tempo, debug]\n\n    metrics:\n      receivers: [otlp]\n\
+    \      processors: [memory_limiter, resourcedetection, resource/defaults, batch]\n\
+    \      exporters: [prometheus, prometheusremotewrite]\n\n    metrics/derived:\n\
+    \      receivers: [spanmetrics, servicegraph]\n      processors: [memory_limiter,\
+    \ batch]\n      exporters: [prometheus, prometheusremotewrite]\n\n    logs:\n\
+    \      receivers: [otlp]\n      processors: [memory_limiter, resourcedetection,\
+    \ resource/defaults, attributes/drop_sensitive, batch]\n      exporters: [otlphttp/loki,\
+    \ debug]\n"
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -306,88 +172,90 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       containers:
-        - name: otel-collector
-          image: otel/opentelemetry-collector-contrib:0.114.0@sha256:37fa87091cfaaec7234a27e4e395a40c31c2bfaea97a349a4afef6d9e9681197
-          imagePullPolicy: IfNotPresent
-          args: ["--config=/etc/otelcol/config.yaml"]
-          env:
-            - name: GOMEMLIMIT
-              value: "800MiB"
-            - name: DEPLOYMENT_ENVIRONMENT
-              value: "production"
-            - name: PROMETHEUS_REMOTE_WRITE_URL
-              value: "http://prometheus-svc:9090/api/v1/write"
-            - name: TEMPO_OTLP_ENDPOINT
-              value: "tempo:4317"
-            - name: LOKI_OTLP_ENDPOINT
-              value: "http://loki-svc:3100/otlp"
-            - name: LOKI_TENANT_ID
-              value: "agentic-platform"
-            - name: K8S_NODE_NAME
-              valueFrom:
-                fieldRef:
-                  fieldPath: spec.nodeName
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            runAsNonRoot: true
-            runAsUser: 10001
-            capabilities:
-              drop: ["ALL"]
-            seccompProfile:
-              type: RuntimeDefault
-          ports:
-            - name: grpc-otlp
-              containerPort: 4317
-            - name: http-otlp
-              containerPort: 4318
-            - name: prometheus
-              containerPort: 8889
-            - name: telemetry
-              containerPort: 8888
-            - name: health
-              containerPort: 13133
-          resources:
-            requests:
-              cpu: "200m"
-              memory: "256Mi"
-            limits:
-              cpu: "1000m"
-              memory: "1Gi"
-          livenessProbe:
-            httpGet:
-              path: /
-              port: 13133
-            initialDelaySeconds: 10
-            periodSeconds: 15
-          readinessProbe:
-            httpGet:
-              path: /
-              port: 13133
-            initialDelaySeconds: 5
-            periodSeconds: 5
-          startupProbe:
-            tcpSocket:
-              port: 4317
-            failureThreshold: 30
-            periodSeconds: 5
-          volumeMounts:
-            - name: config
-              mountPath: /etc/otelcol
-              readOnly: true
-            - name: queue-storage
-              mountPath: /var/lib/otelcol/queue
-            - name: tmp
-              mountPath: /tmp
-      volumes:
+      - name: otel-collector
+        image: otel/opentelemetry-collector-contrib:0.114.0@sha256:37fa87091cfaaec7234a27e4e395a40c31c2bfaea97a349a4afef6d9e9681197
+        imagePullPolicy: IfNotPresent
+        args:
+        - --config=/etc/otelcol/config.yaml
+        env:
+        - name: GOMEMLIMIT
+          value: 800MiB
+        - name: DEPLOYMENT_ENVIRONMENT
+          value: production
+        - name: PROMETHEUS_REMOTE_WRITE_URL
+          value: http://prometheus-svc:9090/api/v1/write
+        - name: TEMPO_OTLP_ENDPOINT
+          value: tempo:4317
+        - name: LOKI_OTLP_ENDPOINT
+          value: http://loki-svc:3100/otlp
+        - name: LOKI_TENANT_ID
+          value: agentic-platform
+        - name: K8S_NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          runAsNonRoot: true
+          runAsUser: 10001
+          capabilities:
+            drop:
+            - ALL
+          seccompProfile:
+            type: RuntimeDefault
+        ports:
+        - name: grpc-otlp
+          containerPort: 4317
+        - name: http-otlp
+          containerPort: 4318
+        - name: prometheus
+          containerPort: 8889
+        - name: telemetry
+          containerPort: 8888
+        - name: health
+          containerPort: 13133
+        resources:
+          requests:
+            cpu: 200m
+            memory: 256Mi
+          limits:
+            cpu: 1000m
+            memory: 1Gi
+        livenessProbe:
+          httpGet:
+            path: /
+            port: 13133
+          initialDelaySeconds: 10
+          periodSeconds: 15
+        readinessProbe:
+          httpGet:
+            path: /
+            port: 13133
+          initialDelaySeconds: 5
+          periodSeconds: 5
+        startupProbe:
+          tcpSocket:
+            port: 4317
+          failureThreshold: 30
+          periodSeconds: 5
+        volumeMounts:
         - name: config
-          configMap:
-            name: otel-collector-config
+          mountPath: /etc/otelcol
+          readOnly: true
         - name: queue-storage
-          emptyDir:
-            sizeLimit: 1Gi
+          mountPath: /var/lib/otelcol/queue
         - name: tmp
-          emptyDir: {}
+          mountPath: /tmp
+      volumes:
+      - name: config
+        configMap:
+          name: otel-collector-config
+      - name: queue-storage
+        emptyDir:
+          sizeLimit: 1Gi
+      - name: tmp
+        emptyDir: {}
 ---
 apiVersion: v1
 kind: Service
@@ -402,19 +270,19 @@ spec:
   selector:
     app: otel-collector
   ports:
-    - name: grpc-otlp
-      port: 4317
-      targetPort: 4317
-      protocol: TCP
-    - name: http-otlp
-      port: 4318
-      targetPort: 4318
-      protocol: TCP
-    - name: prometheus
-      port: 8889
-      targetPort: 8889
-      protocol: TCP
-    - name: telemetry
-      port: 8888
-      targetPort: 8888
-      protocol: TCP
+  - name: grpc-otlp
+    port: 4317
+    targetPort: 4317
+    protocol: TCP
+  - name: http-otlp
+    port: 4318
+    targetPort: 4318
+    protocol: TCP
+  - name: prometheus
+    port: 8889
+    targetPort: 8889
+    protocol: TCP
+  - name: telemetry
+    port: 8888
+    targetPort: 8888
+    protocol: TCP

@@ -93,6 +93,10 @@ processors:
           - set(attributes["gen_ai.provider.name"], attributes["gen_ai.system"]) where attributes["gen_ai.provider.name"] == nil and attributes["gen_ai.system"] != nil
           - set(attributes["gen_ai.system"], attributes["gen_ai.provider.name"]) where attributes["gen_ai.system"] == nil and attributes["gen_ai.provider.name"] != nil
           - set(attributes["langfuse.observation.type"], "generation") where attributes["langfuse.observation.type"] == nil and attributes["gen_ai.operation.name"] == "chat"
+          - set(attributes["langfuse.observation.type"], "tool") where attributes["langfuse.observation.type"] == nil and IsMatch(name, "^mcp\\.tool\\.")
+          - set(attributes["langfuse.observation.type"], "retriever") where attributes["langfuse.observation.type"] == nil and IsMatch(name, "^rag\\.")
+          - set(attributes["langfuse.observation.type"], "agent") where attributes["langfuse.observation.type"] == nil and IsMatch(name, "^a2a\\.agent\\.")
+          - set(attributes["langfuse.observation.type"], "chain") where attributes["langfuse.observation.type"] == nil and IsMatch(name, "^(orchestrator|a2a)\\.")
           - set(attributes["langsmith.span.kind"], "llm") where attributes["langsmith.span.kind"] == nil and attributes["gen_ai.operation.name"] == "chat"
           - set(attributes["langsmith.span.kind"], "tool") where attributes["langsmith.span.kind"] == nil and IsMatch(name, "^mcp\\.tool\\.")
           - set(attributes["langsmith.span.kind"], "retriever") where attributes["langsmith.span.kind"] == nil and IsMatch(name, "^rag\\.")

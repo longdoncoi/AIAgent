@@ -1,7 +1,10 @@
 """Observability subsystem: Distributed Tracing, LangSmith, and Prometheus metrics."""
 
 from src.agentic.observability.genai_conventions import (
+    LangfuseContextSpanProcessor,
+    apply_langfuse_context_to_span,
     hash_identifier,
+    langfuse_trace_context,
     set_genai_span_attributes,
 )
 from src.agentic.observability.langsmith_tracer import (
@@ -47,6 +50,8 @@ __all__ = [
     "REQUEST_DURATION",
     "TOKENS_TOTAL",
     "TOOL_EXECUTION_TOTAL",
+    "LangfuseContextSpanProcessor",
+    "apply_langfuse_context_to_span",
     "build_otel_resource",
     "extract_trace_context",
     "get_langsmith_callback",
@@ -55,6 +60,7 @@ __all__ = [
     "hash_identifier",
     "inject_trace_context",
     "is_langsmith_enabled",
+    "langfuse_trace_context",
     "log_feedback",
     "set_genai_span_attributes",
     "setup_langsmith",

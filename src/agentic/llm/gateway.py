@@ -23,6 +23,7 @@ import logging
 import threading
 import time
 from collections.abc import AsyncIterator, Iterator
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -555,9 +556,12 @@ class TokenMetricsCallbackHandler(AsyncCallbackHandler):
         super().__init__()
         self.model_alias = model_alias
         self._bounded_alias = _bounded_alias(model_alias)
-        # Per-run counters: model instances are shared across concurrent requests.
+        # Per-run counters and spans: model instances are shared across concurrent requests.
         self._prompt_chars_by_run: dict[str, int] = {}
         self._completion_chars_by_run: dict[str, int] = {}
+        self._spans_by_run: dict[str, Any] = {}
+        self._completion_start_by_run: dict[str, str] = {}
+        self._messages_by_run: dict[str, list[dict[str, str]]] = {}
         self._lock = threading.Lock()
         self._prompt_chars = 0
         self._completion_chars = 0
@@ -568,6 +572,92 @@ class TokenMetricsCallbackHandler(AsyncCallbackHandler):
             prompt = self._prompt_chars_by_run.pop(key, 0)
             completion = self._completion_chars_by_run.pop(key, 0)
         return prompt, completion
+
+    def _start_run_span(
+        self,
+        run_id: object,
+        *,
+        input_messages: list[dict[str, str]] | None = None,
+    ) -> None:
+        """Open a child ``llm.chat`` span attached to the current parent span."""
+        key = str(run_id or "default")
+        stale_span: Any = None
+        new_span: Any = None
+        cfg = get_settings()
+        hide_io = bool(getattr(cfg, "otel_hide_llm_io", True)) or is_strict_env(cfg)
+        try:
+            from opentelemetry import trace as otel_trace
+
+            tracer = otel_trace.get_tracer("agentic-llm")
+            candidate = tracer.start_span("llm.chat")
+            if candidate.is_recording():
+                candidate.set_attribute("langfuse.observation.type", "generation")
+                candidate.set_attribute("gen_ai.operation.name", "chat")
+                candidate.set_attribute("gen_ai.provider.name", "openai")
+                candidate.set_attribute("gen_ai.system", "openai")
+                candidate.set_attribute("gen_ai.request.model", self.model_alias)
+                candidate.set_attribute("langsmith.span.kind", "llm")
+                new_span = candidate
+            else:
+                candidate.end()
+        except Exception as exc:  # pragma: no cover - telemetry must never break LLM calls
+            logger.debug("LLM child span creation skipped: %s", exc)
+        with self._lock:
+            stale_span = self._spans_by_run.pop(key, None)
+            self._completion_start_by_run.pop(key, None)
+            self._messages_by_run.pop(key, None)
+            if new_span is not None:
+                if len(self._spans_by_run) >= 256:
+                    oldest_key = next(iter(self._spans_by_run))
+                    evicted = self._spans_by_run.pop(oldest_key, None)
+                    self._completion_start_by_run.pop(oldest_key, None)
+                    self._messages_by_run.pop(oldest_key, None)
+                    if evicted is not None:
+                        with contextlib.suppress(Exception):
+                            evicted.end()
+                self._spans_by_run[key] = new_span
+            if not hide_io and input_messages:
+                self._messages_by_run[key] = input_messages
+        if stale_span is not None:
+            with contextlib.suppress(Exception):
+                stale_span.end()
+
+    def _pop_run_telemetry(
+        self, run_id: object
+    ) -> tuple[Any | None, str | None, list[dict[str, str]] | None]:
+        key = str(run_id or "default")
+        with self._lock:
+            span = self._spans_by_run.pop(key, None)
+            completion_start = self._completion_start_by_run.pop(key, None)
+            messages = self._messages_by_run.pop(key, None)
+        return span, completion_start, messages
+
+    @staticmethod
+    def _serialize_chat_messages(messages: list[list[BaseMessage]]) -> list[dict[str, str]]:
+        """Convert LangChain messages to Langfuse-friendly role/content dicts."""
+        serialized: list[dict[str, str]] = []
+        for batch in messages:
+            for msg in batch:
+                role = str(getattr(msg, "type", "user") or "user")
+                if role == "human":
+                    role = "user"
+                elif role == "ai":
+                    role = "assistant"
+                serialized.append({"role": role, "content": str(msg.content)[:4096]})
+        return serialized
+
+    @staticmethod
+    def _serialize_completions(response: LLMResult) -> list[dict[str, str]]:
+        """Convert LLMResult generations to role/content dicts for dev-only tracing."""
+        outputs: list[dict[str, str]] = []
+        for gen_list in response.generations or []:
+            for gen in gen_list:
+                text = getattr(gen, "text", "") or ""
+                msg = getattr(gen, "message", None)
+                if not text and msg is not None:
+                    text = str(getattr(msg, "content", "") or "")
+                outputs.append({"role": "assistant", "content": str(text)[:4096]})
+        return outputs
 
     @staticmethod
     def _extract_observed_model(response: LLMResult) -> str:
@@ -650,13 +740,21 @@ class TokenMetricsCallbackHandler(AsyncCallbackHandler):
             completion_tokens,
             provider_cost_usd=provider_cost_usd,
         )
+        run_span, completion_start_time, input_messages = self._pop_run_telemetry(run_id)
         try:
             from opentelemetry import trace as otel_trace
 
             from src.agentic.observability.genai_conventions import set_genai_span_attributes
 
+            cfg = get_settings()
+            hide_io = bool(getattr(cfg, "otel_hide_llm_io", True)) or is_strict_env(cfg)
+            target_span = run_span if run_span is not None else otel_trace.get_current_span()
+            exec_ctx = get_tool_execution_context()
+            completions = (
+                self._serialize_completions(response) if not hide_io else None
+            )
             set_genai_span_attributes(
-                otel_trace.get_current_span(),
+                target_span,
                 operation="chat",
                 provider="openai",
                 request_model=self.model_alias,
@@ -668,10 +766,21 @@ class TokenMetricsCallbackHandler(AsyncCallbackHandler):
                     client_routed_to_fallback
                     or self._is_proxy_fallback(self.model_alias, observed_model)
                 ),
+                agent_name=exec_ctx.agent_name if exec_ctx is not None else None,
+                user_id=exec_ctx.owner_id if exec_ctx is not None else None,
+                tenant_id=exec_ctx.tenant_id if exec_ctx is not None else None,
                 run_kind="llm",
+                completion_start_time=completion_start_time,
+                prompts=input_messages if not hide_io else None,
+                completions=completions,
+                settings=cfg,
             )
         except Exception as exc:  # pragma: no cover - telemetry must never break LLM calls
             logger.debug("GenAI span attribute enrichment skipped: %s", exc)
+        finally:
+            if run_span is not None:
+                with contextlib.suppress(Exception):
+                    run_span.end()
 
     def _record_error(self, error: BaseException) -> None:
         """Trip the shared breaker from real provider failures (5xx/connection), ignoring 4xx client errors."""
@@ -695,6 +804,12 @@ class TokenMetricsCallbackHandler(AsyncCallbackHandler):
         with self._lock:
             self._prompt_chars_by_run[key] = sum(len(prompt) for prompt in prompts)
             self._completion_chars_by_run[key] = 0
+        cfg = get_settings()
+        hide_io = bool(getattr(cfg, "otel_hide_llm_io", True)) or is_strict_env(cfg)
+        input_messages = (
+            [{"role": "user", "content": p[:4096]} for p in prompts] if not hide_io else None
+        )
+        self._start_run_span(key, input_messages=input_messages)
         return _AwaitableNone()
 
     def on_chat_model_start(
@@ -709,6 +824,10 @@ class TokenMetricsCallbackHandler(AsyncCallbackHandler):
                 len(str(message.content)) for batch in messages for message in batch
             )
             self._completion_chars_by_run[key] = 0
+        cfg = get_settings()
+        hide_io = bool(getattr(cfg, "otel_hide_llm_io", True)) or is_strict_env(cfg)
+        input_messages = self._serialize_chat_messages(messages) if not hide_io else None
+        self._start_run_span(key, input_messages=input_messages)
         return _AwaitableNone()
 
     def on_llm_new_token(
@@ -725,6 +844,10 @@ class TokenMetricsCallbackHandler(AsyncCallbackHandler):
         # a structured list for some providers.
         key = str(run_id or "default")
         with self._lock:
+            if key not in self._completion_start_by_run:
+                self._completion_start_by_run[key] = (
+                    datetime.now(UTC).isoformat().replace("+00:00", "Z")
+                )
             self._completion_chars_by_run[key] = (
                 self._completion_chars_by_run.get(key, 0)
                 + (len(token) if isinstance(token, str) else len(str(token)))
@@ -737,8 +860,24 @@ class TokenMetricsCallbackHandler(AsyncCallbackHandler):
 
     def on_llm_error(self, error: BaseException, **kwargs: Any) -> Any:
         # Error callbacks do not receive on_llm_end; release per-run buffers
-        # or a long-lived shared model accumulates one entry per failed call.
-        self._consume_chars(kwargs.get("run_id"))
+        # and close the child span so a long-lived shared model never leaks.
+        run_id = kwargs.get("run_id")
+        self._consume_chars(run_id)
+        run_span, _, _ = self._pop_run_telemetry(run_id)
+        if run_span is not None:
+            try:
+                from opentelemetry import trace as otel_trace
+
+                err_type = type(error).__name__
+                run_span.set_attribute("error.type", err_type)
+                run_span.set_attribute("langfuse.observation.level", "ERROR")
+                run_span.set_attribute("langfuse.observation.status_message", err_type)
+                run_span.set_status(otel_trace.StatusCode.ERROR, err_type)
+            except Exception as exc:  # pragma: no cover
+                logger.debug("LLM error span update skipped: %s", exc)
+            finally:
+                with contextlib.suppress(Exception):
+                    run_span.end()
         self._record_error(error)
         return _AwaitableNone()
 

@@ -10,11 +10,16 @@ import types
 from unittest.mock import MagicMock, patch
 
 import pytest
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from src.agentic.core.config import Settings
 from src.agentic.observability import tracing
 from src.agentic.observability.genai_conventions import (
+    LangfuseContextSpanProcessor,
     hash_identifier,
+    langfuse_trace_context,
     set_genai_span_attributes,
 )
 from src.agentic.observability.logging import JsonLogFormatter
@@ -74,15 +79,20 @@ def test_set_genai_span_attributes_hides_io_and_hashes_ids() -> None:
     assert captured["gen_ai.usage.input_tokens"] == 120
     assert captured["gen_ai.usage.output_tokens"] == 45
     assert captured["gen_ai.usage.cost_usd"] == 0.0025
+    assert captured["gen_ai.usage.cost"] == 0.0025
     assert captured["llm.fallback_used"] is True
+    assert captured["langfuse.observation.metadata.fallback_used"] == "true"
     assert captured["agent.name"] == "rag_agent"
+    assert captured["langfuse.observation.metadata.agent_name"] == "rag_agent"
     assert captured["langfuse.observation.type"] == "generation"
     assert captured["langsmith.span.kind"] == "llm"
     assert captured["langfuse.user.id"] == hash_identifier("alice@company.com")
     assert "alice@company.com" not in str(captured["langfuse.user.id"])
     assert captured["langfuse.session.id"] == hash_identifier("thread-secret-99")
     assert captured["tenant.id_hash"] == hash_identifier("tenant-acme")
-    assert captured["langfuse.tags"] == ["rag", "prod"]
+    assert captured["langfuse.trace.metadata.tenant_id_hash"] == hash_identifier("tenant-acme")
+    assert captured["langfuse.trace.tags"] == ["rag", "prod"]
+    assert captured["langfuse.environment"] == "test"
     assert "gen_ai.input.messages" not in captured
     assert "gen_ai.output.messages" not in captured
 
@@ -288,3 +298,119 @@ def test_configure_tracing_strict_uses_tuned_batch_processor(
         _, kwargs = batch_mock.call_args
         assert kwargs["max_queue_size"] == 4096
         assert kwargs["max_export_batch_size"] == 512
+
+
+def test_langfuse_context_processor_propagates_hashed_attributes_to_all_spans() -> None:
+    cfg = Settings(environment="test", otel_service_version="1.2.3")
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(LangfuseContextSpanProcessor(cfg))
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    tracer = provider.get_tracer("test-langfuse")
+
+    with langfuse_trace_context(
+        user_id="bob@company.com",
+        session_id="conv-42",
+        tenant_id="tenant-xyz",
+        department="engineering",
+        agent_name="rag_agent",
+        trace_name="chat.invoke",
+        tags=["v4", "rag"],
+    ):
+        with tracer.start_as_current_span("orchestrator.planner"):
+            with tracer.start_as_current_span("rag.retrieve"):
+                pass
+
+    spans = exporter.get_finished_spans()
+    assert len(spans) == 2
+    for sp in spans:
+        attrs = dict(sp.attributes or {})
+        assert attrs["langfuse.user.id"] == hash_identifier("bob@company.com")
+        assert "bob@company.com" not in str(attrs["langfuse.user.id"])
+        assert attrs["langfuse.session.id"] == hash_identifier("conv-42")
+        assert attrs["gen_ai.conversation.id"] == hash_identifier("conv-42")
+        assert attrs["langfuse.trace.metadata.tenant_id_hash"] == hash_identifier("tenant-xyz")
+        assert attrs["langfuse.trace.metadata.department"] == "engineering"
+        assert attrs["langfuse.trace.metadata.agent_name"] == "rag_agent"
+        assert attrs["langfuse.trace.name"] == "chat.invoke"
+        assert list(attrs["langfuse.trace.tags"]) == ["v4", "rag"]  # type: ignore[arg-type]
+        assert attrs["langfuse.environment"] == "test"
+        assert attrs["langfuse.version"] == "1.2.3"
+
+
+def test_genai_observation_types_and_reserved_metadata_filtering() -> None:
+    for run_kind, expected_type in (
+        ("embedding", "embedding"),
+        ("guardrail", "guardrail"),
+        ("evaluator", "evaluator"),
+    ):
+        span = MagicMock()
+        span.is_recording.return_value = True
+        captured: dict[str, object] = {}
+        span.set_attribute.side_effect = lambda k, v, c=captured: c.__setitem__(k, v)
+        set_genai_span_attributes(
+            span,
+            run_kind=run_kind,
+            completion_start_time="2026-12-29T16:00:00Z",
+            observation_metadata={
+                "source": "qdrant",
+                "__proto__.polluted": "evil",
+                "constructor.bad": "nope",
+            },
+            settings=Settings(environment="test", otel_hide_llm_io=True),
+        )
+        assert captured["langfuse.observation.type"] == expected_type
+        assert captured["langfuse.observation.completion_start_time"] == "2026-12-29T16:00:00Z"
+        assert captured["langfuse.observation.metadata.source"] == "qdrant"
+        assert not any("__proto__" in k or "constructor" in k for k in captured)
+
+
+def test_token_metrics_handler_emits_child_generation_spans_and_handles_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from langchain_core.messages import HumanMessage
+    from langchain_core.outputs import Generation, LLMResult
+
+    from src.agentic.llm import gateway
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr("opentelemetry.trace.get_tracer", provider.get_tracer)
+    monkeypatch.setattr(
+        gateway,
+        "get_settings",
+        lambda: Settings(environment="development", otel_hide_llm_io=False),
+    )
+
+    handler = gateway.TokenMetricsCallbackHandler("reasoning-llm")
+    parent_tracer = provider.get_tracer("parent")
+    with parent_tracer.start_as_current_span("orchestrator.planner"):
+        handler.on_chat_model_start({}, [[HumanMessage(content="hello alice@example.com")]], run_id="r1")
+        handler.on_llm_new_token("Hi", run_id="r1")
+        handler.on_llm_end(
+            LLMResult(
+                generations=[[Generation(text="Hi there!")]],
+                llm_output={"model_name": "Qwen2.5-72B", "token_usage": {"prompt_tokens": 10, "completion_tokens": 5}},
+            ),
+            run_id="r1",
+        )
+        handler.on_chat_model_start({}, [[HumanMessage(content="boom")]], run_id="r2")
+        handler.on_llm_error(RuntimeError("upstream timeout"), run_id="r2")
+
+    spans = exporter.get_finished_spans()
+    by_name = [s for s in spans if s.name == "llm.chat"]
+    assert len(by_name) == 2
+    first, second = by_name[0], by_name[1]
+    parent = next(s for s in spans if s.name == "orchestrator.planner")
+    assert first.parent is not None and first.parent.span_id == parent.context.span_id
+    assert second.parent is not None and second.parent.span_id == parent.context.span_id
+    first_attrs = dict(first.attributes or {})
+    assert first_attrs["langfuse.observation.type"] == "generation"
+    assert first_attrs["gen_ai.usage.input_tokens"] == 10
+    assert first_attrs["gen_ai.usage.output_tokens"] == 5
+    assert "langfuse.observation.completion_start_time" in first_attrs
+    assert "alice@example.com" not in str(first_attrs.get("gen_ai.input.messages", ""))
+    second_attrs = dict(second.attributes or {})
+    assert second_attrs["langfuse.observation.level"] == "ERROR"
+    assert second_attrs["error.type"] == "RuntimeError"

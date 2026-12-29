@@ -78,6 +78,7 @@ def test_ha_and_saas_collector_configmaps_match_canonical_files() -> None:
     [
         "otel-collector.yaml",
         "otel-collector-llm-saas.yaml",
+        "otel-collector-langfuse.yaml",
         "otel-collector-ha-gateway.yaml",
         "otel-collector-ha-tail.yaml",
     ],
@@ -101,6 +102,7 @@ def test_llm_saas_collector_redacts_and_isolates_external_exports() -> None:
     cfg = yaml.safe_load((OTEL_DIR / "otel-collector-llm-saas.yaml").read_text(encoding="utf-8"))
     assert "basicauth/langfuse" in cfg["extensions"]
     assert cfg["exporters"]["otlphttp/langfuse"]["auth"]["authenticator"] == "basicauth/langfuse"
+    assert cfg["exporters"]["otlphttp/langfuse"]["headers"]["x-langfuse-ingestion-version"] == "4"
     langsmith_ep = cfg["exporters"]["otlphttp/langsmith"]["endpoint"]
     assert "/v1/traces" not in langsmith_ep, (
         "otlphttp appends /v1/traces automatically; do not double-suffix LangSmith endpoint"
@@ -112,6 +114,14 @@ def test_llm_saas_collector_redacts_and_isolates_external_exports() -> None:
         procs = cfg["service"]["pipelines"][pipe]["processors"]
         assert "transform/strip_llm_io" in procs
         assert "redaction/external" in procs
+
+    lf_cfg = yaml.safe_load((OTEL_DIR / "otel-collector-langfuse.yaml").read_text(encoding="utf-8"))
+    assert "otlphttp/langsmith" not in lf_cfg["exporters"]
+    assert lf_cfg["exporters"]["otlphttp/langfuse"]["auth"]["authenticator"] == "basicauth/langfuse"
+    assert lf_cfg["exporters"]["otlphttp/langfuse"]["headers"]["x-langfuse-ingestion-version"] == "4"
+    lf_procs = lf_cfg["service"]["pipelines"]["traces/langfuse"]["processors"]
+    assert "transform/strip_llm_io" in lf_procs
+    assert "redaction/external" in lf_procs
 
 
 def test_loki_tempo_and_prometheus_configs_match_k8s_and_production_requirements() -> None:

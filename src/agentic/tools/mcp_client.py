@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import json
 import logging
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
@@ -13,6 +14,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from langchain_core.tools import BaseTool, StructuredTool
+from opentelemetry import trace as otel_trace
 from pydantic import BaseModel, Field
 
 from src.agentic.core.config import get_settings, is_strict_env
@@ -22,6 +24,7 @@ from src.agentic.core.execution_context import get_tool_execution_context
 from src.agentic.core.providers import (
     register_mcp_manager_provider as _register_mcp_manager_provider,
 )
+from src.agentic.observability.langsmith_tracer import redact_trace_payload
 from src.agentic.observability.metrics import TOOL_EXECUTION_TOTAL
 from src.agentic.observability.tracing import get_tracer
 from src.agentic.safety.approvals import (
@@ -619,7 +622,23 @@ class MCPClientManager:
                 raise PermissionError(f"Tool '{tool_name}' requires step-scoped HITL approval.")
 
         tracer = get_tracer()
-        with tracer.start_as_current_span(f"mcp.tool.{tool_name}"):
+        hide_io = bool(getattr(self.settings, "otel_hide_llm_io", True)) or is_strict_env(
+            self.settings
+        )
+        with tracer.start_as_current_span(f"mcp.tool.{tool_name}") as tool_span:
+            tool_span.set_attribute("langfuse.observation.type", "tool")
+            tool_span.set_attribute("gen_ai.operation.name", "execute_tool")
+            tool_span.set_attribute("gen_ai.tool.name", tool_name)
+            tool_span.set_attribute("langsmith.span.kind", "tool")
+            tool_span.set_attribute("agent.name", effective_agent)
+            tool_span.set_attribute("langfuse.observation.metadata.agent_name", effective_agent)
+            tool_span.set_attribute("langfuse.observation.metadata.tool_name", tool_name)
+            if not hide_io:
+                safe_args = redact_trace_payload(kwargs)
+                tool_span.set_attribute(
+                    "gen_ai.tool.call.arguments",
+                    json.dumps(safe_args, ensure_ascii=False, default=str)[:4096],
+                )
             try:
                 await asyncio.to_thread(
                     get_guardrails().validate_tool_input, tool_name, kwargs
@@ -651,15 +670,26 @@ class MCPClientManager:
                     result = await asyncio.wait_for(
                         self._local[tool_name](**kwargs), timeout=tool_timeout
                     )
+                if not hide_io:
+                    safe_result = redact_trace_payload(str(result))
+                    tool_span.set_attribute(
+                        "gen_ai.tool.call.result",
+                        str(safe_result)[:4096],
+                    )
                 if isinstance(result, str) and result.startswith(
                     ("Security Exception:", "Permission Denied:", "Execution Error:")
                 ):
                     TOOL_EXECUTION_TOTAL.labels(tool_name=tool_name, status="error").inc()
+                    tool_span.set_attribute("langfuse.observation.level", "ERROR")
+                    tool_span.set_attribute("langfuse.observation.status_message", result[:128])
                 else:
                     TOOL_EXECUTION_TOTAL.labels(tool_name=tool_name, status="success").inc()
                 return result
-            except Exception:
+            except Exception as exc:
                 TOOL_EXECUTION_TOTAL.labels(tool_name=tool_name, status="error").inc()
+                tool_span.record_exception(exc)
+                tool_span.set_status(otel_trace.StatusCode.ERROR, type(exc).__name__)
+                tool_span.set_attribute("langfuse.observation.level", "ERROR")
                 logger.exception("Tool execution failed: %s", tool_name)
                 raise
 

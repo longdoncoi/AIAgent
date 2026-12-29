@@ -900,6 +900,11 @@ class RequestIDAndMetricsMiddleware:
                         await err_resp(scope, effective_receive, send)
                         return
                 finally:
+                    matched_route = scope.get("route")
+                    route_path = getattr(matched_route, "path", None)
+                    if isinstance(route_path, str) and route_path:
+                        span.update_name(f"HTTP {request.method} {route_path}")
+                        span.set_attribute("http.route", route_path)
                     if started_response and not observed:
                         _observe_once()
                     # Async job submission (202) only acknowledges enqueueing;

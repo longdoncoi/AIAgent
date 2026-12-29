@@ -42,6 +42,7 @@ from src.agentic.memory.thread_registry import (
     ThreadRegistryUnavailable,
     get_thread_registry,
 )
+from src.agentic.observability.genai_conventions import langfuse_trace_context
 from src.agentic.observability.metrics import CHAT_ASYNC_WORKERS_ALIVE
 from src.agentic.safety.guardrails import GuardrailManager
 
@@ -314,7 +315,16 @@ class ChatAsyncWorkerPool:
                     department=str(user_info.get("department") or "public"),
                 )
                 allocation_token = set_tool_execution_context(exec_ctx)
-                with retry_budget_scope():
+                with (
+                    langfuse_trace_context(
+                        user_id=owner_id,
+                        session_id=thread_id,
+                        tenant_id=tenant_id,
+                        department=str(user_info.get("department") or "public"),
+                        trace_name="chat.approval_resume",
+                    ),
+                    retry_budget_scope(),
+                ):
                     final_state = await run_with_deadline(
                         graph.ainvoke(
                             Command(
@@ -347,7 +357,16 @@ class ChatAsyncWorkerPool:
                         turn_id=job_id,
                     )
                     allocation_token = set_tool_execution_context(exec_ctx)
-                    with retry_budget_scope():
+                    with (
+                        langfuse_trace_context(
+                            user_id=owner_id,
+                            session_id=thread_id,
+                            tenant_id=tenant_id,
+                            department=str(user_info.get("department") or "public"),
+                            trace_name="chat.job",
+                        ),
+                        retry_budget_scope(),
+                    ):
                         final_state = await run_with_deadline(
                             graph.ainvoke(initial_input, config=config),
                             timeout=float(settings.graph_execution_timeout_seconds),

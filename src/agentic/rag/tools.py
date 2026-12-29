@@ -34,6 +34,7 @@ from src.agentic.core.execution_context import get_tool_execution_context
 from src.agentic.core.providers import (
     register_citation_preserver as _register_citation_preserver,
 )
+from src.agentic.observability.tracing import get_tracer
 from src.agentic.rag.reranker import CrossEncoderReranker
 from src.agentic.rag.retriever import get_hybrid_retriever
 
@@ -362,24 +363,44 @@ def search_policy(
 
     def _do_retrieve() -> str:
         nonlocal used_private_acl
-        retriever = get_hybrid_retriever()
-        reranker = CrossEncoderReranker(
-            top_n=3,
-            use_neural=not force_heuristic_reranker,
+        domain_val = (
+            (effective_filters.get("domain") or effective_filters.get("category") or "general")
+            if effective_filters
+            else "general"
         )
+        with get_tracer("agentic-rag").start_as_current_span("rag.retrieve") as span:
+            span.set_attribute("langfuse.observation.type", "retriever")
+            span.set_attribute("gen_ai.operation.name", "retrieve")
+            span.set_attribute("langsmith.span.kind", "retriever")
+            span.set_attribute("langfuse.observation.metadata.domain", str(domain_val))
+            span.set_attribute("langfuse.observation.metadata.top_k", "6")
+            retriever = get_hybrid_retriever()
+            reranker = CrossEncoderReranker(
+                top_n=3,
+                use_neural=not force_heuristic_reranker,
+            )
 
-        raw_nodes = retriever.retrieve(query, top_k=6, filters=effective_filters)
-        early = _check_raw_nodes(query, raw_nodes)
-        if early is not None:
-            return early
-        reranked = reranker.rerank(query, raw_nodes)
-        _record_cache_provenance(cache_metadata, list(reranked))
-        formatted, is_private = _prepare_reranked_results(
-            query, raw_nodes, reranked, reranker.mode, shared_filters, owner_id
-        )
-        if is_private:
-            used_private_acl = True
-        return formatted
+            raw_nodes = retriever.retrieve(query, top_k=6, filters=effective_filters)
+            span.set_attribute(
+                "langfuse.observation.metadata.retrieved_count", str(len(raw_nodes))
+            )
+            early = _check_raw_nodes(query, raw_nodes)
+            if early is not None:
+                return early
+            reranked = reranker.rerank(query, raw_nodes)
+            span.set_attribute(
+                "langfuse.observation.metadata.reranked_count", str(len(reranked))
+            )
+            span.set_attribute(
+                "langfuse.observation.metadata.reranker_mode", str(reranker.mode)
+            )
+            _record_cache_provenance(cache_metadata, list(reranked))
+            formatted, is_private = _prepare_reranked_results(
+                query, raw_nodes, reranked, reranker.mode, shared_filters, owner_id
+            )
+            if is_private:
+                used_private_acl = True
+            return formatted
 
     domain = (
         (effective_filters.get("domain") or effective_filters.get("category") or "general")
@@ -446,22 +467,37 @@ async def asearch_policy(
 
     async def _do_aretrieve() -> str:
         nonlocal used_private_acl
-        reranker = CrossEncoderReranker(
-            top_n=3,
-            use_neural=not force_heuristic_reranker,
-        )
-        raw_nodes = await aretrieve_fn(query, top_k=6, filters=effective_filters)
-        early = _check_raw_nodes(query, raw_nodes)
-        if early is not None:
-            return early
-        reranked = await asyncio.to_thread(reranker.rerank, query, raw_nodes)
-        _record_cache_provenance(cache_metadata, list(reranked))
-        formatted, is_private = _prepare_reranked_results(
-            query, raw_nodes, reranked, reranker.mode, shared_filters, owner_id
-        )
-        if is_private:
-            used_private_acl = True
-        return formatted
+        with get_tracer("agentic-rag").start_as_current_span("rag.retrieve") as span:
+            span.set_attribute("langfuse.observation.type", "retriever")
+            span.set_attribute("gen_ai.operation.name", "retrieve")
+            span.set_attribute("langsmith.span.kind", "retriever")
+            span.set_attribute("langfuse.observation.metadata.domain", str(domain))
+            span.set_attribute("langfuse.observation.metadata.top_k", "6")
+            reranker = CrossEncoderReranker(
+                top_n=3,
+                use_neural=not force_heuristic_reranker,
+            )
+            raw_nodes = await aretrieve_fn(query, top_k=6, filters=effective_filters)
+            span.set_attribute(
+                "langfuse.observation.metadata.retrieved_count", str(len(raw_nodes))
+            )
+            early = _check_raw_nodes(query, raw_nodes)
+            if early is not None:
+                return early
+            reranked = await asyncio.to_thread(reranker.rerank, query, raw_nodes)
+            span.set_attribute(
+                "langfuse.observation.metadata.reranked_count", str(len(reranked))
+            )
+            span.set_attribute(
+                "langfuse.observation.metadata.reranker_mode", str(reranker.mode)
+            )
+            _record_cache_provenance(cache_metadata, list(reranked))
+            formatted, is_private = _prepare_reranked_results(
+                query, raw_nodes, reranked, reranker.mode, shared_filters, owner_id
+            )
+            if is_private:
+                used_private_acl = True
+            return formatted
 
     if shared_scope != private_scope:
         cached_private = await asyncio.to_thread(

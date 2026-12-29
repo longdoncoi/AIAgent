@@ -39,6 +39,7 @@ from src.agentic.memory.thread_registry import (
     ThreadRegistryUnavailable,
     get_thread_registry,
 )
+from src.agentic.observability.genai_conventions import langfuse_trace_context
 from src.agentic.safety.audit import record_audit_event
 from src.agentic.safety.guardrails import get_guardrails, sanitize_approval_records
 
@@ -319,7 +320,16 @@ async def resume_hitl_endpoint(
         )
 
         # Resume LangGraph by passing Command(resume=...)
-        with retry_budget_scope():
+        with (
+            langfuse_trace_context(
+                user_id=owner_id,
+                session_id=thread_id,
+                tenant_id=tenant_id,
+                department=requester_department,
+                trace_name="chat.approval_resume",
+            ),
+            retry_budget_scope(),
+        ):
             resumed_state = await run_with_deadline(
                 graph.ainvoke(Command(resume=resume_payload), config=config),
                 timeout=float(settings.graph_execution_timeout_seconds),

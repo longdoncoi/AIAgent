@@ -16,6 +16,7 @@ from opentelemetry.sdk.trace.export import BatchSpanProcessor, ConsoleSpanExport
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
 from src.agentic.core.config import Settings, get_settings, is_strict_env
+from src.agentic.observability.genai_conventions import LangfuseContextSpanProcessor
 from src.agentic.observability.langsmith_tracer import setup_langsmith
 from src.agentic.observability.metrics import OBSERVABILITY_ERRORS_TOTAL
 
@@ -133,6 +134,7 @@ def configure_tracing(settings: Settings | None = None) -> TracerProvider | None
 
     resource = build_otel_resource(cfg)
     provider = TracerProvider(resource=resource)
+    provider.add_span_processor(LangfuseContextSpanProcessor(cfg))
     if cfg.enable_tracing:
         # OTLP always wins over the debug console. In production an endpoint is
         # mandatory; console export must never silently replace a real backend.
@@ -220,13 +222,33 @@ def get_tracer(name: str = "agentic-platform") -> trace.Tracer:
     return trace.get_tracer(name)
 
 
+def _infer_observation_type(span_name: str, explicit: str | None) -> str | None:
+    if explicit:
+        return explicit
+    if span_name.startswith("orchestrator."):
+        return "chain"
+    if span_name.startswith("a2a.agent."):
+        return "agent"
+    if span_name.startswith("mcp.tool."):
+        return "tool"
+    if span_name.startswith("rag."):
+        return "retriever"
+    return None
+
+
 @asynccontextmanager
 async def trace_span(
-    name: str, attributes: Mapping[str, object] | None = None
+    name: str,
+    attributes: Mapping[str, object] | None = None,
+    *,
+    observation_type: str | None = None,
 ) -> AsyncIterator[trace.Span]:
     """Async context manager for tracing a specific code block."""
     tracer = get_tracer()
     with tracer.start_as_current_span(name) as span:
+        obs_type = _infer_observation_type(name, observation_type)
+        if obs_type:
+            span.set_attribute("langfuse.observation.type", obs_type)
         if attributes:
             for key, value in attributes.items():
                 if value is not None:
@@ -234,8 +256,14 @@ async def trace_span(
         yield span
 
 
-def traced_operation(span_name: str) -> Callable[..., Any]:
+def traced_operation(
+    span_name: str,
+    *,
+    observation_type: str | None = None,
+) -> Callable[..., Any]:
     """Decorator to automatically wrap async functions with an OpenTelemetry span."""
+
+    obs_type = _infer_observation_type(span_name, observation_type)
 
     def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
         @functools.wraps(func)
@@ -250,14 +278,19 @@ def traced_operation(span_name: str) -> Callable[..., Any]:
                 set_status_on_exception=False,
             ) as span:
                 span.set_attribute("function.name", func.__name__)
+                if obs_type:
+                    span.set_attribute("langfuse.observation.type", obs_type)
                 try:
                     return await func(*args, **kwargs)
                 except GraphInterrupt:
                     span.set_attribute("graph.interrupt", True)
+                    span.set_attribute("langfuse.observation.metadata.graph_interrupt", "true")
+                    span.set_attribute("langfuse.observation.level", "DEFAULT")
                     raise
                 except Exception as exc:
                     span.record_exception(exc)
                     span.set_status(trace.StatusCode.ERROR, str(exc))
+                    span.set_attribute("langfuse.observation.level", "ERROR")
                     raise
 
         return wrapper
