@@ -16,13 +16,17 @@ from src.agentic.api.routes.approvals import router as approvals_router
 from src.agentic.api.routes.chat import router as chat_router
 from src.agentic.api.routes.chat_jobs import router as chat_jobs_router
 from src.agentic.api.routes.health import router as health_router
+from src.agentic.api.routes.notifications import router as notifications_router
+from src.agentic.api.routes.webhooks import router as webhooks_router
 from src.agentic.core.config import get_settings, is_strict_env
 from src.agentic.core.context import REQUEST_ID_VAR
 from src.agentic.core.providers import (
+    emit_registered_notification,
     register_audit_event_recorder,
     register_chat_job_purger,
     register_docstore_purger,
     register_local_agent_graph_provider,
+    register_notification_emitter,
     register_postgres_pool_provider,
     register_prompt_cache_provider,
     register_rag_cache_provider,
@@ -111,10 +115,17 @@ def _get_registered_coding_graph() -> object:
     return get_coding_graph()
 
 
+async def _emit_registered_notification(**kwargs: object) -> bool:
+    from src.agentic.notifications.service import get_notification_service
+
+    return await get_notification_service().emit(**kwargs)  # type: ignore[arg-type]
+
+
 register_audit_event_recorder(_record_registered_audit_event)
 register_docstore_purger(_purge_registered_docstore)
 register_rag_cache_provider(_get_registered_rag_cache)
 register_prompt_cache_provider(_get_registered_prompt_cache)
+register_notification_emitter(_emit_registered_notification)
 register_local_agent_graph_provider("chat", _get_registered_chat_graph)
 register_local_agent_graph_provider("rag", _get_registered_rag_graph)
 register_local_agent_graph_provider("coding", _get_registered_coding_graph)
@@ -156,6 +167,15 @@ async def _run_retention_cleanup(stop_event: asyncio.Event) -> None:
                     OBSERVABILITY_ERRORS_TOTAL.labels(component="checkpoint_retention").inc()
                 except (ImportError, RuntimeError, TypeError, ValueError):
                     logger.debug("Could not record checkpoint retention failure metric", exc_info=True)
+                with suppress(Exception):
+                    await emit_registered_notification(
+                        event_type="retention_failed",
+                        severity="warning",
+                        title="Postgres checkpoint retention failed",
+                        summary="Scheduled checkpoint retention cleanup raised an error; check database migration 002_checkpoint_retention.",
+                        source="api.retention",
+                        metadata={"error_type": exc.__class__.__name__},
+                    )
 
 
 @asynccontextmanager
@@ -223,6 +243,17 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             )
             await async_worker_pool.start()
         app.state.async_worker_pool = async_worker_pool
+
+        notification_service = None
+        if (
+            settings.notifications_enabled
+            and settings.notifications_consumer_enabled
+            and settings.service_role in {"all", "api"}
+        ):
+            from src.agentic.notifications.service import get_notification_service
+
+            notification_service = get_notification_service()
+            await notification_service.start_consumer()
         yield
     finally:
         app.state.async_worker_pool = None
@@ -246,6 +277,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         logger.info("Shutting down Agentic Platform...")
         for label, closer in (
             ("background tasks", _close_background_tasks),
+            ("notifications", _close_notification_clients),
             ("A2A HTTP client", _close_a2a_client),
             ("LLM HTTP clients", _close_llm_clients),
             ("MCP sessions & tool clients", _close_mcp_and_tool_clients),
@@ -274,6 +306,12 @@ async def _close_background_tasks() -> None:
     from src.agentic.orchestrator.nodes.finalize import wait_all_background_tasks
 
     await wait_all_background_tasks(timeout=5.0)
+
+
+async def _close_notification_clients() -> None:
+    from src.agentic.notifications.service import aclose_notification_clients
+
+    await aclose_notification_clients()
 
 
 async def _close_a2a_client() -> None:
@@ -371,6 +409,8 @@ def create_app() -> FastAPI:
     app.include_router(chat_jobs_router)
     app.include_router(approvals_router)
     app.include_router(admin_router)
+    app.include_router(webhooks_router)
+    app.include_router(notifications_router)
 
     try:
         from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor

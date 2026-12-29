@@ -61,6 +61,9 @@ spec:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: monitoring
+        - podSelector:
+            matchLabels:
+              app: alertmanager
       ports:
         - protocol: TCP
           port: 8000
@@ -535,6 +538,36 @@ spec:
         - {protocol: TCP, port: 9100}
         - {protocol: TCP, port: 9101}
         - {protocol: TCP, port: 9102}
+    - to:
+        - podSelector:
+            matchLabels: {app: alertmanager}
+      ports:
+        - {protocol: TCP, port: 9093}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-alertmanager
+  namespace: agentic-platform
+spec:
+  podSelector:
+    matchLabels: {app: alertmanager}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {app: prometheus}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - {protocol: TCP, port: 9093}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {app: agentic-api}
+      ports:
+        - {protocol: TCP, port: 8000}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

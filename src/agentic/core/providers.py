@@ -16,6 +16,7 @@ _audit_event_recorder: Callable[..., str] | None = None
 _rag_cache_provider: Callable[[], typing.Any] | None = None
 _prompt_cache_provider: Callable[[], typing.Any] | None = None
 _docstore_purger: Callable[..., int] | None = None
+_notification_emitter: Callable[..., Awaitable[bool]] | None = None
 
 
 def register_postgres_pool_provider(provider: Callable[[], typing.Any]) -> None:
@@ -181,3 +182,16 @@ def purge_registered_docstore(**kwargs: typing.Any) -> int:
         _fail_if_strict("RAG docstore purge provider is not registered.")
         return 0
     return _docstore_purger(**kwargs)
+
+
+def register_notification_emitter(emitter: Callable[..., Awaitable[bool]]) -> None:
+    """Register the async notification emitter without coupling core/orchestrator."""
+    global _notification_emitter
+    _notification_emitter = emitter
+
+
+async def emit_registered_notification(**kwargs: typing.Any) -> bool:
+    """Emit a notification via the registered emitter; never raises when unregistered."""
+    if _notification_emitter is None:
+        return False
+    return await _notification_emitter(**kwargs)

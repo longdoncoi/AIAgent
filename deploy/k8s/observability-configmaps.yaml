@@ -1,6 +1,3 @@
-# Generated from canonical files under deploy/grafana/, deploy/monitoring/,
-# and deploy/otel/ so kubectl kustomize stays compatible with default
-# LoadRestrictionsRootOnly. Verified by tests/unit/test_observability_stack.py.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -510,4 +507,17 @@ data:
     \ > 0\n        for: 5m\n        labels:\n          severity: warning\n       \
     \   tier: l9-observability\n        annotations:\n          summary: \"Loki ingester\
     \ append failures detected\"\n          description: \"Inspect Loki storage quota,\
-    \ rate limits, and TSDB v13 compactor health.\"\n"
+    \ rate limits, and TSDB v13 compactor health.\"\n\n      - alert: NotificationDLQNonEmpty\n\
+    \        expr: |\n          agent_notification_dlq_depth > 0\n        for: 5m\n\
+    \        labels:\n          severity: warning\n          tier: l9-observability\n\
+    \        annotations:\n          summary: \"Notification dead-letter queue contains\
+    \ failed deliveries\"\n          description: \"Inspect /api/v1/admin/notifications/dlq\
+    \ and replay after fixing channel credentials or provider issues.\"\n\n      -\
+    \ alert: NotificationDeliveryFailureRate\n        expr: |\n          (\n     \
+    \       sum(rate(agent_notification_deliveries_total{status=~\"failed|dlq\"}[10m]))\n\
+    \            /\n            clamp_min(sum(rate(agent_notification_deliveries_total{status=~\"\
+    sent|failed|dlq\"}[10m])), 0.001)\n          ) > 0.1\n        for: 10m\n     \
+    \   labels:\n          severity: warning\n          tier: l9-observability\n \
+    \       annotations:\n          summary: \"Notification webhook failure rate exceeds\
+    \ 10%\"\n          description: \"One or more Slack/Telegram/Zalo channels are\
+    \ failing repeatedly; check circuit breaker state and provider status.\"\n"

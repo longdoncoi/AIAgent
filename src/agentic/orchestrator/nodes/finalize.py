@@ -8,6 +8,7 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from src.agentic.cache.kv_cache import optimize_messages_for_kv_cache
 from src.agentic.core.config import get_settings, is_strict_env
+from src.agentic.core.providers import emit_registered_notification
 from src.agentic.llm.gateway import get_llm
 from src.agentic.memory.consolidation import consolidate_session_memory
 from src.agentic.observability.metrics import MANUAL_REVIEW_REQUIRED_TOTAL
@@ -105,6 +106,38 @@ async def _consolidate_and_build_result(
                 audit_coro,
                 task_name=f"audit_manual_review_{thread_id}",
             )
+        track_background_task(
+            emit_registered_notification(
+                event_type="manual_review_required",
+                severity="warning",
+                title="Manual review required",
+                summary=f"Run on thread '{thread_id}' could not be verified (reason={review_reason}).",
+                source="orchestrator.finalize",
+                tenant_id=str(state.metadata.get("tenant_id") or "") or None,
+                thread_id=thread_id,
+                metadata={
+                    "reason": str(review_reason),
+                    "step_count": str(len(state.plan.steps) if state.plan else 0),
+                },
+            ),
+            task_name=f"notify_manual_review_{thread_id}",
+        )
+    elif is_all_failed:
+        track_background_task(
+            emit_registered_notification(
+                event_type="task_failed",
+                severity="warning",
+                title="Agent task failed completely",
+                summary=f"All steps failed for thread '{thread_id}'.",
+                source="orchestrator.finalize",
+                tenant_id=str(state.metadata.get("tenant_id") or "") or None,
+                thread_id=thread_id,
+                metadata={
+                    "step_count": str(len(state.plan.steps) if state.plan else 0),
+                },
+            ),
+            task_name=f"notify_task_failed_{thread_id}",
+        )
     if not is_all_failed and not requires_review and not citation_failure:
         track_background_task(
             consolidate_session_memory(

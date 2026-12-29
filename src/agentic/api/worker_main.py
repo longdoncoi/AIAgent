@@ -22,6 +22,7 @@ from src.agentic.core.providers import (
     register_docstore_purger,
     register_local_agent_graph_provider,
     register_mcp_manager_provider,
+    register_notification_emitter,
     register_postgres_pool_provider,
     register_prompt_cache_provider,
     register_rag_cache_provider,
@@ -102,12 +103,19 @@ def _get_registered_coding_graph() -> object:
     return get_coding_graph()
 
 
+async def _emit_registered_notification(**kwargs: object) -> bool:
+    from src.agentic.notifications.service import get_notification_service
+
+    return await get_notification_service().emit(**kwargs)  # type: ignore[arg-type]
+
+
 register_postgres_pool_provider(_get_registered_postgres_pool)
 register_chat_job_purger(_purge_registered_chat_jobs)
 register_audit_event_recorder(_record_registered_audit_event)
 register_docstore_purger(_purge_registered_docstore)
 register_rag_cache_provider(_get_registered_rag_cache)
 register_prompt_cache_provider(_get_registered_prompt_cache)
+register_notification_emitter(_emit_registered_notification)
 register_local_agent_graph_provider("chat", _get_registered_chat_graph)
 register_local_agent_graph_provider("rag", _get_registered_rag_graph)
 register_local_agent_graph_provider("coding", _get_registered_coding_graph)
@@ -209,6 +217,12 @@ async def _close_thread_registry() -> None:
     await get_thread_registry().aclose()
 
 
+async def _close_notification_clients() -> None:
+    from src.agentic.notifications.service import aclose_notification_clients
+
+    await aclose_notification_clients()
+
+
 async def _close_redis_pools() -> None:
     from src.agentic.core.redis import aclose_redis_pools
 
@@ -217,6 +231,7 @@ async def _close_redis_pools() -> None:
 
 _CLOSERS: tuple[tuple[str, Callable[[], Awaitable[None]]], ...] = (
     ("background tasks", _close_background_tasks),
+    ("notifications", _close_notification_clients),
     ("A2A HTTP client", _close_a2a_client),
     ("LLM HTTP clients", _close_llm_clients),
     ("MCP sessions & tool clients", _close_mcp_and_tool_clients),

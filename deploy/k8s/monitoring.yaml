@@ -356,3 +356,27 @@ spec:
           annotations:
             summary: "Loki ingester append failures detected"
             description: "Inspect Loki storage quota, rate limits, and TSDB v13 compactor health."
+        - alert: NotificationDLQNonEmpty
+          expr: |
+            agent_notification_dlq_depth > 0
+          for: 5m
+          labels:
+            severity: warning
+            tier: l9-observability
+          annotations:
+            summary: "Notification dead-letter queue contains failed deliveries"
+            description: "Inspect /api/v1/admin/notifications/dlq and replay after fixing channel credentials or provider issues."
+        - alert: NotificationDeliveryFailureRate
+          expr: |
+            (
+              sum(rate(agent_notification_deliveries_total{status=~"failed|dlq"}[10m]))
+              /
+              clamp_min(sum(rate(agent_notification_deliveries_total{status=~"sent|failed|dlq"}[10m])), 0.001)
+            ) > 0.1
+          for: 10m
+          labels:
+            severity: warning
+            tier: l9-observability
+          annotations:
+            summary: "Notification webhook failure rate exceeds 10%"
+            description: "One or more Slack/Telegram/Zalo channels are failing repeatedly; check circuit breaker state and provider status."

@@ -1,0 +1,43 @@
+# ==============================================================================
+# Canonical Alertmanager Configuration
+# ------------------------------------------------------------------------------
+# Routes Prometheus alerts to the internal-only AIAgent webhook bridge, which
+# fans out formatted notifications to Slack, Telegram, and Zalo with dedup,
+# rate limiting, circuit breaking, and DLQ durability.
+# ==============================================================================
+global:
+  resolve_timeout: 5m
+
+route:
+  receiver: agentic-webhook-bridge
+  group_by: ["alertname", "tier", "severity"]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    - matchers:
+        - severity = "critical"
+      receiver: agentic-webhook-bridge
+      repeat_interval: 1h
+    - matchers:
+        - severity = "warning"
+      receiver: agentic-webhook-bridge
+      repeat_interval: 4h
+
+inhibit_rules:
+  - source_matchers:
+      - alertname = "APIErrorBudgetFastBurn"
+    target_matchers:
+      - alertname = "HighAPIErrorRate"
+    equal: ["tier"]
+
+receivers:
+  - name: agentic-webhook-bridge
+    webhook_configs:
+      - url: "http://agentic-api-svc:8000/api/v1/webhooks/alertmanager"
+        send_resolved: true
+        max_alerts: 50
+        http_config:
+          authorization:
+            type: Bearer
+            credentials_file: /etc/alertmanager/secrets/webhook_token

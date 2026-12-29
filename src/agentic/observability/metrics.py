@@ -251,3 +251,40 @@ CHAT_ASYNC_WORKERS_ALIVE = Gauge(
     "agent_chat_async_workers_alive",
     "Number of live async chat worker tasks",
 )
+
+# --- Outbound notification & webhook alerting metrics -----------------------
+
+NOTIFICATION_ENQUEUED_TOTAL = Counter(
+    "agent_notification_enqueued_total",
+    "Total notification events accepted into the outbound queue",
+    ["event_type", "severity"],
+)
+
+NOTIFICATION_DELIVERIES_TOTAL = Counter(
+    "agent_notification_deliveries_total",
+    "Outbound notification delivery outcomes per channel and event type",
+    ["channel", "status", "event_type"],
+)
+
+NOTIFICATION_DELIVERY_DURATION = Histogram(
+    "agent_notification_delivery_duration_seconds",
+    "Wall-clock latency of outbound notification webhook requests",
+    ["channel", "status"],
+    buckets=(0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0),
+)
+
+NOTIFICATION_QUEUE_DEPTH = Gauge(
+    "agent_notification_queue_depth",
+    "Number of pending notifications waiting in the outbound stream",
+)
+
+NOTIFICATION_DLQ_DEPTH = Gauge(
+    "agent_notification_dlq_depth",
+    "Number of failed notifications stored in the dead-letter stream",
+)
+
+NOTIFICATION_CHANNEL_CIRCUIT_OPEN = Gauge(
+    "agent_notification_channel_circuit_open",
+    "Whether a notification channel circuit breaker is currently open (1=open, 0=closed)",
+    ["channel"],
+)

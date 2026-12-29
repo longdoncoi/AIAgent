@@ -32,6 +32,7 @@ resources:
   - tempo.yaml
   - loki.yaml
   - prometheus.yaml
+  - alertmanager.yaml
   - grafana.yaml
   - observability-configmaps.yaml
   - monitoring.yaml

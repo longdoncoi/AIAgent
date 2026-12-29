@@ -200,7 +200,7 @@ def test_observability_images_are_digest_pinned_and_hardened() -> None:
     for image in compose_images:
         assert re.search(r"@sha256:[0-9a-f]{64}$", image), f"unpinned compose image: {image}"
 
-    for manifest in ("otel-collector.yaml", "tempo.yaml", "loki.yaml", "prometheus.yaml", "grafana.yaml"):
+    for manifest in ("otel-collector.yaml", "tempo.yaml", "loki.yaml", "prometheus.yaml", "alertmanager.yaml", "grafana.yaml"):
         docs = _load_yaml_docs(K8S_DIR / manifest)
         workload = next(d for d in docs if d.get("kind") in {"Deployment", "StatefulSet"})
         pod_spec = workload["spec"]["template"]["spec"]
@@ -259,3 +259,58 @@ def test_observability_configmaps_mirror_canonical_files() -> None:
     ).read_text(encoding="utf-8")
     for path in (GRAFANA_DIR / "dashboards").glob("*.json"):
         assert cms["grafana-dashboards"]["data"][path.name] == path.read_text(encoding="utf-8")
+
+
+def test_alertmanager_config_secrets_and_least_privilege() -> None:
+    canonical = yaml.safe_load(
+        (ROOT / "deploy" / "monitoring" / "alertmanager.yaml").read_text(encoding="utf-8")
+    )
+    am_docs = _load_yaml_docs(K8S_DIR / "alertmanager.yaml")
+    cm = next(
+        d
+        for d in am_docs
+        if d.get("kind") == "ConfigMap" and d["metadata"]["name"] == "alertmanager-config"
+    )
+    assert canonical == yaml.safe_load(cm["data"]["alertmanager.yaml"])
+
+    external_docs = _load_yaml_docs(K8S_DIR / "external-secret.yaml")
+    targets = {
+        d["spec"]["target"]["name"]: {item["secretKey"] for item in d["spec"].get("data", [])}
+        for d in external_docs
+        if d.get("kind") == "ExternalSecret"
+    }
+    webhook_secrets = {
+        "ALERTMANAGER_WEBHOOK_TOKEN",
+        "SLACK_WEBHOOK_URL",
+        "TELEGRAM_BOT_TOKEN",
+        "ZALO_BOT_TOKEN",
+        "ZALO_OA_ACCESS_TOKEN",
+        "ZALO_OA_REFRESH_TOKEN",
+        "ZALO_OA_APP_SECRET",
+    }
+    assert webhook_secrets.issubset(targets["agentic-api-secrets"])
+    assert "webhook_token" in targets["alertmanager-webhook-secret"]
+    for non_api in (
+        "agentic-chat-worker-secrets",
+        "agentic-chat-secrets",
+        "agentic-rag-secrets",
+        "agentic-coding-secrets",
+        "agentic-mcp-secrets",
+        "agentic-temporal-secrets",
+        "agentic-maintenance-secrets",
+    ):
+        assert targets[non_api].isdisjoint(webhook_secrets), f"{non_api} leaked webhook secret"
+
+    configmap_text = (K8S_DIR / "configmap-secrets.yaml").read_text(encoding="utf-8")
+    for secret_key in webhook_secrets:
+        assert secret_key not in configmap_text
+
+    netpols = {
+        d["metadata"]["name"]: d
+        for d in _load_yaml_docs(K8S_DIR / "network-policy.yaml")
+        if d.get("kind") == "NetworkPolicy"
+    }
+    assert "allow-alertmanager" in netpols
+    ingress = yaml.safe_load((K8S_DIR / "ingress.yaml").read_text(encoding="utf-8"))
+    ingress_paths = [p["path"] for p in ingress["spec"]["rules"][0]["http"]["paths"]]
+    assert not any("webhook" in p for p in ingress_paths)

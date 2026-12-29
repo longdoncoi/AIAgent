@@ -427,6 +427,29 @@ async def hitl_node(state: AgentState) -> dict[str, Any]:
             await asyncio.to_thread(_release_pending_slot, pending_key)
             await asyncio.to_thread(_record_pending_delta, -1)
             raise
+        try:
+            from src.agentic.core.config import get_settings
+            from src.agentic.core.providers import emit_registered_notification
+
+            base_url = (get_settings().notification_public_app_url or "").rstrip("/")
+            action_url = f"{base_url}/approvals/{pending_record['thread_id']}" if base_url else None
+            await emit_registered_notification(
+                event_type="hitl_pending",
+                severity="warning",
+                title="HITL approval required",
+                summary=f"Step '{high_risk_step.id}' ({high_risk_step.agent}) is paused waiting for supervisor approval.",
+                source="orchestrator.hitl",
+                tenant_id=pending_record["tenant_id"],
+                thread_id=pending_record["thread_id"],
+                step_id=high_risk_step.id,
+                action_url=action_url,
+                metadata={
+                    "agent": high_risk_step.agent,
+                    "risk_level": high_risk_step.risk_level,
+                },
+            )
+        except Exception:
+            logger.debug("Skipping hitl_pending notification emit", exc_info=True)
         raise
     except Exception:
         if not decremented:
@@ -492,6 +515,28 @@ async def hitl_node(state: AgentState) -> dict[str, Any]:
             for s in updated_plan.steps
         ]
         updated_plan = updated_plan.model_copy(update={"steps": updated_steps})
+
+    from src.agentic.core.providers import emit_registered_notification
+
+    try:
+        decision_label = "approved" if approved else "rejected"
+        await emit_registered_notification(
+            event_type="hitl_decision",
+            severity="info",
+            title=f"HITL decision: {decision_label}",
+            summary=f"Step '{high_risk_step.id}' was {decision_label} by supervisor.",
+            source="orchestrator.hitl",
+            tenant_id=str(state.metadata.get("tenant_id") or "") or None,
+            thread_id=state.thread_id,
+            step_id=high_risk_step.id,
+            metadata={
+                "agent": high_risk_step.agent,
+                "decision": decision_label,
+                "risk_level": high_risk_step.risk_level,
+            },
+        )
+    except Exception:
+        logger.debug("Skipping hitl_decision notification emit", exc_info=True)
 
     from src.agentic.orchestrator.hitl_state_machine import HITLStateMachine
 

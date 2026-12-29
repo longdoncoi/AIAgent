@@ -1,0 +1,172 @@
+# ==============================================================================
+# Alertmanager v0.28.0: ServiceAccount + ConfigMap + StatefulSet + Service
+# ------------------------------------------------------------------------------
+# Canonical config: deploy/monitoring/alertmanager.yaml
+# Internal-only bridge to agentic-api-svc:8000/api/v1/webhooks/alertmanager.
+# ==============================================================================
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: alertmanager-sa
+  namespace: agentic-platform
+  labels:
+    app: alertmanager
+    tier: l9-observability
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: alertmanager-config
+  namespace: agentic-platform
+  labels:
+    app: alertmanager
+    tier: l9-observability
+data:
+  alertmanager.yaml: |
+    global:
+      resolve_timeout: 5m
+
+    route:
+      receiver: agentic-webhook-bridge
+      group_by: ["alertname", "tier", "severity"]
+      group_wait: 30s
+      group_interval: 5m
+      repeat_interval: 4h
+      routes:
+        - matchers:
+            - severity = "critical"
+          receiver: agentic-webhook-bridge
+          repeat_interval: 1h
+        - matchers:
+            - severity = "warning"
+          receiver: agentic-webhook-bridge
+          repeat_interval: 4h
+
+    inhibit_rules:
+      - source_matchers:
+          - alertname = "APIErrorBudgetFastBurn"
+        target_matchers:
+          - alertname = "HighAPIErrorRate"
+        equal: ["tier"]
+
+    receivers:
+      - name: agentic-webhook-bridge
+        webhook_configs:
+          - url: "http://agentic-api-svc:8000/api/v1/webhooks/alertmanager"
+            send_resolved: true
+            max_alerts: 50
+            http_config:
+              authorization:
+                type: Bearer
+                credentials_file: /etc/alertmanager/secrets/webhook_token
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: alertmanager
+  namespace: agentic-platform
+  labels:
+    app: alertmanager
+    tier: l9-observability
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  serviceName: alertmanager-svc
+  replicas: 1
+  selector:
+    matchLabels:
+      app: alertmanager
+  template:
+    metadata:
+      labels:
+        app: alertmanager
+        tier: l9-observability
+    spec:
+      serviceAccountName: alertmanager-sa
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: alertmanager
+          image: prom/alertmanager:v0.28.0@sha256:d5155cfac40a6d9250ffc97c19db2c5e190c7bc57c6b67125c94903358f8c7d8
+          imagePullPolicy: IfNotPresent
+          args:
+            - "--config.file=/etc/alertmanager/alertmanager.yaml"
+            - "--storage.path=/alertmanager"
+          ports:
+            - name: http
+              containerPort: 9093
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 65534
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "64Mi"
+            limits:
+              cpu: "250m"
+              memory: "256Mi"
+          livenessProbe:
+            httpGet:
+              path: /-/healthy
+              port: 9093
+            initialDelaySeconds: 15
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /-/ready
+              port: 9093
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          volumeMounts:
+            - name: config
+              mountPath: /etc/alertmanager/alertmanager.yaml
+              subPath: alertmanager.yaml
+              readOnly: true
+            - name: webhook-token
+              mountPath: /etc/alertmanager/secrets
+              readOnly: true
+            - name: data
+              mountPath: /alertmanager
+      volumes:
+        - name: config
+          configMap:
+            name: alertmanager-config
+        - name: webhook-token
+          secret:
+            secretName: alertmanager-webhook-secret
+            items:
+              - key: webhook_token
+                path: webhook_token
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: alertmanager-svc
+  namespace: agentic-platform
+  labels:
+    app: alertmanager
+    tier: l9-observability
+spec:
+  type: ClusterIP
+  selector:
+    app: alertmanager
+  ports:
+    - name: http
+      port: 9093
+      targetPort: 9093
+      protocol: TCP

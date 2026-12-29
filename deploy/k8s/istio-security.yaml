@@ -42,6 +42,15 @@ spec:
             ports: ["8000"]
             methods: ["GET"]
             paths: ["/metrics"]
+    - from:
+        - source:
+            principals:
+              - "cluster.local/ns/agentic-platform/sa/alertmanager-sa"
+      to:
+        - operation:
+            ports: ["8000"]
+            methods: ["POST"]
+            paths: ["/api/v1/webhooks/alertmanager"]
 ---
 # ------------------------------------------------------------------------------
 # 2. AuthorizationPolicy: L1 API / Temporal Worker & Prometheus to L3 Sub-Agents
@@ -257,3 +266,25 @@ spec:
         - operation:
             ports: ["3000"]
             methods: ["GET", "POST", "PUT", "DELETE"]
+---
+apiVersion: security.istio.io/v1beta1
+kind: AuthorizationPolicy
+metadata:
+  name: allow-alertmanager-access
+  namespace: agentic-platform
+spec:
+  selector:
+    matchLabels:
+      app: alertmanager
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            principals:
+              - "cluster.local/ns/agentic-platform/sa/prometheus-sa"
+        - source:
+            namespaces: ["monitoring"]
+      to:
+        - operation:
+            ports: ["9093"]
+            methods: ["GET", "POST"]
