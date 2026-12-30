@@ -6,6 +6,6 @@
 - Preserve user edits. Limit hunks to scope. Check `git diff --check` and status. Guidance ≤200 lines/file. Check links and affected doc tests.
 - Python 3.12, Pydantic v2, async I/O, asyncio.to_thread for blocking work. `uv run --no-sync pytest <node> -q --no-cov` + `make lint` (Ruff, strict mypy, architecture). Full `make test` at handoff/PR.
 - Isolate core. api → orchestrator → agents → tools/rag → memory/llm/workflows.
-- A2A SDK JSON-RPC 2.0 + Ed25519 + tenant_id. MCP ≥2 MCPServer /mcp, default deny, two-phase HITL. OpenAI clients via LiteLLM Proxy (no litellm SDK).
+- A2A SDK JSON-RPC 2.0 + Ed25519 + tenant_id. MCP ≥2 MCPServer /mcp, default deny, two-phase HITL. Pinned `litellm` SDK Router (`src/agentic/llm/router.py`, no `1.82.7`/`1.82.8`/`1.107.0`, `LITELLM_LOCAL_MODEL_COST_MAP=True`, `telemetry=False`).
 - Staging/production fail closed on auth/RBAC/rate limits. AUTO_RUN_MIGRATIONS=false, prepare_threshold=None, redis-state (noeviction) separate from redis-cache.
 - Never fake eval-release or release-board.json. Update .memory/activeContext.md only at milestones.

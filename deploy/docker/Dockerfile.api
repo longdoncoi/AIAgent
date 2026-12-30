@@ -32,7 +32,10 @@ FROM ${PYTHON_RUNTIME} AS runtime
 WORKDIR /app
 
 COPY --from=builder --chown=65532:65532 /opt/venv /opt/venv
-ENV PATH="/opt/venv/bin:$PATH"
+ENV PATH="/opt/venv/bin:$PATH" \
+    LITELLM_LOCAL_MODEL_COST_MAP=True \
+    LITELLM_TELEMETRY=False \
+    LITELLM_LOG=ERROR
 
 COPY --chown=65532:65532 . /app
 

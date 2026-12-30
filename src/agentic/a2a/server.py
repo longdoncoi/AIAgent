@@ -119,12 +119,34 @@ def create_a2a_server(
         checks: dict[str, str] = {}
         is_ready = True
         if settings.require_model_gateway_ready:
-            parsed = urlparse(settings.litellm_base_url)
-            gw_ok = await asyncio.to_thread(
-                executor_module._tcp_reachable,
-                parsed.hostname or "localhost",
-                parsed.port or (443 if parsed.scheme == "https" else 80),
-            )
+            from src.agentic.core.providers import get_registered_model_endpoints
+
+            try:
+                model_eps = [
+                    ep
+                    for ep in get_registered_model_endpoints(settings)
+                    if getattr(ep, "role", "") in {"primary", "backup"}
+                ]
+            except RuntimeError:
+                model_eps = []
+            if model_eps:
+                seen: set[tuple[str, int]] = set()
+                gw_ok = False
+                for ep in model_eps:
+                    hp = (ep.host, ep.port)
+                    if hp in seen:
+                        continue
+                    seen.add(hp)
+                    if await asyncio.to_thread(executor_module._tcp_reachable, ep.host, ep.port):
+                        gw_ok = True
+                        break
+            else:
+                parsed = urlparse(settings.litellm_base_url)
+                gw_ok = await asyncio.to_thread(
+                    executor_module._tcp_reachable,
+                    parsed.hostname or "localhost",
+                    parsed.port or (443 if parsed.scheme == "https" else 80),
+                )
             checks["model_gateway"] = "ok" if gw_ok else "offline"
             if not gw_ok:
                 is_ready = False

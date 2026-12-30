@@ -11,40 +11,72 @@ data:
       max_budget: 500.0
       budget_duration: 30d
       enforce_budget_on_fallbacks: true
+
     litellm_settings:
       drop_params: true
+      telemetry: false
+      set_verbose: false
+
     model_list:
       - model_name: reasoning-llm
         litellm_params:
           model: openai/Qwen/Qwen2.5-72B-Instruct
           api_base: os.environ/REASONING_LLM_API_BASE
-          api_key: sk-vllm-dummy
+          api_key: os.environ/VLLM_API_KEY
+          max_budget: 200.0
+          budget_duration: 30d
+
       - model_name: fast-llm
         litellm_params:
           model: openai/Qwen/Qwen2.5-14B-Instruct
           api_base: os.environ/FAST_LLM_API_BASE
-          api_key: sk-llama-dummy
+          api_key: os.environ/LLAMA_API_KEY
+          max_budget: 150.0
+          budget_duration: 30d
+
+      - model_name: guardrail-llm
+        litellm_params:
+          model: openai/Qwen/Qwen2.5-14B-Instruct
+          api_base: os.environ/FAST_LLM_API_BASE
+          api_key: os.environ/LLAMA_API_KEY
+          timeout: 5.0
+          max_budget: 20.0
+          budget_duration: 30d
+
       - model_name: coding-llm
         litellm_params:
           model: openai/Qwen/Qwen2.5-Coder-32B-Instruct
           api_base: os.environ/CODING_LLM_API_BASE
-          api_key: sk-vllm-dummy
+          api_key: os.environ/VLLM_API_KEY
+          max_budget: 100.0
+          budget_duration: 30d
+
       - model_name: llama-chat-backup
         litellm_params:
           model: openai/llama-server
           api_base: os.environ/LLAMA_BACKUP_API_BASE
-          api_key: sk-llama-dummy
+          api_key: os.environ/LLAMA_API_KEY
+          max_budget: 25.0
+          budget_duration: 30d
+
       - model_name: text-embedding-bge
         litellm_params:
           model: openai/BAAI/bge-m3
           api_base: os.environ/EMBEDDING_API_BASE
-          api_key: sk-embed-dummy
+          api_key: os.environ/EMBEDDING_API_KEY
+          max_budget: 25.0
+          budget_duration: 30d
+
     router_settings:
       routing_strategy: least-busy
-      num_retries: 2
-      timeout: 60.0
+      num_retries: 1
+      retry_after: 1
+      timeout: 30.0
       allowed_fails: 3
+      cooldown_time: 30
+      enable_pre_call_checks: true
       fallbacks:
-        - reasoning-llm: [llama-chat-backup]
-        - coding-llm: [llama-chat-backup]
-        - fast-llm: [llama-chat-backup]
+        - reasoning-llm: ["llama-chat-backup"]
+        - coding-llm: ["llama-chat-backup"]
+        - fast-llm: ["llama-chat-backup"]
+        - guardrail-llm: ["llama-chat-backup"]

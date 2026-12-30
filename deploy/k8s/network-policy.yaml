@@ -84,7 +84,16 @@ spec:
       ports:
         - {protocol: TCP, port: 5432}
         - {protocol: TCP, port: 6432}
-    # Stateful infrastructure / model gateway / telemetry inside cluster CIDR.
+    - to:
+        - podSelector:
+            matchLabels:
+              tier: l7-serving
+      ports:
+        - {protocol: TCP, port: 8001}  # vLLM reasoning (GPU)
+        - {protocol: TCP, port: 8002}  # vLLM coding (GPU)
+        - {protocol: TCP, port: 8080}  # llama.cpp fast / fallback (CPU)
+        - {protocol: TCP, port: 8081}  # Embedding service
+    # Stateful infrastructure / model serving / telemetry inside cluster CIDR.
     - to:
         - ipBlock:
             cidr: 10.0.0.0/8
@@ -93,9 +102,11 @@ spec:
         - {protocol: TCP, port: 5432}  # postgres-svc direct (migrations)
         - {protocol: TCP, port: 6379}  # Redis
         - {protocol: TCP, port: 6333}  # Qdrant
-        - {protocol: TCP, port: 4000}  # LiteLLM
         - {protocol: TCP, port: 4317}  # OTel Collector
         - {protocol: TCP, port: 7233}  # Temporal Frontend gRPC
+        - {protocol: TCP, port: 8001}  # vLLM reasoning (GPU)
+        - {protocol: TCP, port: 8002}  # vLLM coding (GPU)
+        - {protocol: TCP, port: 8080}  # llama.cpp fast / fallback (CPU)
         - {protocol: TCP, port: 8081}  # Embedding service (/readyz probe)
         - {protocol: TCP, port: 443}   # Internal OIDC / IdP JWKS endpoints
     # External OIDC / IdP JWKS egress over TLS (blocks RFC1918 and cloud metadata SSRF).
@@ -142,11 +153,23 @@ spec:
         - {protocol: TCP, port: 9102}
   egress:
     - to:
+        - podSelector:
+            matchLabels:
+              tier: l7-serving
+      ports:
+        - {protocol: TCP, port: 8001}  # vLLM reasoning (GPU)
+        - {protocol: TCP, port: 8002}  # vLLM coding (GPU)
+        - {protocol: TCP, port: 8080}  # llama.cpp fast / fallback (CPU)
+        - {protocol: TCP, port: 8081}  # Embedding service
+    - to:
         - ipBlock:
             cidr: 10.0.0.0/8
             except: ["169.254.169.254/32"]
       ports:
-        - {protocol: TCP, port: 4000}  # LiteLLM
+        - {protocol: TCP, port: 8001}  # vLLM reasoning (GPU)
+        - {protocol: TCP, port: 8002}  # vLLM coding (GPU)
+        - {protocol: TCP, port: 8080}  # llama.cpp fast / fallback (CPU)
+        - {protocol: TCP, port: 8081}  # Embedding service
         - {protocol: TCP, port: 4317}  # OTel Collector
 ---
 # Allow RAG Agent to query Qdrant, Embedding Service, and Redis L2 cache.
@@ -695,6 +718,15 @@ spec:
         - {protocol: TCP, port: 5432}
         - {protocol: TCP, port: 6432}
     - to:
+        - podSelector:
+            matchLabels:
+              tier: l7-serving
+      ports:
+        - {protocol: TCP, port: 8001}  # vLLM reasoning (GPU)
+        - {protocol: TCP, port: 8002}  # vLLM coding (GPU)
+        - {protocol: TCP, port: 8080}  # llama.cpp fast / fallback (CPU)
+        - {protocol: TCP, port: 8081}  # Embedding service
+    - to:
         - ipBlock:
             cidr: 10.0.0.0/8
             except: ["169.254.169.254/32"]
@@ -702,9 +734,11 @@ spec:
         - {protocol: TCP, port: 5432}  # postgres-svc direct
         - {protocol: TCP, port: 6379}  # Redis (queue + state)
         - {protocol: TCP, port: 6333}  # Qdrant
-        - {protocol: TCP, port: 4000}  # LiteLLM
         - {protocol: TCP, port: 4317}  # OTel Collector
         - {protocol: TCP, port: 7233}  # Temporal Frontend gRPC
+        - {protocol: TCP, port: 8001}  # vLLM reasoning (GPU)
+        - {protocol: TCP, port: 8002}  # vLLM coding (GPU)
+        - {protocol: TCP, port: 8080}  # llama.cpp fast / fallback (CPU)
         - {protocol: TCP, port: 8081}  # Embedding service
 ---
 # Temporal worker needs Temporal gRPC (7233), A2A sub-agents, and RAG/DB datastores.

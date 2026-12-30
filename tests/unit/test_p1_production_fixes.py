@@ -24,7 +24,7 @@ from src.agentic.a2a.identity import sign_request, verify_request
 from src.agentic.core import lexical
 from src.agentic.core.config import get_settings
 from src.agentic.llm import gateway
-from src.agentic.llm.gateway import ModelCircuitBreaker, _PromptCachedChatOpenAI
+from src.agentic.llm.gateway import ModelCircuitBreaker, _PromptCachedLiteLLMRouter
 from src.agentic.memory import approval_store, data_lifecycle
 from src.agentic.memory.long_term import _validate_user_id
 from src.agentic.orchestrator.nodes import planner
@@ -45,8 +45,8 @@ from src.agentic.workflows import agent_workflow
 # ---------------------------------------------------------------------------
 
 
-class _CountingPromptModel(_PromptCachedChatOpenAI):
-    """ChatOpenAI test double whose generation count proves cache behaviour."""
+class _CountingPromptModel(_PromptCachedLiteLLMRouter):
+    """LiteLLM Router test double whose generation count proves cache behaviour."""
 
     _calls: int = PrivateAttr(default=0)
 
@@ -63,9 +63,7 @@ def test_prompt_cache_hits_only_for_plain_responses(monkeypatch: pytest.MonkeyPa
     cache = get_prompt_cache()
     cache.clear()
     model = _CountingPromptModel(
-        model="reasoning-llm",
-        api_key="test-key",
-        base_url="http://127.0.0.1:9/v1",
+        model_name="reasoning-llm",
         temperature=0.2,
         max_retries=0,
     )

@@ -987,7 +987,7 @@ async def test_planner_fallback_on_exception():
     )
 
     # 1. Structured planning exception fallback
-    with patch("src.agentic.llm.gateway.ChatOpenAI.with_structured_output") as mock_struct:
+    with patch("src.agentic.llm.gateway.LiteLLMRouterChatModel.with_structured_output") as mock_struct:
         mock_struct.side_effect = Exception("OpenAI API rate limit exceeded")
         res_state = await planner_node(state)
         assert "plan" in res_state
@@ -1027,7 +1027,7 @@ async def test_reflector_low_confidence_replan():
     mock_llm = MagicMock()
     mock_llm.ainvoke = AsyncMock(return_value=eval_res)
 
-    with patch("src.agentic.llm.gateway.ChatOpenAI.with_structured_output", return_value=mock_llm):
+    with patch("src.agentic.llm.gateway.LiteLLMRouterChatModel.with_structured_output", return_value=mock_llm):
         res_state = await reflector_node(state)
         assert len(res_state["reflection_notes"]) >= 1
         assert "REPLAN_REQUIRED" in res_state["reflection_notes"][0]

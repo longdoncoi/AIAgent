@@ -7,7 +7,7 @@ install:
 	uv pip install -e ".[dev]"
 
 infra-up:
-	docker compose -f deploy/docker/docker-compose.dev.yml up -d postgres qdrant redis neo4j litellm
+	docker compose -f deploy/docker/docker-compose.dev.yml up -d postgres qdrant redis neo4j
 
 infra-down:
 	docker compose -f deploy/docker/docker-compose.dev.yml down

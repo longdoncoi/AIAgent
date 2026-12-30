@@ -60,12 +60,26 @@ async def _rag_readiness() -> tuple[bool, dict[str, str]]:
             ok = False
 
     if settings.require_embedding_service:
-        parsed = urlparse(settings.litellm_base_url)
-        embed_ok = await asyncio.to_thread(
-            _check_tcp,
-            parsed.hostname or "localhost",
-            parsed.port or (443 if parsed.scheme == "https" else 80),
-        )
+        from src.agentic.llm.router import get_configured_endpoints
+
+        embed_host = ""
+        embed_port = 8081
+        try:
+            for ep in get_configured_endpoints(settings):
+                if ep.role == "embedding":
+                    embed_host, embed_port = ep.host, ep.port
+                    break
+        except RuntimeError:
+            pass
+        if not embed_host:
+            parsed = urlparse(
+                settings.embedding_api_base
+                or settings.llama_embed_base_url
+                or settings.litellm_base_url
+            )
+            embed_host = parsed.hostname or "localhost"
+            embed_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        embed_ok = await asyncio.to_thread(_check_tcp, embed_host, embed_port)
         checks["embedding_service"] = "ok" if embed_ok else "offline"
         if not embed_ok:
             ok = False

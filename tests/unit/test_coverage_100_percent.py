@@ -414,7 +414,7 @@ def test_llm_gateway_circuit_breaker_and_socket_probe():
     # loop and produced false negatives). Extra headers must still be passed.
     # The gateway instantiates its prompt-cache-aware subclass, not the base
     # ChatOpenAI symbol, so patch the effective constructor.
-    with patch("src.agentic.llm.gateway._PromptCachedChatOpenAI") as mock_chat:
+    with patch("src.agentic.llm.gateway._PromptCachedLiteLLMRouter") as mock_chat:
         get_llm(
             alias="fast-llm",
             extra_headers={"X-Custom": "val"},
@@ -667,7 +667,7 @@ def test_reranker_and_retriever_branches(tmp_path: Path):
     mock_sock.__enter__.return_value = mock_sock
     with (
         patch("socket.create_connection", return_value=mock_sock),
-        patch("llama_index.embeddings.openai.OpenAIEmbedding"),
+        patch("src.agentic.rag.embedding.LiteLLMRouterEmbedding"),
     ):
         pass  # Socket probe branch exercised
 

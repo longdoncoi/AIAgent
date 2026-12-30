@@ -570,7 +570,7 @@ def test_rag_ingestion_sample_docs_and_active_server(tmp_path):
     with (
         patch("socket.create_connection", return_value=mock_conn),
         patch(
-            "llama_index.embeddings.openai.OpenAIEmbedding",
+            "src.agentic.rag.embedding.LiteLLMRouterEmbedding",
             return_value=MockEmbedding(embed_dim=768),
         ),
     ):

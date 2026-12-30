@@ -36,10 +36,8 @@ def test_circuit_breaker_failover_routing():
     try:
         gw._circuit_breaker = cb
         llm = get_llm(alias=alias)
-        # Failover still goes through LiteLLM with its credentials; only the
-        # per-call router alias changes to the validated llama.cpp backup.
-        assert llm.openai_api_base == settings.litellm_base_url
-        assert llm.openai_api_key.get_secret_value() == settings.litellm_api_key
+        # Failover stays inside the LiteLLM SDK Router; only the per-call
+        # model alias switches to the validated llama.cpp backup.
         assert llm.model_name == settings.default_reasoning_model
         routed = llm._apply_runtime_breaker({})
         assert routed["model"] == "llama-chat-backup"
@@ -50,7 +48,6 @@ def test_circuit_breaker_failover_routing():
         restored = llm._apply_runtime_breaker({})
         assert "model" not in restored
         normal_llm = get_llm(alias=alias)
-        assert normal_llm.openai_api_base == settings.litellm_base_url
         assert normal_llm.model_name == settings.default_reasoning_model
     finally:
         gw._circuit_breaker = orig_cb

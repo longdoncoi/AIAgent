@@ -71,8 +71,8 @@ metadata:
     tier: l9-observability
 data:
   agentic-overview-slo.json: "{\n  \"uid\": \"agentic-overview-slo\",\n  \"title\"\
-    : \"Agentic Platform — Overview & SLOs\",\n  \"tags\": [\"agentic\", \"slo\",\
-    \ \"overview\", \"promql\", \"logql\", \"traceql\"],\n  \"timezone\": \"browser\"\
+    : \"Agentic Platform \u2014 Overview & SLOs\",\n  \"tags\": [\"agentic\", \"slo\"\
+    , \"overview\", \"promql\", \"logql\", \"traceql\"],\n  \"timezone\": \"browser\"\
     ,\n  \"schemaVersion\": 39,\n  \"version\": 1,\n  \"refresh\": \"15s\",\n  \"\
     time\": { \"from\": \"now-1h\", \"to\": \"now\" },\n  \"templating\": {\n    \"\
     list\": [\n      {\n        \"name\": \"service_name\",\n        \"type\": \"\
@@ -178,7 +178,7 @@ data:
     \      \"expr\": \"{service_name=~\\\"$service_name\\\"} | json | level=~\\\"\
     ERROR|CRITICAL\\\"\"\n        }\n      ]\n    }\n  ]\n}\n"
   agentic-llm-finops.json: "{\n  \"uid\": \"agentic-llm-finops\",\n  \"title\": \"\
-    Agentic Platform — LLM, Tokens, FinOps & Resilience\",\n  \"tags\": [\"agentic\"\
+    Agentic Platform \u2014 LLM, Tokens, FinOps & Resilience\",\n  \"tags\": [\"agentic\"\
     , \"llm\", \"finops\", \"tokens\", \"traceql\"],\n  \"timezone\": \"browser\"\
     ,\n  \"schemaVersion\": 39,\n  \"version\": 1,\n  \"refresh\": \"15s\",\n  \"\
     time\": { \"from\": \"now-1h\", \"to\": \"now\" },\n  \"panels\": [\n    {\n \
@@ -227,12 +227,12 @@ data:
     ,\n          \"query\": \"{span.gen_ai.operation.name=\\\"chat\\\" && duration\
     \ > 2s}\",\n          \"limit\": 20\n        }\n      ]\n    }\n  ]\n}\n"
   agentic-rag-safety-hitl.json: "{\n  \"uid\": \"agentic-rag-safety-hitl\",\n  \"\
-    title\": \"Agentic Platform — RAG, Cache, Guardrails & HITL\",\n  \"tags\": [\"\
-    agentic\", \"rag\", \"cache\", \"guardrails\", \"hitl\"],\n  \"timezone\": \"\
-    browser\",\n  \"schemaVersion\": 39,\n  \"version\": 1,\n  \"refresh\": \"15s\"\
-    ,\n  \"time\": { \"from\": \"now-1h\", \"to\": \"now\" },\n  \"panels\": [\n \
-    \   {\n      \"id\": 1,\n      \"type\": \"timeseries\",\n      \"title\": \"\
-    RAG & Prompt Cache Hit Rate\",\n      \"datasource\": { \"type\": \"prometheus\"\
+    title\": \"Agentic Platform \u2014 RAG, Cache, Guardrails & HITL\",\n  \"tags\"\
+    : [\"agentic\", \"rag\", \"cache\", \"guardrails\", \"hitl\"],\n  \"timezone\"\
+    : \"browser\",\n  \"schemaVersion\": 39,\n  \"version\": 1,\n  \"refresh\": \"\
+    15s\",\n  \"time\": { \"from\": \"now-1h\", \"to\": \"now\" },\n  \"panels\":\
+    \ [\n    {\n      \"id\": 1,\n      \"type\": \"timeseries\",\n      \"title\"\
+    : \"RAG & Prompt Cache Hit Rate\",\n      \"datasource\": { \"type\": \"prometheus\"\
     , \"uid\": \"prometheus-uid\" },\n      \"gridPos\": { \"h\": 7, \"w\": 12, \"\
     x\": 0, \"y\": 0 },\n      \"fieldConfig\": { \"defaults\": { \"unit\": \"percentunit\"\
     , \"min\": 0, \"max\": 1 } },\n      \"targets\": [\n        {\n          \"refId\"\
@@ -311,11 +311,11 @@ data:
     , \"expr\": \"sum(rate(agent_tool_executions_total[5m])) by (tool_name, status)\"\
     \ }\n      ]\n    }\n  ]\n}\n"
   agentic-otel-pipeline.json: "{\n  \"uid\": \"agentic-otel-pipeline\",\n  \"title\"\
-    : \"Agentic Platform — OTel Collector & Backends Health\",\n  \"tags\": [\"agentic\"\
-    , \"otel\", \"collector\", \"loki\", \"tempo\", \"prometheus\"],\n  \"timezone\"\
-    : \"browser\",\n  \"schemaVersion\": 39,\n  \"version\": 1,\n  \"refresh\": \"\
-    15s\",\n  \"time\": { \"from\": \"now-1h\", \"to\": \"now\" },\n  \"panels\":\
-    \ [\n    {\n      \"id\": 1,\n      \"type\": \"timeseries\",\n      \"title\"\
+    : \"Agentic Platform \u2014 OTel Collector & Backends Health\",\n  \"tags\": [\"\
+    agentic\", \"otel\", \"collector\", \"loki\", \"tempo\", \"prometheus\"],\n  \"\
+    timezone\": \"browser\",\n  \"schemaVersion\": 39,\n  \"version\": 1,\n  \"refresh\"\
+    : \"15s\",\n  \"time\": { \"from\": \"now-1h\", \"to\": \"now\" },\n  \"panels\"\
+    : [\n    {\n      \"id\": 1,\n      \"type\": \"timeseries\",\n      \"title\"\
     : \"Receiver Accepted vs Refused (Spans / Metrics / Logs per s)\",\n      \"datasource\"\
     : { \"type\": \"prometheus\", \"uid\": \"prometheus-uid\" },\n      \"gridPos\"\
     : { \"h\": 7, \"w\": 12, \"x\": 0, \"y\": 0 },\n      \"targets\": [\n       \
@@ -413,17 +413,18 @@ data:
     \ > 0\n        for: 1m\n        labels:\n          severity: critical\n      \
     \    tier: l7-gateway\n        annotations:\n          summary: \"Model Circuit\
     \ Breaker tripped to CPU / Fallback endpoint\"\n          description: \"Primary\
-    \ reasoning-llm (GPU/vLLM) is unresponsive; traffic redirected to CPU fallback.\"\
-    \n\n      # 5. Excessive Pending HITL Approvals\n      # The old counter expression\
-    \ was never emitted and could never fire.\n      - alert: HighPendingApprovalsQueue\n\
-    \        expr: |\n          agent_hitl_pending_approvals > 10\n        for: 10m\n\
-    \        labels:\n          severity: warning\n          tier: l2-orchestration\n\
-    \        annotations:\n          summary: \"High volume of paused workflows waiting\
-    \ for Human-in-the-Loop review\"\n          description: \"Backlog of high-risk\
-    \ actions awaiting supervisor approval.\"\n\n      # 5b. Guard: surface a missing\
-    \ gauge instead of silently disabling the alert.\n      - alert: HITLPendingApprovalsMetricMissing\n\
-    \        expr: |\n          absent(agent_hitl_pending_approvals) == 1\n      \
-    \  for: 30m\n        labels:\n          severity: info\n          tier: l2-orchestration\n\
+    \ GPU/vLLM model alias (reasoning-llm/coding-llm) is unresponsive; traffic redirected\
+    \ to llama-chat-backup (CPU/llama.cpp).\"\n\n      # 5. Excessive Pending HITL\
+    \ Approvals\n      # The old counter expression was never emitted and could never\
+    \ fire.\n      - alert: HighPendingApprovalsQueue\n        expr: |\n         \
+    \ agent_hitl_pending_approvals > 10\n        for: 10m\n        labels:\n     \
+    \     severity: warning\n          tier: l2-orchestration\n        annotations:\n\
+    \          summary: \"High volume of paused workflows waiting for Human-in-the-Loop\
+    \ review\"\n          description: \"Backlog of high-risk actions awaiting supervisor\
+    \ approval.\"\n\n      # 5b. Guard: surface a missing gauge instead of silently\
+    \ disabling the alert.\n      - alert: HITLPendingApprovalsMetricMissing\n   \
+    \     expr: |\n          absent(agent_hitl_pending_approvals) == 1\n        for:\
+    \ 30m\n        labels:\n          severity: info\n          tier: l2-orchestration\n\
     \        annotations:\n          summary: \"HITL pending-approval gauge is not\
     \ exported\"\n          description: \"HighPendingApprovalsQueue cannot evaluate\
     \ until the gauge is instrumented.\"\n\n      # 5. RAG Cache Miss Ratio Spike\n\

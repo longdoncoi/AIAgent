@@ -132,21 +132,61 @@ async def readyz(request: Request = cast(Request, None)) -> Response:
         if not limiter_ok:
             is_healthy = False
 
-    # 3. Model Gateway Check (LiteLLM)
-    parsed_llm = urlparse(settings.litellm_base_url)
-    llm_host = parsed_llm.hostname or "localhost"
-    llm_port = parsed_llm.port or 4000
-    llm_ok = await _acheck_tcp_port(llm_host, llm_port, timeout=0.3)
-    checks["model_gateway"] = "ok" if llm_ok else "offline"
+    # 3. Model Serving Check (vLLM GPU primary + llama.cpp CPU fallback via LiteLLM SDK Router)
+    from src.agentic.llm.router import get_configured_endpoints
+
+    primary_ok = False
+    backup_ok = False
+    embed_ok = False
+    try:
+        endpoints = get_configured_endpoints(settings)
+    except RuntimeError:
+        endpoints = ()
+
+    if endpoints:
+        seen_hosts: set[tuple[str, int]] = set()
+        results_by_hp: dict[tuple[str, int], bool] = {}
+        for ep in endpoints:
+            hp = (ep.host, ep.port)
+            if hp not in seen_hosts:
+                seen_hosts.add(hp)
+                results_by_hp[hp] = await _acheck_tcp_port(ep.host, ep.port, timeout=0.3)
+        primary_eps = [ep for ep in endpoints if ep.role == "primary"]
+        backup_eps = [ep for ep in endpoints if ep.role == "backup"]
+        embed_eps = [ep for ep in endpoints if ep.role == "embedding"]
+        primary_ok = any(results_by_hp[(ep.host, ep.port)] for ep in primary_eps)
+        backup_ok = any(results_by_hp[(ep.host, ep.port)] for ep in backup_eps)
+        embed_ok = any(results_by_hp[(ep.host, ep.port)] for ep in embed_eps)
+        # Keep the pod Ready when CPU backup is alive during GPU failover.
+        llm_ok = primary_ok or backup_ok
+        checks["model_gateway_primary"] = "ok" if primary_ok else "offline"
+        checks["model_gateway_backup"] = "ok" if backup_ok else "offline"
+        checks["model_gateway"] = (
+            "ok" if primary_ok else ("degraded" if backup_ok else "offline")
+        )
+    else:
+        parsed_llm = urlparse(
+            getattr(settings, "vllm_base_url", "") or settings.litellm_base_url
+        )
+        llm_host = parsed_llm.hostname or "localhost"
+        llm_port = parsed_llm.port or (443 if parsed_llm.scheme == "https" else 8001)
+        llm_ok = await _acheck_tcp_port(llm_host, llm_port, timeout=0.3)
+        checks["model_gateway"] = "ok" if llm_ok else "offline"
+        embed_url = (
+            getattr(settings, "embedding_api_base", "")
+            or getattr(settings, "llama_embed_base_url", "")
+            or settings.litellm_base_url
+        )
+        parsed_embed = urlparse(embed_url)
+        embed_host = parsed_embed.hostname or "localhost"
+        embed_port = parsed_embed.port or (443 if parsed_embed.scheme == "https" else 8081)
+        embed_ok = await _acheck_tcp_port(embed_host, embed_port, timeout=0.3)
+
     if not llm_ok and settings.require_model_gateway_ready:
         is_healthy = False
 
     # 3b. Embedding service — a missing endpoint must never silently degrade
     # retrieval to constant mock vectors in production.
-    parsed_embed = urlparse(settings.litellm_base_url)
-    embed_host = parsed_embed.hostname or "localhost"
-    embed_port = parsed_embed.port or 4000
-    embed_ok = await _acheck_tcp_port(embed_host, embed_port, timeout=0.3)
     checks["embedding_service"] = "ok" if embed_ok else "offline"
     if settings.require_embedding_service and not embed_ok:
         is_healthy = False

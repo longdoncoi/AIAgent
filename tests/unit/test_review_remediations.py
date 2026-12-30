@@ -62,25 +62,62 @@ def test_k8s_serving_has_all_alias_backends_and_mounted_litellm_config() -> None
         for doc in docs
         if isinstance(doc, dict)
     }
-    for workload in ("vllm", "vllm-coding", "llama-fast", "llama-chat-backup", "litellm"):
+    for workload in ("vllm", "vllm-coding", "llama-fast", "llama-chat-backup", "embedding"):
         assert ("Deployment", workload) in resources
+    assert ("Deployment", "litellm") not in resources
 
     vllm = resources[("Deployment", "vllm")]["spec"]["template"]["spec"]["containers"][0]
     args = vllm["args"]
     assert "--enable-auto-tool-choice" in args
     assert "--tool-call-parser" in args
     assert "--enable-prefix-caching" in args
+    assert "--api-key" in args
     assert vllm["resources"]["limits"]["nvidia.com/gpu"] >= 1
+    assert vllm["readinessProbe"]["httpGet"]["path"] == "/health"
 
-    litellm = resources[("Deployment", "litellm")]["spec"]["template"]["spec"]["containers"][0]
-    assert "--config" in litellm["args"]
-    assert any(mount["mountPath"] == "/app/config.yaml" for mount in litellm["volumeMounts"])
+    backup = resources[("Deployment", "llama-chat-backup")]["spec"]["template"]["spec"]["containers"][0]
+    assert "--alias" in backup["args"] and "llama-server" in backup["args"]
+    assert "--jinja" in backup["args"]
+    assert "--ctx-size" in backup["args"]
+    assert backup["readinessProbe"]["httpGet"]["path"] == "/health"
+
+    netpol = resources[("NetworkPolicy", "allow-model-serving")]
+    allowed_ports = {
+        port["port"]
+        for rule in netpol["spec"]["ingress"]
+        for port in rule.get("ports", [])
+    }
+    assert {8001, 8002, 8080, 8081} <= allowed_ports
 
     cfg = yaml.safe_load((ROOT / "configs/litellm_config.yaml").read_text("utf-8"))
+    cm = yaml.safe_load((ROOT / "deploy/k8s/litellm-configmap.yaml").read_text("utf-8"))
+    cm_cfg = yaml.safe_load(cm["data"]["config.yaml"])
+    assert cm_cfg == cfg
     assert all(
         "localhost" not in model["litellm_params"]["api_base"]
         for model in cfg["model_list"]
     )
+    assert cfg["router_settings"]["cooldown_time"] >= 15
+    default_client_timeout = float(Settings.model_fields["llm_request_timeout_seconds"].default)
+    assert cfg["router_settings"]["timeout"] < default_client_timeout
+    assert {"guardrail-llm": ["llama-chat-backup"]} in cfg["router_settings"]["fallbacks"]
+
+    for deploy_file in ("deployment.yaml", "temporal-worker.yaml", "chat-worker.yaml"):
+        manifest_docs = list(
+            yaml.safe_load_all((ROOT / "deploy/k8s" / deploy_file).read_text("utf-8"))
+        )
+        for doc in manifest_docs:
+            if isinstance(doc, dict) and doc.get("kind") == "Deployment":
+                c0 = doc["spec"]["template"]["spec"]["containers"][0]
+                if "mcp" not in doc["metadata"]["name"]:
+                    assert any(
+                        m["mountPath"] == "/app/configs/litellm_config.yaml"
+                        for m in c0.get("volumeMounts", [])
+                    )
+
+    llama_sh = (ROOT / "deploy/serving/llamacpp-chat.sh").read_text("utf-8")
+    assert "--alias" in llama_sh and "llama-server" in llama_sh
+    assert "--jinja" in llama_sh
 
 
 @pytest.mark.asyncio

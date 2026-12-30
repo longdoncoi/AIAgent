@@ -22,7 +22,7 @@ from src.agentic.core.config import Settings
 from src.agentic.core.deadline import ExecutionDeadlineExceeded, ExecutionLeaseLost
 from src.agentic.core.retry_budget import retry_budget_scope
 from src.agentic.core.schemas import ApprovalRequest, ChatRequest, Decision
-from src.agentic.llm.gateway import _consume_llm_sdk_retry_from_headers
+from src.agentic.llm.sdk_chat_model import LiteLLMRouterChatModel
 from src.agentic.orchestrator.nodes.dispatch import dispatch_node
 from src.agentic.orchestrator.nodes.planner import planner_node
 from src.agentic.orchestrator.state import AgentState, Plan, Step
@@ -318,18 +318,13 @@ async def test_a4_retry_budget_enforced_across_a2a_stream_transport_and_llm_sdk(
             assert budget.used == 1
             assert budget.remaining == 0
 
-    # LLM SDK retry header tracking
+    # LiteLLM Router retry budget tracking
+    model = LiteLLMRouterChatModel(model_name="reasoning-llm", max_retries=2)
     with retry_budget_scope(max_retries=3) as llm_budget:
-        _consume_llm_sdk_retry_from_headers(
-            httpx.Request("POST", "http://llm/v1/chat", headers={"x-stainless-retry-count": "0"})
-        )
+        model._charge_retry_budget({"num_retries": 0})
         assert llm_budget.used == 0
-        _consume_llm_sdk_retry_from_headers(
-            httpx.Request("POST", "http://llm/v1/chat", headers={"x-stainless-retry-count": "1"})
-        )
-        _consume_llm_sdk_retry_from_headers(
-            httpx.Request("POST", "http://llm/v1/chat", headers={"x-stainless-retry-count": "2"})
-        )
+        model._charge_retry_budget({"num_retries": 1})
+        model._charge_retry_budget({"num_retries": 2})
         assert llm_budget.used == 2
         assert llm_budget.snapshot() == {"llm": 2}
 

@@ -951,34 +951,37 @@ def test_mcp_v2_official_symbols_stateless_wiring_and_sse_compatibility() -> Non
     assert mgr._resolve_streamable_transport("http://localhost:9002/custom") is False
 
 
-def test_litellm_openai_compatible_proxy_pattern_without_litellm_sdk() -> None:
-    import sys
+def test_litellm_sdk_router_production_contract() -> None:
     from pathlib import Path
 
     import yaml
     from langchain_core.language_models.chat_models import BaseChatModel
-    from langchain_openai import ChatOpenAI
 
     from src.agentic.llm.gateway import _FALLBACK_ALIAS, get_llm
+    from src.agentic.llm.router import BLOCKED_LITELLM_VERSIONS
+    from src.agentic.llm.sdk_chat_model import LiteLLMRouterChatModel
 
     root = Path(__file__).resolve().parents[2]
     pyproject = (root / "pyproject.toml").read_text(encoding="utf-8")
-    assert '"litellm' not in pyproject and "'litellm" not in pyproject
+    assert '"litellm==' in pyproject
+    assert "litellm[proxy]" not in pyproject
+    for bad_ver in BLOCKED_LITELLM_VERSIONS:
+        assert f"litellm=={bad_ver}" not in pyproject
 
     settings = get_settings()
     llm = get_llm(alias="reasoning-llm")
-    assert isinstance(llm, ChatOpenAI)
+    assert isinstance(llm, LiteLLMRouterChatModel)
     assert isinstance(llm, BaseChatModel)
-    assert llm.openai_api_base == settings.litellm_base_url
-    assert llm.openai_api_key is not None
-    assert llm.openai_api_key.get_secret_value() == settings.litellm_api_key
-    assert "litellm" not in sys.modules
+    assert llm.model_name == settings.default_reasoning_model
+    assert settings.litellm_local_model_cost_map is True
+    assert settings.litellm_telemetry is False
 
     cfg = yaml.safe_load((root / "configs" / "litellm_config.yaml").read_text(encoding="utf-8"))
     by_name = {entry["model_name"]: entry["litellm_params"] for entry in cfg["model_list"]}
     for alias in (
         "reasoning-llm",
         "fast-llm",
+        "guardrail-llm",
         "coding-llm",
         _FALLBACK_ALIAS,
         "text-embedding-bge",

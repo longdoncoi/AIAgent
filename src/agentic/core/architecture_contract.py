@@ -67,6 +67,7 @@ ALLOWED_EDGES: frozenset[tuple[str, str]] = frozenset(
         ("orchestrator", "workflows"),
         ("rag", "cache"),
         ("rag", "core"),
+        ("rag", "llm"),
         ("rag", "observability"),
         ("safety", "core"),
         ("safety", "llm"),

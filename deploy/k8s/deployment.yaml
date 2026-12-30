@@ -46,6 +46,9 @@ spec:
       volumes:
         - name: tmp
           emptyDir: {}
+        - name: litellm-config
+          configMap:
+            name: litellm-config
       containers:
         - name: api
           securityContext:
@@ -60,6 +63,10 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            - name: litellm-config
+              mountPath: /app/configs/litellm_config.yaml
+              subPath: config.yaml
+              readOnly: true
           image: ghcr.io/agentic-platform/api:IMMUTABLE_SHA_REQUIRED
           imagePullPolicy: IfNotPresent
           ports:
@@ -191,6 +198,9 @@ spec:
       volumes:
         - name: tmp
           emptyDir: {}
+        - name: litellm-config
+          configMap:
+            name: litellm-config
       containers:
         - name: chat-agent
           securityContext:
@@ -205,6 +215,10 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            - name: litellm-config
+              mountPath: /app/configs/litellm_config.yaml
+              subPath: config.yaml
+              readOnly: true
           image: ghcr.io/agentic-platform/agent:IMMUTABLE_SHA_REQUIRED
           env:
             - name: SERVICE_ROLE
@@ -334,6 +348,9 @@ spec:
         - name: rag-data
           persistentVolumeClaim:
             claimName: agentic-rag-data
+        - name: litellm-config
+          configMap:
+            name: litellm-config
       containers:
         - name: rag-agent
           securityContext:
@@ -355,6 +372,10 @@ spec:
             - name: rag-data
               mountPath: /app/data/index
               subPath: index
+              readOnly: true
+            - name: litellm-config
+              mountPath: /app/configs/litellm_config.yaml
+              subPath: config.yaml
               readOnly: true
           image: ghcr.io/agentic-platform/agent:IMMUTABLE_SHA_REQUIRED
           env:
@@ -496,6 +517,9 @@ spec:
       volumes:
         - name: tmp
           emptyDir: {}
+        - name: litellm-config
+          configMap:
+            name: litellm-config
       containers:
         - name: coding-agent
           securityContext:
@@ -510,6 +534,10 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            - name: litellm-config
+              mountPath: /app/configs/litellm_config.yaml
+              subPath: config.yaml
+              readOnly: true
           image: ghcr.io/agentic-platform/agent:IMMUTABLE_SHA_REQUIRED
           env:
             - name: SERVICE_ROLE

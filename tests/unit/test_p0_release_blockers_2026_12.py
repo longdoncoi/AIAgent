@@ -21,7 +21,7 @@ from src.agentic.llm import gateway
 from src.agentic.llm.gateway import (
     ModelCircuitBreaker,
     TokenMetricsCallbackHandler,
-    _PromptCachedChatOpenAI,
+    _PromptCachedLiteLLMRouter,
 )
 from src.agentic.memory import approval_store
 from src.agentic.memory.data_lifecycle import purge_user_data
@@ -42,7 +42,7 @@ class _FakeStrictSettings(Settings):
 # ---------------------------------------------------------------------------
 
 
-class _StreamingBreakerModel(_PromptCachedChatOpenAI):
+class _StreamingBreakerModel(_PromptCachedLiteLLMRouter):
     _calls: int = PrivateAttr(default=0)
     _seen_models: list[str | None] = PrivateAttr(default_factory=list)
 
@@ -70,9 +70,7 @@ async def test_streaming_ainvoke_evaluates_breaker_once_for_half_open_probe(
     monkeypatch.setattr(gateway, "_validate_fallback_alias", lambda settings, alias: "fast-llm")
 
     model = _StreamingBreakerModel(
-        model="reasoning-llm",
-        api_key="test-key",
-        base_url="http://127.0.0.1:9/v1",
+        model_name="reasoning-llm",
         streaming=True,
         temperature=0.0,
     )

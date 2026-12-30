@@ -57,9 +57,22 @@ class Settings(SettingsExtensions):
         ]
     )
 
-    # Model Serving & Gateway
+    # Model Serving & In-Process LiteLLM SDK Router
+    # litellm_base_url/litellm_api_key are retained for external eval runners
+    # (Promptfoo/RAGAS/release_config) while runtime inference uses litellm.Router.
     litellm_base_url: str = "http://localhost:4000/v1"
     litellm_api_key: str = "sk-dummy-key"
+    litellm_local_model_cost_map: bool = True
+    litellm_telemetry: bool = False
+    litellm_router_redis_enabled: bool = False
+    vllm_api_key: str = ""
+    llama_api_key: str = ""
+    embedding_api_key: str = ""
+    reasoning_llm_api_base: str = ""
+    fast_llm_api_base: str = ""
+    coding_llm_api_base: str = ""
+    llama_backup_api_base: str = ""
+    embedding_api_base: str = ""
     default_reasoning_model: str = "reasoning-llm"
     default_fast_model: str = "fast-llm"
     default_coding_model: str = "coding-llm"

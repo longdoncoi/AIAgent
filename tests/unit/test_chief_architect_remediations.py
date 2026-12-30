@@ -1285,7 +1285,7 @@ async def test_branch_coverage_deps_config_gateway_health_and_reflector(
         assert gw_mod.check_endpoint_reachability("127.0.0.1", 1, ttl=5.0) is False
         assert gw_mod.check_endpoint_reachability("127.0.0.1", 2, ttl=0.0) is False
 
-    chat_llm = gw_mod._PromptCachedChatOpenAI(model="x", openai_api_key="k", openai_api_base="http://localhost:4000/v1", temperature=0.9)
+    chat_llm = gw_mod._PromptCachedLiteLLMRouter(model_name="x", temperature=0.9)
     assert chat_llm._should_use_cache({}) is False
     assert chat_llm._cache_messages(123) is None
     assert chat_llm._cache_messages(SimpleNamespace(to_messages=lambda: ["m1"])) == ["m1"]

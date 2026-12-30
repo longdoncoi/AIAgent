@@ -68,7 +68,7 @@ def test_k8s_network_policies_include_api_readyz_and_rag_datastores() -> None:
         for rule in api_policy["spec"]["egress"]
         for port in rule.get("ports", [])
     }
-    assert {5432, 6379, 6333, 4000, 4317, 8081}.issubset(api_ports)
+    assert {5432, 6379, 6333, 4317, 8001, 8002, 8080, 8081}.issubset(api_ports)
 
     rag_policy = by_name["allow-rag-agent-datastores"]
     assert rag_policy["spec"]["podSelector"]["matchLabels"]["app"] == "agentic-rag-agent"

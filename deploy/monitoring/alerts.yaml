@@ -82,7 +82,7 @@ groups:
           tier: l7-gateway
         annotations:
           summary: "Model Circuit Breaker tripped to CPU / Fallback endpoint"
-          description: "Primary reasoning-llm (GPU/vLLM) is unresponsive; traffic redirected to CPU fallback."
+          description: "Primary GPU/vLLM model alias (reasoning-llm/coding-llm) is unresponsive; traffic redirected to llama-chat-backup (CPU/llama.cpp)."
 
       # 5. Excessive Pending HITL Approvals
       # The old counter expression was never emitted and could never fire.

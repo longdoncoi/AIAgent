@@ -717,10 +717,8 @@ async def test_llm_gateway_prompt_cache_callbacks_and_reload(
     )
     from src.agentic.llm import gateway
 
-    llm = gateway._PromptCachedChatOpenAI(
-        model="fast-llm",
-        api_key="test-key",
-        base_url="http://localhost:4000/v1",
+    llm = gateway._PromptCachedLiteLLMRouter(
+        model_name="fast-llm",
         temperature=0.1,
     )
     llm._cache_alias = "fast-llm"
@@ -793,7 +791,7 @@ async def test_llm_gateway_prompt_cache_callbacks_and_reload(
 
     fake_cache.get_response.return_value = None
     monkeypatch.setattr(
-        gateway.ChatOpenAI,
+        gateway.LiteLLMRouterChatModel,
         "invoke",
         lambda self, *_a, **_kw: AIMessage(content="fresh reply"),
     )

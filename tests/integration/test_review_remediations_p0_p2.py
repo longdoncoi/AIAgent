@@ -530,7 +530,7 @@ def test_p1_5_6_7_rag_cache_hardening_and_shared_scope(monkeypatch: pytest.Monke
         with (
             patch("src.agentic.cache.rag_cache.get_rag_cache", return_value=singleton),
             patch("src.agentic.rag.embedding.is_embedding_service_reachable", return_value=True),
-            patch("llama_index.embeddings.openai.OpenAIEmbedding", return_value=fake_real),
+            patch("src.agentic.rag.embedding.LiteLLMRouterEmbedding", return_value=fake_real),
         ):
             provider = configure_embedding_model(force=True)
         assert provider == "real"

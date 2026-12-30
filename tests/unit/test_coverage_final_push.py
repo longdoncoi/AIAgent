@@ -345,7 +345,7 @@ def test_hybrid_retriever_deep_branches(tmp_path: Path):
     with (
         patch("socket.create_connection", return_value=mock_sock),
         patch(
-            "llama_index.embeddings.openai.OpenAIEmbedding",
+            "src.agentic.rag.embedding.LiteLLMRouterEmbedding",
             return_value=MockEmbedding(embed_dim=768),
         ),
         patch(
@@ -647,7 +647,7 @@ def test_rag_retriever_remaining_lines(tmp_path: Path):
     with (
         patch("socket.create_connection", return_value=mock_sock),
         patch(
-            "llama_index.embeddings.openai.OpenAIEmbedding",
+            "src.agentic.rag.embedding.LiteLLMRouterEmbedding",
             return_value=MockEmbedding(embed_dim=1024),
         ),
         patch("src.agentic.rag.retriever.StorageContext.from_defaults"),

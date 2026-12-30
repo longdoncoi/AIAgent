@@ -44,6 +44,9 @@ spec:
         - name: rag-data
           persistentVolumeClaim:
             claimName: agentic-rag-data
+        - name: litellm-config
+          configMap:
+            name: litellm-config
       initContainers:
         - name: seed-rag-corpus
           image: ghcr.io/agentic-platform/agent:IMMUTABLE_SHA_REQUIRED
@@ -113,6 +116,10 @@ spec:
             - name: rag-data
               mountPath: /app/data/index
               subPath: index
+            - name: litellm-config
+              mountPath: /app/configs/litellm_config.yaml
+              subPath: config.yaml
+              readOnly: true
           resources:
             requests:
               cpu: "250m"

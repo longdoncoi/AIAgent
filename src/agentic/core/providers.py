@@ -17,6 +17,7 @@ _rag_cache_provider: Callable[[], typing.Any] | None = None
 _prompt_cache_provider: Callable[[], typing.Any] | None = None
 _docstore_purger: Callable[..., int] | None = None
 _notification_emitter: Callable[..., Awaitable[bool]] | None = None
+_model_endpoints_provider: Callable[[typing.Any], tuple[typing.Any, ...]] | None = None
 
 
 def register_postgres_pool_provider(provider: Callable[[], typing.Any]) -> None:
@@ -195,3 +196,18 @@ async def emit_registered_notification(**kwargs: typing.Any) -> bool:
     if _notification_emitter is None:
         return False
     return await _notification_emitter(**kwargs)
+
+
+def register_model_endpoints_provider(
+    provider: Callable[[typing.Any], tuple[typing.Any, ...]],
+) -> None:
+    """Register the LiteLLM Router endpoint resolver without coupling a2a -> llm."""
+    global _model_endpoints_provider
+    _model_endpoints_provider = provider
+
+
+def get_registered_model_endpoints(settings: typing.Any = None) -> tuple[typing.Any, ...]:
+    """Return resolved model endpoints from the registered router provider, if any."""
+    if _model_endpoints_provider is None:
+        return ()
+    return _model_endpoints_provider(settings)
