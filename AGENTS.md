@@ -1,11 +1,9 @@
-# AIAgent
+# AIAgent v2
 
-- Check `git status --short`. Questions/reviews are read-only. Search with scoped `rg -n`. Read matches and the nearest test. Expand only for a missing fact. Stop once the contract and check are clear.
-- Load the relevant `.agents/skills/<name>/SKILL.md` or use `.workflows/README.md`. Never preload .memory, .workflows or Architecture.md.
-- Measure before each code change. Resolve evidence gaps first. Repeat the same probe. Report each symbol, command/input, criterion, before → after with units/counts, test ID or redacted output, failures/skips. See `.workflows/coding-workflow.md`.
-- Preserve user edits. Limit hunks to scope. Check `git diff --check` and status. Guidance ≤200 lines/file. Check links and affected doc tests.
-- Python 3.12, Pydantic v2, async I/O, asyncio.to_thread for blocking work. `uv run --no-sync pytest <node> -q --no-cov` + `make lint` (Ruff, strict mypy, architecture). Full `make test` at handoff/PR.
-- Isolate core. api → orchestrator → agents → tools/rag → memory/llm/workflows.
-- A2A SDK JSON-RPC 2.0 + Ed25519 + tenant_id. MCP ≥2 MCPServer /mcp, default deny, two-phase HITL. Pinned `litellm` SDK Router (`src/agentic/llm/router.py`, no `1.82.7`/`1.82.8`/`1.107.0`, `LITELLM_LOCAL_MODEL_COST_MAP=True`, `telemetry=False`).
-- Staging/production fail closed on auth/RBAC/rate limits. AUTO_RUN_MIGRATIONS=false, prepare_threshold=None, redis-state (noeviction) separate from redis-cache.
-- Never fake eval-release or release-board.json. Update .memory/activeContext.md only at milestones.
+- Check `git status --short`. Questions/reviews are read-only. Search with scoped `rg -n`.
+- Strict Hexagonal DAG: `domain` ← `ports` ← `{orchestration, infrastructure}` ← `application` (`container.py` sole composition root) ← `entrypoints`. Verify with `uv run --no-sync python scripts/check_architecture.py --strict-v2`.
+- Python 3.12, Pydantic v2 nested `BaseSettings`, async I/O (`asyncio.to_thread` for blocking work). No global service locator (`providers.py` removed).
+- Keep all study & production stacks cleanly behind ports: `a2a-sdk`, FastMCP v2 + gVisor (`ConfigMap`, no etcd Secret), LlamaIndex + Qdrant hybrid + BGE-M3 + Neo4j/NetworkX KG, `AsyncPostgresSaver` + `RedisCheckpointer` (`jsonplus` default; `pickle_hmac` dev/study ONLY, blocked in strict envs), Redis Streams (`XREADGROUP`/`XAUTOCLAIM`/DLQ) + Temporal (`heartbeat_timeout`, `continue_as_new`, AES-256-GCM codec), `litellm==1.116.0` (no `1.82.7`/`1.82.8`/`1.107.0`, `LITELLM_LOCAL_MODEL_COST_MAP=True`, `telemetry=False`), Prompt/Semantic/KV Cache, BudgetGuard, Ed25519 HITL + Outbox, HMAC Audit Chain, OTel/Langfuse/LangSmith/Prometheus/Grafana/Loki/Tempo, Slack/Telegram/Zalo, RAGAS/DeepEval/Promptfoo, K8s/Istio/ArgoCD/ESO/CNPG/Chaos Mesh.
+- Staging/production fail closed on auth/RBAC/rate limits, `auto_run_migrations=false`, `prepare_threshold=None`, `redis-state` (`noeviction`) separate from `redis-cache` (`allkeys-lru`), `OTEL_HIDE_LLM_IO=true`.
+- Commands: `uv run --no-sync python scripts/check_architecture.py --strict-v2`, `uv run --no-sync ruff check src/ migrations/ scripts/check_architecture.py tests/v2/`, `uv run --no-sync mypy src/`, `uv run --no-sync pytest tests/v2/ -q --no-cov`.
+- Never fake `eval-release` or `release-board.json`. Check `git diff --check` before handoff.

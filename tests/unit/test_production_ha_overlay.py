@@ -83,7 +83,7 @@ def test_qdrant_is_a_three_node_replicated_cluster() -> None:
     env = {item["name"]: item.get("value") for item in container["env"]}
     assert env["QDRANT__CLUSTER__ENABLED"] == "true"
     assert env["QDRANT__CLUSTER__P2P__PORT"] == "6335"
-    assert env["QDRANT__CLUSTER__P2P__ENABLE_TLS"] == "false"
+    assert env["QDRANT__CLUSTER__P2P__ENABLE_TLS"] == "true"
     assert {port["name"] for port in container["ports"]} >= {"http", "grpc", "p2p"}
 
     # Every node needs an explicit --uri, and non-zero nodes need --bootstrap;

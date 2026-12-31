@@ -8,8 +8,8 @@ import socket
 from pathlib import Path
 from urllib.parse import urlparse
 
+from evals._v2_bridge import get_settings
 from evals.config_loader import load_eval_config, validate_generator_judge_separation
-from src.agentic.core.config import get_settings
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 PROXY_BANNER = "heuristic proxy — not a release-quality measurement"

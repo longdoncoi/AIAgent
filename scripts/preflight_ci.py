@@ -154,7 +154,7 @@ def main() -> int:
         ),
         (
             "Architecture contract",
-            ["uv", "run", "--no-sync", "python", "-m", "src.agentic.core.architecture_contract"],
+            ["uv", "run", "--no-sync", "python", "scripts/check_architecture.py", "--strict-v2"],
         ),
         (
             "Static security scan (bandit)",

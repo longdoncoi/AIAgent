@@ -31,6 +31,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 import yaml
 
+from evals._v2_bridge import get_settings
 from evals.answer_generator import PROXY_BANNER, release_blockers
 from evals.config_loader import PromptfooConfig, load_eval_config
 from evals.dataset_io import load_jsonl
@@ -55,7 +56,6 @@ from evals.report import (
     write_eval_report,
 )
 from evals.run_eval import resolve_mode
-from src.agentic.core.config import get_settings
 
 DEFAULT_PROMPTFOO_REPORT_PATH = PROJECT_ROOT / "evidence" / "prr" / "promptfoo-report.json"
 DEFAULT_PROMPTFOO_SMOKE_REPORT_PATH = (

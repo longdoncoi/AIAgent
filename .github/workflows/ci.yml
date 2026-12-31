@@ -71,8 +71,8 @@ jobs:
       - name: Type Check (mypy)
         run: uv run --no-sync mypy src/ evals/ scripts/
 
-      - name: Architecture Contract (layering, core isolation, cycles)
-        run: uv run --no-sync python -m src.agentic.core.architecture_contract
+      - name: Architecture Contract (strict v2 Hexagonal DAG, cycles, migrations)
+        run: uv run --no-sync python scripts/check_architecture.py --strict-v2
 
       - name: Static Security Scan (bandit High-Severity Gate)
         run: uv run --no-sync bandit -r src/ -lll -q
@@ -381,11 +381,9 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: Smoke-Verify Container Python Runtime (${{ matrix.component.name }})
-        # Verifies imports and stdlib quirks directly on the Chainguard Python runtime
-        # so runtime/CI Python version skew (3.12 CI vs Chainguard Python) cannot hide defects.
         run: |
           docker run --rm --entrypoint python ${{ matrix.component.name }}:local-test -c \
-            "import sys, dataclasses, src.agentic.core.config, src.agentic.safety.approvals; print('Runtime Python:', sys.version, 'has _MISSING_TYPE:', hasattr(dataclasses, '_MISSING_TYPE'))"
+            "import sys, src.agentic.domain.config, src.agentic.infrastructure.security.approvals; print('Runtime Python:', sys.version)"
 
       - name: Run Trivy Vulnerability Scanner
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0

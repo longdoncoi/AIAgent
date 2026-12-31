@@ -28,6 +28,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from langchain_core.messages import HumanMessage
 
+from evals._v2_bridge import (
+    AgentState,
+    asearch_policy,
+    get_policy_manager,
+    get_settings,
+    planner_node,
+)
 from evals.answer_generator import (
     PROXY_BANNER,
     gateway_reachable,
@@ -42,11 +49,6 @@ from evals.evaluators import (
     evaluate_ragas_faithfulness,
     evaluate_routing_accuracy,
 )
-from src.agentic.core.config import get_settings
-from src.agentic.orchestrator.nodes.planner import planner_node
-from src.agentic.orchestrator.state import AgentState
-from src.agentic.rag.tools import asearch_policy
-from src.agentic.safety.policy import get_policy_manager
 
 # Smoke-only thresholds. These are NOT production thresholds and are never used
 # by release mode. They exist so CI can detect gross regressions cheaply.

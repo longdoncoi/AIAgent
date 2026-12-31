@@ -826,7 +826,8 @@ spec:
       ports:
         - {protocol: TCP, port: 443}
 ---
-# Initial RAG bootstrap Job needs Qdrant (6333) and Embedding service (8081).
+# Initial RAG bootstrap Job needs Qdrant (6333), Embedding service (8081),
+# state Redis (6379 for ingestion lock/manifest), and OTLP (4317).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -844,5 +845,6 @@ spec:
             except: ["169.254.169.254/32"]
       ports:
         - {protocol: TCP, port: 6333}
+        - {protocol: TCP, port: 6379}
         - {protocol: TCP, port: 8081}
         - {protocol: TCP, port: 4317}

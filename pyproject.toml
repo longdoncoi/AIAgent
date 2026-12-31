@@ -115,8 +115,9 @@ ignore = [
 # Standalone runners intentionally bootstrap the repository root before imports.
 "evals/*.py" = ["E402"]
 # FastAPI evaluates dependency descriptors in function signatures by design.
-"src/agentic/api/deps.py" = ["B008"]
-"src/agentic/api/routes/*.py" = ["B008"]
+"src/agentic/entrypoints/http/*.py" = ["B008"]
+"src/agentic/entrypoints/a2a/*.py" = ["B008"]
+"src/agentic/entrypoints/mcp/*.py" = ["B008"]
 # Nested patch contexts make the intended mock lifetimes clearer in tests.
 "tests/**/*.py" = ["SIM117"]
 
@@ -139,6 +140,7 @@ skip_covered = false
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+pythonpath = ["."]
 testpaths = ["tests"]
 markers = [
     "live_e2e: requires a deployed stack (E2E_BASE_URL + E2E_BEARER_TOKEN)",
@@ -173,4 +175,4 @@ exclude-dependencies = ["orjson"]
 # >= 5.25 (CVE-2026-145808 fix) pulls huggingface-hub 2.x, which requires
 # click>=8.4.2 for its CLI. Override the stale upper bound so both stacks can
 # coexist in the strict release-gate environment.
-override-dependencies = ["click>=8.4.2,<9.0.0"]
+override-dependencies = ["click>=8.4.2,<9.0.0", "filelock>=4.3.0"]

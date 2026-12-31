@@ -49,7 +49,7 @@ services:
       retries: 5
 
   qdrant:
-    image: qdrant/qdrant:v1.12.1
+    image: qdrant/qdrant:v1.13.4
     container_name: agentic-qdrant
     ports:
       - "127.0.0.1:6333:6333"
@@ -60,6 +60,7 @@ services:
   neo4j:
     image: neo4j:5.26.0
     container_name: agentic-neo4j
+    profiles: ["kg", "full"]
     environment:
       # Dev-only credential; override via DEV_NEO4J_PASSWORD.
       NEO4J_AUTH: "neo4j/${DEV_NEO4J_PASSWORD:-local-dev-only-change-me}"
@@ -72,11 +73,24 @@ services:
 
   redis:
     image: redis:7.4-alpine
-    container_name: agentic-redis
+    container_name: agentic-redis-cache
+    command: ["redis-server", "--maxmemory-policy", "allkeys-lru"]
     ports:
       - "127.0.0.1:6379:6379"
     volumes:
       - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  redis-state:
+    image: redis:7.4-alpine
+    container_name: agentic-redis-state
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    ports:
+      - "127.0.0.1:6380:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s

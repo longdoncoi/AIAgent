@@ -19,6 +19,7 @@ from dataclasses import dataclass
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
+from evals._v2_bridge import get_settings
 from evals.prerequisites import (
     PROXY_BANNER,
     gateway_reachable,
@@ -26,7 +27,6 @@ from evals.prerequisites import (
     llm_judge_available,
     release_blockers,
 )
-from src.agentic.core.config import get_settings
 
 __all__ = [
     "PROXY_BANNER",
@@ -98,7 +98,7 @@ async def generate_answer(
     model_alias = alias or settings.eval_generator_model
     if llm_judge_available():
         try:
-            from src.agentic.llm.gateway import get_llm
+            from evals._v2_bridge import get_llm
 
             llm = get_llm(alias=model_alias, temperature=0.0, max_tokens=512, timeout=120.0)
             messages = [

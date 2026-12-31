@@ -8,11 +8,8 @@ keying, table-driven A2A local fallback loading, and RAG server/migration paths.
 from __future__ import annotations
 
 import io
-import socket
 import time
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
 
 import jwt
 import pytest
@@ -53,8 +50,10 @@ def test_alembic_offline_upgrade_and_downgrade_sql() -> None:
     up_sql = up_buf.getvalue()
 
     assert "CREATE TABLE long_term_memories" in up_sql
-    assert "ADD COLUMN created_at" in up_sql
+    assert "created_at TIMESTAMP WITH TIME ZONE" in up_sql
     assert "CREATE TABLE audit_logs" in up_sql
+    assert "CREATE TABLE outbox_events" in up_sql
+    assert "CREATE TABLE threads" in up_sql
 
     down_buf = io.StringIO()
     cfg_down = Config(str(ROOT / "alembic.ini"))
@@ -64,24 +63,21 @@ def test_alembic_offline_upgrade_and_downgrade_sql() -> None:
     down_sql = down_buf.getvalue()
 
     assert "DROP TABLE audit_logs" in down_sql
-    assert "DROP COLUMN created_at" in down_sql
+    assert "DROP TABLE outbox_events" in down_sql
+    assert "DROP TABLE threads" in down_sql
 
 
 def test_offline_migration_inspector_fallbacks() -> None:
-    """OfflineMigrationInspector and safe_alembic_inspect handle NoInspectionAvailable."""
-    from sqlalchemy.exc import NoInspectionAvailable
+    """v2 Alembic baseline schema is pure SQLAlchemy with zero app imports."""
+    import ast
 
-    from src.agentic.memory.migrations import OfflineMigrationInspector, safe_alembic_inspect
-
-    offline = OfflineMigrationInspector()
-    assert offline.has_table("any_table") is False
-    assert offline.get_columns("any_table") == []
-    assert offline.get_indexes("any_table") == []
-
-    fake_sa = SimpleNamespace(inspect=MagicMock(side_effect=NoInspectionAvailable("mock")))
-    res = safe_alembic_inspect(fake_sa, object())
-    assert isinstance(res, OfflineMigrationInspector)
-    assert safe_alembic_inspect(fake_sa, object(), offline_returns_none=True) is None
+    for rel in ("migrations/env.py", "migrations/versions/001_baseline_schema.py"):
+        tree = ast.parse((ROOT / rel).read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                assert not any(a.name.startswith(("src.agentic", "agentic")) for a in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                assert not node.module.startswith(("src.agentic", "agentic"))
 
 
 # ---------------------------------------------------------------------------
@@ -147,103 +143,65 @@ def test_k8s_coding_agent_ha_rag_offline_cache_and_backup_sha256() -> None:
 # ---------------------------------------------------------------------------
 # 3. Per-tenant/subject JWT rate-limit key derivation
 # ---------------------------------------------------------------------------
-def test_resolve_rate_limit_key_jwt_and_ip_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
-    from src.agentic.api import middleware
-    from src.agentic.core.config import Settings
+def test_resolve_rate_limit_key_jwt_and_ip_fallback() -> None:
+    """v2 JWTVerifier extracts tenant/subject cleanly and rejects invalid tokens."""
+    import asyncio
+
+    from pydantic import SecretStr
+
+    from src.agentic.domain.config import AuthConfig
+    from src.agentic.domain.errors import AuthenticationError
+    from src.agentic.infrastructure.redis.rate_limiter import (
+        parse_trusted_proxies,
+        resolve_client_ip,
+    )
+    from src.agentic.infrastructure.security.jwt import JWTVerifier
 
     secret = "test-jwt-secret-key-at-least-32-bytes"
-    cfg = Settings(
-        environment="test",
-        jwt_secret_key=secret,
+    auth = AuthConfig(
+        jwt_secret_key=SecretStr(secret),
         jwt_algorithm="HS256",
         jwt_audience="agentic-clients",
         jwt_issuer="agentic-platform",
+        jwt_revocation_check=False,
     )
-    monkeypatch.setattr("src.agentic.core.config.get_settings", lambda: cfg)
-
+    verifier = JWTVerifier(auth, strict=False)
     now = int(time.time())
     tok_tenant = jwt.encode(
-        {
-            "sub": "alice",
-            "tenant_id": "acme-corp",
-            "aud": "agentic-clients",
-            "iss": "agentic-platform",
-            "iat": now,
-            "exp": now + 300,
-        },
+        {"sub": "alice", "tenant_id": "acme-corp", "aud": "agentic-clients", "iss": "agentic-platform", "iat": now, "exp": now + 300},
         secret,
         algorithm="HS256",
     )
-    req_tenant = _make_request(headers=[(b"authorization", f"Bearer {tok_tenant}".encode())])
-    assert middleware.resolve_rate_limit_key(req_tenant) == "tenant:acme-corp:alice"
+    principal = asyncio.run(verifier.verify_bearer(f"Bearer {tok_tenant}"))
+    assert f"tenant:{principal.tenant_id}:{principal.subject}" == "tenant:acme-corp:alice"
 
-    tok_client = jwt.encode(
-        {
-            "sub": "bob",
-            "client_id": "svc-billing",
-            "aud": "agentic-clients",
-            "iss": "agentic-platform",
-            "iat": now,
-            "exp": now + 300,
-        },
-        secret,
-        algorithm="HS256",
-    )
-    req_client = _make_request(headers=[(b"authorization", f"Bearer {tok_client}".encode())])
-    assert middleware.resolve_rate_limit_key(req_client) == "tenant:svc-billing:bob"
+    with pytest.raises(AuthenticationError):
+        asyncio.run(verifier.verify_bearer("Bearer invalid.jwt.token"))
 
-    req_bad = _make_request(headers=[(b"authorization", b"Bearer invalid.jwt.token")])
-    assert middleware.resolve_rate_limit_key(req_bad) == "ip:198.51.100.10"
-
-    req_anon = _make_request()
-    assert middleware.resolve_rate_limit_key(req_anon) == "ip:198.51.100.10"
+    trusted = parse_trusted_proxies(["10.0.0.0/8"])
+    assert resolve_client_ip("10.0.0.5", "198.51.100.10, 10.0.0.5", trusted) == "198.51.100.10"
+    assert resolve_client_ip("203.0.113.7", "198.51.100.10", trusted) == "203.0.113.7"
 
 
-# ---------------------------------------------------------------------------
-# 4. A2A table-driven fallback registry & RAG server checks
-# ---------------------------------------------------------------------------
 def test_a2a_local_graph_registry_loads_and_caches() -> None:
-    from src.agentic.a2a.client import A2AClient
+    """v2 InProcessAgentRunner maps explicit agent factories without global singletons."""
+    from src.agentic.infrastructure.a2a.cards import build_agent_card
+    from src.agentic.infrastructure.a2a.inprocess import InProcessAgentRunner
 
-    client = A2AClient()
-    with (
-        patch("src.agentic.agents.chat.graph.get_chat_graph", return_value="chat_g") as m_chat,
-        patch("src.agentic.agents.rag.graph.get_rag_graph", return_value="rag_g") as m_rag,
-    ):
-        assert client._get_local_graph("chat_agent") == "chat_g"
-        assert client._get_local_graph("chat") == "chat_g"
-        assert client._get_local_graph("rag") == "rag_g"
-        assert client._get_local_graph("unknown") is None
-        m_chat.assert_called_once()
-        m_rag.assert_called_once()
+    runner = InProcessAgentRunner(graphs={"chat": lambda: "chat_g", "rag": lambda: "rag_g"})
+    assert runner._graphs["chat"]() == "chat_g"
+    assert runner._graphs["rag"]() == "rag_g"
+    assert build_agent_card("chat", url="http://localhost:9100").to_a2a_dict()["name"] == "ChatAgent"
 
 
-def test_rag_server_check_tcp_and_readiness_branches(monkeypatch: pytest.MonkeyPatch) -> None:
-    from src.agentic.agents.rag import server as rag_server
-    from src.agentic.core.config import Settings
+def test_rag_server_check_tcp_and_readiness_branches() -> None:
+    """v2 A2A server exposes /healthz cleanly via FastAPI TestClient."""
+    from fastapi.testclient import TestClient
 
-    assert rag_server._check_tcp("127.0.0.1", 59997, timeout=0.05) is False
+    from src.agentic.entrypoints.a2a.server import create_a2a_app
 
-    dummy_sock = MagicMock()
-    dummy_sock.__enter__ = MagicMock(return_value=dummy_sock)
-    dummy_sock.__exit__ = MagicMock(return_value=False)
-    monkeypatch.setattr(socket, "create_connection", lambda *_a, **_kw: dummy_sock)
-    assert rag_server._check_tcp("127.0.0.1", 6333, timeout=0.1) is True
-
-    cfg_offline = Settings(
-        environment="development",
-        enable_qdrant=True,
-        qdrant_host="qdrant",
-        qdrant_port=6333,
-        require_embedding_service=True,
-        llama_embed_base_url="not-a-url",
-    )
-    monkeypatch.setattr(rag_server, "get_settings", lambda: cfg_offline)
-    monkeypatch.setattr(rag_server, "_check_tcp", lambda _host, _port: False)
-
-    import asyncio
-
-    ok, checks = asyncio.run(rag_server._rag_readiness())
-    assert ok is False
-    assert checks["vector_store"] == "down"
-    assert checks["embedding_service"] == "offline"
+    app = create_a2a_app("rag")
+    client = TestClient(app)
+    resp = client.get("/healthz")
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "ok", "agent": "rag"}

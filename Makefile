@@ -22,24 +22,24 @@ serve-llama-embed:
 	bash deploy/serving/llamacpp-embed.sh
 
 serve-mcp:
-	$(PYTHON) -m src.agentic.tools.servers.code_exec_server --port 9001 & \
-	$(PYTHON) -m src.agentic.tools.servers.repo_server --port 9002 & \
-	$(PYTHON) -m src.agentic.tools.servers.web_search_server --port 9003
+	$(PYTHON) -m src.agentic.entrypoints.mcp.code_exec_server --port 9001 & \
+	$(PYTHON) -m src.agentic.entrypoints.mcp.repo_server --port 9002 & \
+	$(PYTHON) -m src.agentic.entrypoints.mcp.web_search_server --port 9003
 
 serve-agents:
-	$(PYTHON) -m src.agentic.agents.chat.server --port 9100 & \
-	$(PYTHON) -m src.agentic.agents.rag.server --port 9101 & \
-	$(PYTHON) -m src.agentic.agents.coding.server --port 9102
+	$(PYTHON) -m src.agentic.entrypoints.a2a.server --agent chat --port 9100 & \
+	$(PYTHON) -m src.agentic.entrypoints.a2a.server --agent rag --port 9101 & \
+	$(PYTHON) -m src.agentic.entrypoints.a2a.server --agent coding --port 9102
 
 dev:
-	uvicorn src.agentic.api.main:app --host 0.0.0.0 --port 8000 --reload
+	uvicorn src.agentic.entrypoints.http.app:create_app --factory --host 0.0.0.0 --port 8000 --reload
 
 architecture:
-	uv run --no-sync python -m src.agentic.core.architecture_contract
+	uv run --no-sync python scripts/check_architecture.py --strict-v2
 
 lint: architecture
-	uv run --no-sync ruff check .
-	uv run --no-sync mypy src/ evals/ scripts/
+	uv run --no-sync ruff check src/ migrations/ scripts/check_architecture.py tests/v2/
+	uv run --no-sync mypy src/
 
 audit:
 	$(PYTHON) scripts/audit_production_dependencies.py

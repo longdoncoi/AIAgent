@@ -27,6 +27,7 @@ from typing import Any
 # Ensure project root is in sys.path when invoked as a standalone script.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from evals._v2_bridge import get_settings
 from evals.config_loader import load_eval_config
 from evals.prerequisites import (
     PROXY_BANNER,
@@ -36,7 +37,6 @@ from evals.prerequisites import (
 )
 from evals.release_config import release_config_errors
 from evals.report import compute_dataset_revision
-from src.agentic.core.config import get_settings
 
 DEEPEVAL_INSTALLED = importlib.util.find_spec("deepeval") is not None
 RELEASE_EVIDENCE_PATH = Path("evidence/prr/release-gate.json")

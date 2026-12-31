@@ -1,36 +1,37 @@
-#!/usr/bin/env python3
-"""Verify tamper-evident HMAC hash-chain integrity across stored audit_logs."""
+"""CLI script verifying the per-tenant HMAC-SHA256 chained audit log (v2)."""
 
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from src.agentic.safety.audit import verify_audit_chain
+from src.agentic.application.container import build_container
+from src.agentic.domain.config import load_settings
 
 
-def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Verify audit_logs HMAC hash chain.")
-    parser.add_argument(
-        "--sqlite-path",
-        type=Path,
-        default=None,
-        help="Optional local SQLite audit DB path instead of PostgreSQL.",
-    )
-    return parser
+async def _run(tenant_id: str) -> int:
+    settings = load_settings(service_role="maintenance")
+    container = build_container(settings, role="maintenance")
+    await container.start()
+    try:
+        ok, count, error = await container.audit.verify_chain(tenant_id=tenant_id)
+        print(json.dumps({"ok": ok, "entries_checked": count, "error": error}))
+        return 0 if ok else 1
+    finally:
+        await container.close()
 
 
-def main() -> int:
-    """CLI entrypoint returning 0 on intact chain or 1 on integrity failure."""
-    args = _parser().parse_args()
-    valid, checked, errors = verify_audit_chain(sqlite_path=args.sqlite_path)
-    print(json.dumps({"valid": valid, "checked_records": checked, "errors": errors}, indent=2))
-    return 0 if valid else 1
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Verify HMAC-SHA256 chained audit logs.")
+    parser.add_argument("--tenant-id", default="default")
+    args = parser.parse_args()
+    raise SystemExit(asyncio.run(_run(args.tenant_id)))
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()

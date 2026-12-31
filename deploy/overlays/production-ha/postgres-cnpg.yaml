@@ -148,6 +148,9 @@ spec:
               app: agentic-temporal-worker
         - podSelector:
             matchLabels:
+              app: agentic-chat-worker
+        - podSelector:
+            matchLabels:
               app: agentic-db-migrate
         - podSelector:
             matchLabels:

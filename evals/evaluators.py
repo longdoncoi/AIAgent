@@ -5,8 +5,7 @@ import os
 
 from pydantic import BaseModel, Field
 
-from src.agentic.core.config import get_settings
-from src.agentic.llm.gateway import get_llm
+from evals._v2_bridge import get_llm, get_settings
 
 logger = logging.getLogger(__name__)
 
