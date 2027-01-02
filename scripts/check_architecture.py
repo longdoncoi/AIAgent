@@ -26,6 +26,11 @@ V2_LAYERS: frozenset[str] = frozenset(
     {"domain", "ports", "orchestration", "infrastructure", "application", "entrypoints"}
 )
 
+# Standalone microservice packages explicitly approved under src/agentic/.
+# They are isolated from the 6-layer Hexagonal DAG (v2 layers may not import them),
+# and are still checked for forbidden insecure runtime imports.
+STANDALONE_MICROSERVICE_DIRS: frozenset[str] = frozenset({"PEFT"})
+
 # Strict Hexagonal DAG rules.
 # application/container.py is the sole composition root permitted to wire
 # infrastructure adapters into ports.
@@ -144,11 +149,33 @@ def check_architecture(
 
     if strict_v2 and agentic_root.exists():
         for entry in sorted(agentic_root.iterdir()):
-            if entry.is_dir() and not entry.name.startswith("__") and entry.name not in V2_LAYERS:
+            if (
+                entry.is_dir()
+                and not entry.name.startswith("__")
+                and entry.name not in V2_LAYERS
+                and entry.name not in STANDALONE_MICROSERVICE_DIRS
+            ):
                 violations.append(f"src/agentic/{entry.name}: legacy v1 package remains under --strict-v2")
 
     if not agentic_root.exists():
         return violations
+
+    for service_dir_name in sorted(STANDALONE_MICROSERVICE_DIRS):
+        service_dir = agentic_root / service_dir_name
+        if not service_dir.exists():
+            continue
+        for path in sorted(service_dir.rglob("*.py")):
+            rel = path.relative_to(REPO_ROOT) if path.is_relative_to(REPO_ROOT) else path.relative_to(agentic_root)
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for mod in _iter_imported_modules(tree):
+                top = mod.split(".")[0]
+                if top in FORBIDDEN_RUNTIME_IMPORTS:
+                    violations.append(f"{rel.as_posix()}: forbidden insecure import '{mod}'")
+                target = _extract_target_layer(mod)
+                if target is not None:
+                    violations.append(
+                        f"{rel.as_posix()}: standalone microservice must not import v2 layer '{target}' ('{mod}')"
+                    )
 
     for layer in sorted(V2_LAYERS):
         layer_dir = agentic_root / layer

@@ -131,6 +131,9 @@ mypy_path = "."
 [tool.coverage.run]
 source = ["src"]
 branch = true
+# Standalone PEFT microservice has its own pyproject.toml, Dockerfile, and test suite
+# under src/agentic/PEFT/tests/ (optional GPU/ML deps are not installed in root CI).
+omit = ["src/agentic/PEFT/*"]
 
 [tool.coverage.report]
 fail_under = 90
