@@ -354,12 +354,12 @@ def test_dockerfiles_are_pinned_frozen_and_healthchecked(name: str) -> None:
     ]
     body = "\n".join(directives)
     assert (
-        "ARG PYTHON_BUILD=python:3.12-slim-bookworm@"
-        "sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2"
+        "ARG PYTHON_BUILD=cgr.dev/chainguard/python:latest-dev@"
+        "sha256:ddadf277d6c6b976870f996a390e1fc912e3a7f685d83a75182f42a739027f89"
     ) in body
     assert (
-        "ARG PYTHON_RUNTIME=python:3.12-slim-bookworm@"
-        "sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2"
+        "ARG PYTHON_RUNTIME=cgr.dev/chainguard/python:latest@"
+        "sha256:07df561794ce9b796f55ec89c29de77550fdf758c666790822d8dd7485aa70f3"
     ) in body
     assert (
         "ARG UV_VERSION=0.13.10@"

@@ -244,6 +244,13 @@ def test_dockerfiles_pin_digests_run_non_root_and_use_allowlisted_launcher() -> 
             assert re.search(rf"ARG\s+{arg}=\S+@sha256:[0-9a-f]{{64}}", text), (
                 f"{df.name}: {arg} is not pinned by sha256 digest"
             )
+        # Prevent regressing back to Debian bookworm (90 unfixed OS HIGH/CRITICAL CVEs under Trivy ignore-unfixed=false).
+        assert "slim-bookworm" not in text, (
+            f"{df.name}: must not use python:*-slim-bookworm (use pinned distroless Chainguard)"
+        )
+        assert "cgr.dev/chainguard/python:" in text, (
+            f"{df.name}: must use digest-pinned distroless Chainguard Python base image"
+        )
         assert "USER 65532:65532" in text, f"{df.name}: must run as non-root 65532:65532"
         assert "uv sync --frozen --no-dev" in text, f"{df.name}: must install frozen --no-dev lockfile"
         cmd_match = re.search(

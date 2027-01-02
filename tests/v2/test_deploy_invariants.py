@@ -40,11 +40,12 @@ def test_k8s_network_policies_and_secrets_aligned() -> None:
     assert 'QDRANT__CLUSTER__P2P__ENABLE_TLS\n                    value: "true"' in ha_kust
 
 
-def test_dockerfiles_use_python_312_and_v2_launcher() -> None:
+def test_dockerfiles_use_pinned_chainguard_and_v2_launcher() -> None:
     for name in ("Dockerfile.api", "Dockerfile.agent", "Dockerfile.mcp"):
         text = (ROOT / "deploy/docker" / name).read_text(encoding="utf-8")
-        assert "python:3.12" in text
-        assert "_py315_dataclasses_compat.pth" not in text
+        assert "cgr.dev/chainguard/python:latest-dev@sha256:" in text
+        assert "cgr.dev/chainguard/python:latest@sha256:" in text
+        assert "slim-bookworm" not in text
         assert "src.agentic.entrypoints.launcher" in text
 
 

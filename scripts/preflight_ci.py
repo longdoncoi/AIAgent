@@ -163,6 +163,7 @@ def main() -> int:
                 "--no-sync",
                 "pytest",
                 "tests/unit/test_quality_budgets.py",
+                "tests/unit/test_deploy_hardening_v3.py",
                 "tests/unit/test_source_readiness_v12.py",
                 "tests/v2/test_ci_regression_guards.py",
                 "tests/v2/test_deploy_invariants.py",
