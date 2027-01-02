@@ -51,6 +51,7 @@ from src.agentic.infrastructure.rag.embedding import (
     deterministic_dev_embedding,
 )
 from src.agentic.infrastructure.rag.kg_neo4j import Neo4jKnowledgeGraph
+from src.agentic.infrastructure.rag.qdrant_store import QdrantHybridStore
 from src.agentic.infrastructure.rag.reranker import CrossEncoderReranker
 from src.agentic.infrastructure.redis.locking import AdmissionBulkhead, RedisDistributedLock
 from src.agentic.infrastructure.redis.pools import (
@@ -662,3 +663,39 @@ async def test_rag_cache_embedding_and_reranker() -> None:
 
 def test_rag_config_smoke() -> None:
     assert RAGConfig().reranker_revision
+
+
+@pytest.mark.asyncio
+async def test_qdrant_remote_collection_passes_ha_topology() -> None:
+    mock_client = AsyncMock()
+    mock_client.collection_exists.return_value = False
+    with patch("src.agentic.infrastructure.rag.qdrant_store.AsyncQdrantClient", return_value=mock_client):
+        store = QdrantHybridStore(
+            RAGConfig(
+                enable_qdrant=True,
+                qdrant_use_memory=False,
+                qdrant_shard_number=2,
+                qdrant_replication_factor=3,
+                qdrant_write_consistency_factor=2,
+            ),
+            embedding_dim=16,
+        )
+        await store.ensure_collection()
+        kwargs = mock_client.create_collection.await_args.kwargs
+        assert kwargs["shard_number"] == 2
+        assert kwargs["replication_factor"] == 3
+        assert kwargs["write_consistency_factor"] == 2
+
+    # In-memory client must NOT pass cluster replication kwargs
+    mem_client = AsyncMock()
+    mem_client.collection_exists.return_value = False
+    with patch("src.agentic.infrastructure.rag.qdrant_store.AsyncQdrantClient", return_value=mem_client):
+        mem_store = QdrantHybridStore(
+            RAGConfig(enable_qdrant=True, qdrant_use_memory=True, qdrant_replication_factor=3),
+            embedding_dim=16,
+        )
+        await mem_store.ensure_collection()
+        mem_kwargs = mem_client.create_collection.await_args.kwargs
+        assert "shard_number" not in mem_kwargs
+        assert "replication_factor" not in mem_kwargs
+        assert "write_consistency_factor" not in mem_kwargs

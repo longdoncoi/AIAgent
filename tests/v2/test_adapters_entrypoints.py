@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 
 from src.agentic.application.container import build_container
 from src.agentic.application.runtime import (
@@ -126,7 +127,7 @@ async def test_runtime_helpers_and_container(tmp_path: Path) -> None:
     container = build_container(
         Settings(
             environment="development",
-            data_dir=tmp_path,
+            data_root=tmp_path,
             llm=LLMConfig(enable_prompt_cache=False),
             obs=ObservabilityConfig(enable_tracing=False),
         ),
@@ -160,24 +161,31 @@ async def test_runtime_helpers_and_container(tmp_path: Path) -> None:
     fake_container.outbox.mark_published.assert_awaited_once_with("e1")
     fake_container.outbox.mark_failed.assert_awaited_once()
 
-    # Worker health server returns HTTP 200
-    fake_container.health_snapshot = AsyncMock(return_value={"status": "ok"})
+    # Worker health server separates liveness (/healthz) from readiness (/readyz)
+    async def _probe(port: int, path: str) -> bytes:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(f"GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode("ascii"))
+        await writer.drain()
+        data = await reader.read(1024)
+        writer.close()
+        await writer.wait_closed()
+        return data
+
+    fake_container.health_snapshot = AsyncMock(return_value={"status": "degraded"})
     server = await serve_worker_health(fake_container, port=0)
     port = server.sockets[0].getsockname()[1]
-    reader, writer = await asyncio.open_connection("127.0.0.1", port)
-    writer.write(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
-    await writer.drain()
-    resp = await reader.read(1024)
-    writer.close()
-    await writer.wait_closed()
+    assert b"200 OK" in await _probe(port, "/healthz")
+    assert b"503 Service Unavailable" in await _probe(port, "/readyz")
+    fake_container.health_snapshot = AsyncMock(return_value={"status": "ok"})
+    assert b"200 OK" in await _probe(port, "/readyz?verbose=1")
+    assert b"404 Not Found" in await _probe(port, "/unknown")
     server.close()
     await server.wait_closed()
-    assert b"200 OK" in resp
 
     # Container start -> health_snapshot -> close in pure offline dev mode
     cfg = Settings(
         environment="development",
-        data_dir=tmp_path,
+        data_root=tmp_path,
         obs=ObservabilityConfig(enable_tracing=False),
         db={"checkpointer_backend": "memory"},  # type: ignore[arg-type]
         redis={"cache_url": "redis://localhost:6379/0"},  # type: ignore[arg-type]
@@ -324,7 +332,7 @@ async def test_worker_and_temporal_entrypoints() -> None:
 def test_http_a2a_and_mcp_apps(tmp_path: Path) -> None:
     cfg = Settings(
         environment="development",
-        data_dir=tmp_path,
+        data_root=tmp_path,
         auth={"require_auth": False},  # type: ignore[arg-type]
         obs=ObservabilityConfig(enable_tracing=False),
         notifications=NotificationConfig(alertmanager_webhook_enabled=True, alertmanager_webhook_token="wh-tok"),  # type: ignore[arg-type]
@@ -383,11 +391,54 @@ def test_http_a2a_and_mcp_apps(tmp_path: Path) -> None:
     assert a2a_client.get("/.well-known/agent-card.json").status_code == 200
     assert a2a_client.post("/", json={"id": "1", "params": {"message": {"parts": [{"text": "hi"}]}}}).status_code == 200
 
+    # Strict /metrics must fail closed on both API and A2A if token is missing or invalid
+    strict_cfg = cfg.model_copy(
+        update={
+            "environment": "production",
+            "auth": cfg.auth.model_copy(update={"metrics_auth_token": None}),
+        }
+    )
+    strict_api_c = build_container(strict_cfg, role="api")
+    strict_a2a_c = build_container(strict_cfg, role="agent")
+    assert TestClient(create_app(container=strict_api_c)).get("/metrics").status_code == 401
+    assert TestClient(create_a2a_app("chat", container=strict_a2a_c)).get("/metrics").status_code == 401
+
+    strict_tok_cfg = strict_cfg.model_copy(
+        update={"auth": strict_cfg.auth.model_copy(update={"metrics_auth_token": SecretStr("sec-tok")})}
+    )
+    strict_tok_a2a = TestClient(create_a2a_app("chat", container=build_container(strict_tok_cfg, role="agent")))
+    assert strict_tok_a2a.get("/metrics").status_code == 401
+    assert strict_tok_a2a.get("/metrics", headers={"Authorization": "Bearer wrong"}).status_code == 401
+    assert strict_tok_a2a.get("/metrics", headers={"Authorization": "Bearer sec-tok"}).status_code == 200
+
+    # Agent role MUST never construct A2ARemoteAgentRunner even if a2a_mode == "remote"
+    remote_agent_cfg = cfg.model_copy(
+        update={"protocols": cfg.protocols.model_copy(update={"a2a_mode": "remote"})}
+    )
+    remote_agent_c = build_container(remote_agent_cfg, role="agent")
+    mp = MagicMock()
+    mp.cache_client.return_value = AsyncMock()
+    mp.state_client.return_value = AsyncMock()
+    mp.ping_all = AsyncMock(return_value={"cache": True, "state": True})
+    mp.aclose = AsyncMock()
+    with (
+        patch("src.agentic.application.container.build_litellm_router", side_effect=RuntimeError("offline")),
+        patch("src.agentic.application.container.RedisPoolManager", return_value=mp),
+    ):
+        async def _check_agent_runner() -> None:
+            await remote_agent_c.start()
+            try:
+                assert not type(remote_agent_c.agent_runner).__name__.endswith("RemoteAgentRunner")
+            finally:
+                await remote_agent_c.close()
+
+        asyncio.run(_check_agent_runner())
+
     # MCP servers (code_exec, repo, web_search) with deterministic S2S config
     mcp_cfg = Settings(
         environment="development",
         service_role="mcp",
-        data_dir=tmp_path,
+        data_root=tmp_path,
         auth={"s2s_service_token": "mcp-test-tok"},  # type: ignore[arg-type]
     )
     mcp_headers = {

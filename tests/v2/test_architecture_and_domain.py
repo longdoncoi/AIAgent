@@ -18,6 +18,8 @@ from src.agentic.domain.config import (
     RedisConfig,
     SandboxConfig,
     Settings,
+    _ed25519_public_from_private,
+    load_settings,
 )
 from src.agentic.domain.context import Principal
 from src.agentic.domain.models import PlannerPlan, PlannerStep
@@ -38,6 +40,7 @@ def test_strict_settings_reject_unsafe_defaults() -> None:
         allowed_origins=["https://app.example.com"],
         approval_private_key=SecretStr(priv),
         approval_public_key=pub,
+        metrics_auth_token=SecretStr("metrics-token-for-test"),
     )
     valid_db = DatabaseConfig(checkpointer_backend="postgres", ltm_backend="postgres", auto_run_migrations=False)
     valid_redis = RedisConfig(
@@ -80,6 +83,108 @@ def test_strict_settings_reject_unsafe_defaults() -> None:
             auth=valid_auth,
             db=valid_db,
             redis=RedisConfig(cache_url="redis://shared:6379/0", state_url="redis://shared:6379/1"),
+        )
+
+
+def test_flat_configmap_env_contract_loads_and_merges(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    monkeypatch.setenv("AUTH__JWT_ISSUER", "nested-issuer")
+    monkeypatch.setenv("JWT_ISSUER", "flat-issuer")
+    monkeypatch.setenv("ALLOWED_ORIGINS", '["https://app.example.com","https://admin.example.com"]')
+    monkeypatch.setenv("USE_POSTGRES_CHECKPOINT", "true")
+    monkeypatch.setenv("ENABLE_K8S_SANDBOX", "true")
+    monkeypatch.setenv("REDIS_STATE_URL", "")
+    monkeypatch.setenv("DATA_ROOT", "")
+
+    settings = load_settings()
+    # Nested env wins over legacy flat ConfigMap alias.
+    assert settings.auth.jwt_issuer == "nested-issuer"
+    assert settings.auth.allowed_origins == [
+        "https://app.example.com",
+        "https://admin.example.com",
+    ]
+    assert settings.db.checkpointer_backend == "postgres"
+    assert settings.sandbox.backend == "k8s"
+    assert settings.redis.state_url is None
+    assert settings.data_root is None
+
+    # Explicit init overrides take priority over both env sources.
+    overridden = load_settings(auth={"jwt_issuer": "init-issuer"})
+    assert overridden.auth.jwt_issuer == "init-issuer"
+
+
+def test_flat_env_rejects_invalid_json_and_bool(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    monkeypatch.setenv("ALLOWED_ORIGINS", "not-json")
+    with pytest.raises(ValueError, match="ALLOWED_ORIGINS"):
+        load_settings()
+
+    monkeypatch.setenv("ALLOWED_ORIGINS", '["http://localhost:3000"]')
+    monkeypatch.setenv("USE_POSTGRES_CHECKPOINT", "maybe")
+    with pytest.raises(ValueError, match="USE_POSTGRES_CHECKPOINT"):
+        load_settings()
+
+
+def test_checkpointer_backend_wins_over_legacy_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    monkeypatch.setenv("CHECKPOINTER_BACKEND", "redis")
+    monkeypatch.setenv("USE_POSTGRES_CHECKPOINT", "true")
+    assert load_settings().db.checkpointer_backend == "redis"
+
+    # Blank CHECKPOINTER_BACKEND falls back to USE_POSTGRES_CHECKPOINT.
+    monkeypatch.setenv("CHECKPOINTER_BACKEND", "   ")
+    assert load_settings().db.checkpointer_backend == "postgres"
+
+
+def test_ed25519_stdlib_derivation_matches_cryptography() -> None:
+    import base64
+
+    for _ in range(10):
+        priv, pub = generate_ed25519_keypair_b64()
+        assert _ed25519_public_from_private(priv).rstrip("=") == pub.rstrip("=")
+        padded_priv = priv + "=" * (-len(priv) % 4)
+        assert _ed25519_public_from_private(f"base64:{padded_priv}") == pub.rstrip("=")
+        raw = base64.urlsafe_b64decode(padded_priv)
+        assert len(raw) == 32
+
+
+def test_strict_settings_require_metrics_token_and_aligned_keys() -> None:
+    priv, pub = generate_ed25519_keypair_b64()
+    base_auth: dict[str, object] = {
+        "jwt_jwks_url": "https://idp.example.com/.well-known/jwks.json",
+        "jwt_algorithm": "RS256",
+        "jwt_allowed_algorithms": ["RS256"],
+        "allowed_origins": ["https://app.example.com"],
+        "approval_private_key": SecretStr(priv),
+        "approval_public_key": pub,
+    }
+    valid_db = DatabaseConfig(checkpointer_backend="postgres", ltm_backend="postgres")
+    valid_redis = RedisConfig(cache_url="redis://cache:6379/0", state_url="redis://state:6379/0")
+
+    with pytest.raises(ValidationError, match="metrics_auth_token"):
+        Settings(environment="production", auth=AuthConfig(**base_auth), db=valid_db, redis=valid_redis)
+
+    # A2A agent pods expose /metrics and MUST also require metrics_auth_token in strict envs.
+    agent_auth = AuthConfig(approval_public_key=pub)
+    with pytest.raises(ValidationError, match="metrics_auth_token"):
+        Settings(environment="production", service_role="agent", auth=agent_auth, db=valid_db, redis=valid_redis)
+
+    bad_priv, _ = generate_ed25519_keypair_b64()
+    with pytest.raises(ValidationError, match="do not match"):
+        AuthConfig(
+            **{
+                **base_auth,
+                "approval_private_key": SecretStr(bad_priv),
+            }
+        )
+
+    with pytest.raises(ValidationError, match="approval_private_key is forbidden"):
+        Settings(
+            environment="production",
+            service_role="mcp",
+            auth=AuthConfig(**base_auth, metrics_auth_token=SecretStr("metrics")),
+            db=valid_db,
+            redis=valid_redis,
         )
 
 

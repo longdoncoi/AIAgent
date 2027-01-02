@@ -46,7 +46,7 @@ async def run_temporal_worker() -> None:
         with contextlib.suppress(NotImplementedError):
             loop.add_signal_handler(sig, stop.set)
 
-    health = await serve_worker_health(container, port=int(os.environ.get("WORKER_HEALTH_PORT", "8089")))
+    health = await serve_worker_health(container, port=int(os.environ.get("TEMPORAL_WORKER_HEALTH_PORT", os.environ.get("WORKER_HEALTH_PORT", "8089"))))
     worker = Worker(
         client,
         task_queue=settings.protocols.temporal_task_queue,

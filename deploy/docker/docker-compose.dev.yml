@@ -9,8 +9,6 @@
 # DEV_POSTGRES_PASSWORD / DEV_NEO4J_PASSWORD in a git-ignored .env file.
 # All published ports are bound to 127.0.0.1 only.
 # ------------------------------------------------------------------------------
-version: '3.8'
-
 x-dev-env: &dev-env
   ENVIRONMENT: development
   REQUIRE_AUTHENTICATION: "true"
@@ -105,7 +103,7 @@ services:
     container_name: mcp-code-exec
     environment:
       <<: *dev-env
-      MCP_SERVER_MODULE: "src.agentic.tools.servers.code_exec_server"
+      MCP_SERVER_MODULE: "src.agentic.entrypoints.mcp.code_exec_server"
       MCP_PORT: 9001
     ports:
       - "127.0.0.1:9001:9001"
@@ -117,7 +115,7 @@ services:
     container_name: mcp-repo
     environment:
       <<: *dev-env
-      MCP_SERVER_MODULE: "src.agentic.tools.servers.repo_server"
+      MCP_SERVER_MODULE: "src.agentic.entrypoints.mcp.repo_server"
       MCP_PORT: 9002
     ports:
       - "127.0.0.1:9002:9002"
@@ -129,7 +127,7 @@ services:
     container_name: mcp-web-search
     environment:
       <<: *dev-env
-      MCP_SERVER_MODULE: "src.agentic.tools.servers.web_search_server"
+      MCP_SERVER_MODULE: "src.agentic.entrypoints.mcp.web_search_server"
       MCP_PORT: 9003
     ports:
       - "127.0.0.1:9003:9003"
@@ -146,7 +144,9 @@ services:
       - ../../configs/litellm_config.yaml:/app/configs/litellm_config.yaml:ro
     environment:
       <<: [*dev-env, *litellm-sdk-env]
-      AGENT_MODULE: "src.agentic.agents.chat.server"
+      A2A_SERVER_MODULE: "src.agentic.entrypoints.a2a.server"
+      A2A_MODE: "inprocess"
+      A2A_AGENT: "chat"
       AGENT_PORT: 9100
       MCP_WEB_SEARCH_URL: http://mcp-web-search:9003/mcp
       MCP_TRANSPORT: "streamable-http"
@@ -166,7 +166,9 @@ services:
       - ../../configs/litellm_config.yaml:/app/configs/litellm_config.yaml:ro
     environment:
       <<: [*dev-env, *litellm-sdk-env]
-      AGENT_MODULE: "src.agentic.agents.rag.server"
+      A2A_SERVER_MODULE: "src.agentic.entrypoints.a2a.server"
+      A2A_MODE: "inprocess"
+      A2A_AGENT: "rag"
       AGENT_PORT: 9101
       USE_REMOTE_MCP: "true"
       ALLOW_LOCAL_AGENT_FALLBACK: "false"
@@ -184,7 +186,9 @@ services:
       - ../../configs/litellm_config.yaml:/app/configs/litellm_config.yaml:ro
     environment:
       <<: [*dev-env, *litellm-sdk-env]
-      AGENT_MODULE: "src.agentic.agents.coding.server"
+      A2A_SERVER_MODULE: "src.agentic.entrypoints.a2a.server"
+      A2A_MODE: "inprocess"
+      A2A_AGENT: "coding"
       AGENT_PORT: 9102
       MCP_CODE_EXEC_URL: http://mcp-code-exec:9001/mcp
       MCP_REPO_URL: http://mcp-repo:9002/mcp
@@ -211,22 +215,28 @@ services:
       POSTGRES_URI: "postgresql://${DEV_POSTGRES_USER:-agentic_user}:${DEV_POSTGRES_PASSWORD:-local-dev-only-change-me}@postgres:5432/agentic_db"
       QDRANT_HOST: qdrant
       REDIS_URL: redis://redis:6379/0
+      REDIS_STATE_URL: redis://redis-state:6379/0
       ENABLE_REDIS_RATE_LIMIT: "true"
       ENABLE_REDIS_CACHE: "true"
-      A2A_CHAT_AGENT_URL: http://agent-chat:9100/a2a
-      A2A_RAG_AGENT_URL: http://agent-rag:9101/a2a
-      A2A_CODING_AGENT_URL: http://agent-coding:9102/a2a
+      A2A_MODE: "remote"
+      A2A_CHAT_AGENT_URL: http://agent-chat:9100
+      A2A_RAG_AGENT_URL: http://agent-rag:9101
+      A2A_CODING_AGENT_URL: http://agent-coding:9102
       MCP_CODE_EXEC_URL: http://mcp-code-exec:9001/mcp
       MCP_REPO_URL: http://mcp-repo:9002/mcp
       MCP_WEB_SEARCH_URL: http://mcp-web-search:9003/mcp
       MCP_TRANSPORT: "streamable-http"
       USE_REMOTE_MCP: "true"
       ALLOW_LOCAL_AGENT_FALLBACK: "false"
+      CHECKPOINTER_BACKEND: "postgres"
+      LTM_BACKEND: "postgres"
       USE_POSTGRES_CHECKPOINT: "true"
     depends_on:
       postgres:
         condition: service_healthy
       redis:
+        condition: service_healthy
+      redis-state:
         condition: service_healthy
 
 volumes:

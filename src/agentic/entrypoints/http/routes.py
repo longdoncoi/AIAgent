@@ -91,7 +91,9 @@ async def metrics(
     container: AppContainer = Depends(get_container),
 ) -> Response:
     token_secret = container.settings.auth.metrics_auth_token
-    if token_secret is not None:
+    if container.settings.is_strict or token_secret is not None:
+        if token_secret is None or not token_secret.get_secret_value().strip():
+            raise AuthenticationError("Metrics bearer token is not configured.")
         expected = f"Bearer {token_secret.get_secret_value()}"
         if not authorization or not hmac.compare_digest(authorization, expected):
             raise AuthenticationError("Invalid metrics bearer token.")

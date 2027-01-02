@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import os
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -225,8 +224,12 @@ class AppContainer:
         # 5. RAG + Knowledge Graph (LlamaIndex, Qdrant, BGE-M3 Reranker, Neo4j/NetworkX)
         if caps.needs_qdrant:
             self.embeddings = OpenAICompatEmbeddingClient(
-                base_url=os.environ.get("EMBEDDING_API_BASE", "http://localhost:8081/v1"),
-                api_key=os.environ.get("EMBEDDING_API_KEY", ""),
+                base_url=self.settings.llm.embedding_api_base,
+                api_key=(
+                    self.settings.llm.embedding_api_key.get_secret_value()
+                    if self.settings.llm.embedding_api_key
+                    else ""
+                ),
                 model=self.settings.llm.default_embedding_model,
                 dimension=self.settings.llm.embedding_dim,
                 required=self.settings.rag.require_embedding_service,
@@ -320,7 +323,7 @@ class AppContainer:
             service_name=self.settings.auth.s2s_service_name,
             approval_crypto=self.approval_crypto,
         )
-        if self.settings.protocols.a2a_mode == "remote":
+        if self.settings.protocols.a2a_mode == "remote" and self.role != "agent":
             signer = (
                 A2AEnvelopeSigner(
                     private_key_b64=self.settings.auth.approval_private_key.get_secret_value(),

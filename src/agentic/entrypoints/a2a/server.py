@@ -3,24 +3,32 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
+import hmac
 import json
+import os
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import Any, Literal, cast
 
 from fastapi import FastAPI, Header, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from src.agentic.application.container import AppContainer, build_container
 from src.agentic.domain.config import load_settings
 from src.agentic.domain.context import ExecutionContext, Principal
 from src.agentic.domain.errors import AuthenticationError, DomainError
 from src.agentic.domain.models import AgentName
+from src.agentic.infrastructure.observability.metrics import REGISTRY
 
 
 def create_a2a_app(agent_name: AgentName, *, container: AppContainer | None = None) -> FastAPI:
-    cfg = load_settings(service_role="agent")
-    app_container = container or build_container(cfg, role="agent")
+    app_container = (
+        container
+        if container is not None
+        else build_container(load_settings(service_role="agent"), role="agent")
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
@@ -41,6 +49,25 @@ def create_a2a_app(agent_name: AgentName, *, container: AppContainer | None = No
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:
         return {"status": "ok", "agent": agent_name}
+
+    @app.get("/readyz")
+    async def readyz(response: Response) -> dict[str, object]:
+        snap = await app_container.health_snapshot()
+        if snap.get("status") != "ok":
+            response.status_code = 503
+        return snap
+
+    @app.get("/metrics")
+    async def metrics(authorization: str | None = Header(default=None)) -> Response:
+        token_secret = app_container.settings.auth.metrics_auth_token
+        if app_container.settings.is_strict or token_secret is not None:
+            if token_secret is None or not token_secret.get_secret_value().strip():
+                raise AuthenticationError("Metrics bearer token is not configured.")
+            expected = f"Bearer {token_secret.get_secret_value()}"
+            if not authorization or not hmac.compare_digest(authorization, expected):
+                raise AuthenticationError("Invalid metrics bearer token.")
+        payload = await asyncio.to_thread(generate_latest, REGISTRY)
+        return Response(content=payload, media_type=CONTENT_TYPE_LATEST)
 
     @app.get("/.well-known/agent-card.json")
     async def agent_card() -> dict[str, object]:
@@ -96,13 +123,28 @@ def create_a2a_app(agent_name: AgentName, *, container: AppContainer | None = No
     return app
 
 
+def _default_agent_from_env() -> str:
+    explicit = os.environ.get("A2A_AGENT", "").strip().lower()
+    if explicit in {"chat", "rag", "coding"}:
+        return explicit
+    legacy_module = os.environ.get("AGENT_MODULE", "")
+    for candidate in ("chat", "rag", "coding"):
+        if legacy_module.endswith(f".{candidate}.server"):
+            return candidate
+    return "chat"
+
+
 def main() -> None:
     import uvicorn
 
     parser = argparse.ArgumentParser()
-    parser.add_argument("--agent", choices=("chat", "rag", "coding"), default="chat")
-    parser.add_argument("--host", default="0.0.0.0")
-    parser.add_argument("--port", type=int, default=9100)
+    parser.add_argument(
+        "--agent",
+        choices=("chat", "rag", "coding"),
+        default=_default_agent_from_env(),
+    )
+    parser.add_argument("--host", default=os.environ.get("HOST", "0.0.0.0"))
+    parser.add_argument("--port", type=int, default=int(os.environ.get("AGENT_PORT", "9100")))
     args = parser.parse_args()
     name = cast(Literal["chat", "rag", "coding"], args.agent)
     uvicorn.run(create_a2a_app(name), host=args.host, port=args.port)

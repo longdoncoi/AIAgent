@@ -73,3 +73,46 @@ def test_alembic_migrations_have_zero_app_imports_and_single_thread_index() -> N
     assert "checkpoints_thread_id_idx" not in base_text
     assert "outbox_events" in base_text
     assert "threads" in base_text
+
+
+def test_a2a_urls_modes_metrics_secret_and_redis_secrets_aligned() -> None:
+    cm = yaml.safe_load((ROOT / "deploy/k8s/configmap-secrets.yaml").read_text(encoding="utf-8"))
+    cm_data = cm["data"]
+    assert cm_data["A2A_MODE"] == "remote"
+    for key in ("A2A_CHAT_AGENT_URL", "A2A_RAG_AGENT_URL", "A2A_CODING_AGENT_URL"):
+        assert not cm_data[key].endswith("/a2a"), f"{key} must not include legacy /a2a suffix"
+    for dead_key in ("VLLM_BASE_URL", "LLAMA_CHAT_BASE_URL", "LLAMA_EMBED_BASE_URL"):
+        assert dead_key not in cm_data
+
+    compose = yaml.safe_load((ROOT / "deploy/docker/docker-compose.dev.yml").read_text(encoding="utf-8"))
+    api_env = compose["services"]["api"]["environment"]
+    assert api_env["A2A_MODE"] == "remote"
+    for key in ("A2A_CHAT_AGENT_URL", "A2A_RAG_AGENT_URL", "A2A_CODING_AGENT_URL"):
+        assert not api_env[key].endswith("/a2a"), f"compose {key} must not include legacy /a2a suffix"
+    for svc in ("agent-chat", "agent-rag", "agent-coding"):
+        assert compose["services"][svc]["environment"]["A2A_MODE"] == "inprocess"
+
+    env_example = (ROOT / ".env.example").read_text(encoding="utf-8")
+    for key in ("A2A_CHAT_AGENT_URL", "A2A_RAG_AGENT_URL", "A2A_CODING_AGENT_URL"):
+        line = next(ln for ln in env_example.splitlines() if ln.startswith(f"{key}="))
+        assert not line.strip().endswith("/a2a"), f".env.example {key} must not end with /a2a"
+
+    deployments = list(yaml.safe_load_all((ROOT / "deploy/k8s/deployment.yaml").read_text(encoding="utf-8")))
+    for name in ("agentic-api", "agentic-chat-agent", "agentic-rag-agent", "agentic-coding-agent"):
+        dep = next(d for d in deployments if d and d["kind"] == "Deployment" and d["metadata"]["name"] == name)
+        envs = {e["name"]: e for e in dep["spec"]["template"]["spec"]["containers"][0]["env"]}
+        tok = envs["METRICS_AUTH_TOKEN"]["valueFrom"]["secretKeyRef"]
+        assert tok["name"] == "agentic-metrics-token"
+        assert tok["key"] == "token"
+        assert tok.get("optional") is not True
+        if name != "agentic-api":
+            assert envs["A2A_MODE"]["value"] == "inprocess"
+
+    ext_docs = list(yaml.safe_load_all((ROOT / "deploy/k8s/external-secret.yaml").read_text(encoding="utf-8")))
+    for secret_name in ("agentic-chat-secrets", "agentic-coding-secrets", "agentic-rag-secrets"):
+        doc = next(d for d in ext_docs if d and d["kind"] == "ExternalSecret" and d["metadata"]["name"] == secret_name)
+        keys = {item["secretKey"] for item in doc["spec"]["data"]}
+        assert {"REDIS_URL", "REDIS_STATE_URL"}.issubset(keys)
+
+    qdrant_ha = (ROOT / "deploy/overlays/production-ha/qdrant-ha.yaml").read_text(encoding="utf-8")
+    assert 'os.environ.get("QDRANT_COLLECTION"' in qdrant_ha

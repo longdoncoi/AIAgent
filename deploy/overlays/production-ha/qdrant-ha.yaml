@@ -150,7 +150,7 @@ spec:
                   host = os.environ.get("QDRANT_HOST", "qdrant-svc")
                   port = os.environ.get("QDRANT_PORT", "6333")
                   base = f"http://{host}:{port}"
-                  collection = os.environ.get("QDRANT_COLLECTION_NAME", "agentic_knowledge")
+                  collection = os.environ.get("QDRANT_COLLECTION", os.environ.get("QDRANT_COLLECTION_NAME", "agentic_knowledge"))
                   headers = {"Content-Type": "application/json"}
                   if os.environ.get("QDRANT_API_KEY"):
                       headers["api-key"] = os.environ["QDRANT_API_KEY"]

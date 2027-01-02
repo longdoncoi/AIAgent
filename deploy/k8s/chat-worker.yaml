@@ -51,7 +51,7 @@ spec:
         - name: chat-worker
           image: ghcr.io/agentic-platform/api:IMMUTABLE_SHA_REQUIRED
           imagePullPolicy: IfNotPresent
-          command: ["python", "-m", "src.agentic.runtime_entrypoint", "worker"]
+          command: ["python", "-m", "src.agentic.entrypoints.launcher", "worker"]
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -78,7 +78,7 @@ spec:
             - name: CHAT_WORKER_HEALTH_PORT
               value: "9106"
             - name: CHAT_WORKER_MODULE
-              value: "src.agentic.api.worker_main"
+              value: "src.agentic.entrypoints.worker.main"
           envFrom:
             - configMapRef:
                 name: agentic-config

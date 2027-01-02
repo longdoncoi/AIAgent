@@ -31,7 +31,7 @@ async def run_worker() -> None:
         with contextlib.suppress(NotImplementedError):
             loop.add_signal_handler(sig, stop.set)
 
-    health_server = await serve_worker_health(container, port=int(os.environ.get("WORKER_HEALTH_PORT", "8088")))
+    health_server = await serve_worker_health(container, port=int(os.environ.get("CHAT_WORKER_HEALTH_PORT", os.environ.get("WORKER_HEALTH_PORT", "8088"))))
     relay = asyncio.create_task(run_outbox_relay(container, stop))
     retention = asyncio.create_task(run_retention_loop(container, stop))
     consumer_id = f"worker-{os.environ.get('HOSTNAME', uuid.uuid4().hex[:8])}"

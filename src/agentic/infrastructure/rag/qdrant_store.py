@@ -42,7 +42,8 @@ class QdrantHybridStore:
         self._dim = embedding_dim
         self._ready = False
         self._lock = asyncio.Lock()
-        if config.qdrant_use_memory or not config.enable_qdrant:
+        self._is_memory = config.qdrant_use_memory or not config.enable_qdrant
+        if self._is_memory:
             self._client = AsyncQdrantClient(location=":memory:")
         else:
             api_key = config.qdrant_api_key.get_secret_value() if config.qdrant_api_key else None
@@ -60,15 +61,20 @@ class QdrantHybridStore:
                 return
             exists = await self._client.collection_exists(self._collection)
             if not exists:
-                await self._client.create_collection(
-                    collection_name=self._collection,
-                    vectors_config={
+                create_kwargs: dict[str, Any] = {
+                    "collection_name": self._collection,
+                    "vectors_config": {
                         _DENSE_NAME: models.VectorParams(size=self._dim, distance=models.Distance.COSINE)
                     },
-                    sparse_vectors_config={
+                    "sparse_vectors_config": {
                         _SPARSE_NAME: models.SparseVectorParams(modifier=models.Modifier.IDF)
                     },
-                )
+                }
+                if not self._is_memory:
+                    create_kwargs["shard_number"] = self._config.qdrant_shard_number
+                    create_kwargs["replication_factor"] = self._config.qdrant_replication_factor
+                    create_kwargs["write_consistency_factor"] = self._config.qdrant_write_consistency_factor
+                await self._client.create_collection(**create_kwargs)
             self._ready = True
 
     def _build_acl_filter(

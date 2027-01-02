@@ -63,14 +63,25 @@ async def run_outbox_relay(container: AppContainer, stop_event: asyncio.Event) -
 
 
 async def serve_worker_health(container: AppContainer, *, port: int = 8088) -> asyncio.Server:
-    """Shared lightweight TCP HTTP /healthz server for non-API workers (removes duplication)."""
+    """Shared lightweight TCP HTTP /healthz & /readyz server for non-API workers."""
 
     async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
-            await asyncio.wait_for(reader.read(1024), timeout=2.0)
-            snap = await container.health_snapshot()
-            code = "200 OK" if snap.get("status") == "ok" else "503 Service Unavailable"
-            body = json.dumps(snap).encode("utf-8")
+            raw = await asyncio.wait_for(reader.read(1024), timeout=2.0)
+            first_line = raw.decode("latin-1", errors="replace").split("\r\n", 1)[0]
+            parts = first_line.split(" ")
+            path = parts[1].split("?", 1)[0] if len(parts) >= 2 else "/"
+            if path == "/healthz":
+                code = "200 OK"
+                payload: dict[str, object] = {"status": "ok"}
+            elif path == "/readyz":
+                snap = await container.health_snapshot()
+                code = "200 OK" if snap.get("status") == "ok" else "503 Service Unavailable"
+                payload = snap
+            else:
+                code = "404 Not Found"
+                payload = {"status": "not_found"}
+            body = json.dumps(payload).encode("utf-8")
             writer.write(
                 f"HTTP/1.1 {code}\r\nContent-Type: application/json\r\n"
                 f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
