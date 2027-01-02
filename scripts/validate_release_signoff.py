@@ -223,7 +223,8 @@ def main(argv: list[str] | None = None) -> int:
 
     evidence = _load_json(args.evidence)
     board = _load_json(args.board)
-    errors.extend(validate_evidence(evidence, expected_sha))
+    # PRR evidence certifies the tested source commit (subject_sha), matching the board.
+    errors.extend(validate_evidence(evidence, subject_sha))
     errors.extend(validate_board(board, subject_sha, expected_tag))
 
     if errors:

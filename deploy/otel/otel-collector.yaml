@@ -78,6 +78,10 @@ processors:
         action: delete
       - key: http.request.header.x-internal-service-token
         action: delete
+      - key: http.request.header.x-internal-token
+        action: delete
+      - key: http.request.header.x-a2a-identity
+        action: delete
       - key: http.request.header.x-approval-grant
         action: delete
       - key: url.query
@@ -123,7 +127,7 @@ processors:
       - name: model-fallback-policy
         type: boolean_attribute
         boolean_attribute:
-          key: llm.fallback_used
+          key: agentic.llm.fallback_used
           value: true
       - name: probabilistic-baseline
         type: probabilistic

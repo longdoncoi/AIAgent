@@ -1,0 +1,85 @@
+services:
+  peft-cpu:
+    build:
+      context: ../../..
+      dockerfile: src/agentic/PEFT/Dockerfile
+      target: cpu
+    profiles: ["cpu"]
+    ports:
+      - "127.0.0.1:8090:8090"
+    environment:
+      PEFT_ENVIRONMENT: development
+      PEFT_HOST: "0.0.0.0"
+      PEFT_AUTH__REQUIRE_AUTH: "true"
+      PEFT_AUTH__API_KEYS: '{"dev-peft-token":["peft:admin","peft:read","peft:train","peft:merge"]}'
+      PEFT_AUTH__METRICS_AUTH_TOKEN: "dev-metrics-token"
+      PEFT_STORAGE__BACKEND: sqlite
+      PEFT_STORAGE__ROOT_DIR: /data/peft
+      PEFT_TRAINING__ALLOW_SIMULATED_FALLBACK: "true"
+      PEFT_TRAINING__EXECUTION_BACKEND: "subprocess"
+      PEFT_TRAINING__MAX_CONCURRENT_JOBS: "2"
+    volumes:
+      - peft-data:/data/peft
+    read_only: true
+    tmpfs:
+      - /tmp:size=2g
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    restart: unless-stopped
+
+  peft-gpu:
+    build:
+      context: ../../..
+      dockerfile: src/agentic/PEFT/Dockerfile
+      target: gpu
+    profiles: ["gpu"]
+    # Bind localhost by default; place behind a TLS-terminating reverse proxy for remote access.
+    ports:
+      - "127.0.0.1:8090:8090"
+    environment:
+      PEFT_ENVIRONMENT: staging
+      PEFT_HOST: "0.0.0.0"
+      PEFT_AUTH__REQUIRE_AUTH: "true"
+      PEFT_AUTH__JWT_JWKS_URL: "${PEFT_JWT_JWKS_URL:?Set PEFT_JWT_JWKS_URL}"
+      PEFT_AUTH__JWT_ALGORITHM: "RS256"
+      PEFT_AUTH__JWT_ALLOWED_ALGORITHMS: '["RS256","ES256"]'
+      PEFT_AUTH__JWT_ISSUER: "${PEFT_JWT_ISSUER:-agentic-platform}"
+      PEFT_AUTH__JWT_AUDIENCE: "${PEFT_JWT_AUDIENCE:-peft-service}"
+      PEFT_AUTH__ALLOWED_ORIGINS: '["https://peft.example.com"]'
+      PEFT_AUTH__METRICS_AUTH_TOKEN: "${PEFT_METRICS_AUTH_TOKEN:?Set PEFT_METRICS_AUTH_TOKEN}"
+      PEFT_RATE_LIMIT__ENABLED: "true"
+      PEFT_STORAGE__BACKEND: sqlite
+      PEFT_STORAGE__ROOT_DIR: /data/peft
+      PEFT_TRAINING__REQUIRE_PINNED_REVISION: "true"
+      PEFT_TRAINING__ALLOW_REMOTE_CODE: "false"
+      PEFT_TRAINING__ALLOW_SIMULATED_FALLBACK: "false"
+      PEFT_TRAINING__EXECUTION_BACKEND: "subprocess"
+      PEFT_TRAINING__ALLOWED_MODEL_PREFIXES: "${PEFT_ALLOWED_MODEL_PREFIXES:-[\"Qwen/\",\"meta-llama/\",\"mistralai/\"]}"
+      PEFT_TRAINING__MAX_CONCURRENT_JOBS: "1"
+      HOME: /tmp
+      XDG_CACHE_HOME: /tmp/.cache
+      TRITON_CACHE_DIR: /tmp/triton
+      TORCHINDUCTOR_CACHE_DIR: /tmp/inductor
+    volumes:
+      - peft-data:/data/peft
+    read_only: true
+    tmpfs:
+      - /tmp:size=20g
+      - /dev/shm:size=8g
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    restart: unless-stopped
+
+volumes:
+  peft-data:

@@ -36,6 +36,14 @@ if str(PROJECT_ROOT) not in sys.path:
 import yaml
 from pydantic import BaseModel, Field
 
+from evals._v2_bridge import (
+    asearch_policy,
+    get_langsmith_client,
+    get_settings,
+    is_langsmith_enabled,
+    log_feedback,
+    sync_evaluation_dataset,
+)
 from evals.answer_generator import (
     PROXY_BANNER,
     generate_answer,
@@ -60,14 +68,6 @@ from evals.report import (
     write_eval_report,
 )
 from evals.run_eval import resolve_mode
-from src.agentic.core.config import get_settings
-from src.agentic.observability.langsmith_tracer import (
-    get_langsmith_client,
-    is_langsmith_enabled,
-    log_feedback,
-    sync_evaluation_dataset,
-)
-from src.agentic.rag.tools import asearch_policy
 
 logger = logging.getLogger(__name__)
 
@@ -212,7 +212,7 @@ class RagasLocalEvaluator:
 
         if self._is_llm_online():
             try:
-                from src.agentic.llm.gateway import get_llm
+                from evals._v2_bridge import get_llm
 
                 llm = get_llm(alias=self.model_alias, temperature=0.0, max_tokens=512, timeout=120.0)
                 structured = llm.with_structured_output(RagasFaithfulnessOutput)
@@ -244,7 +244,7 @@ class RagasLocalEvaluator:
 
         if self._is_llm_online():
             try:
-                from src.agentic.llm.gateway import get_llm
+                from evals._v2_bridge import get_llm
 
                 llm = get_llm(alias=self.model_alias, temperature=0.0, max_tokens=512, timeout=120.0)
                 structured = llm.with_structured_output(RagasAnswerRelevanceOutput)
@@ -280,7 +280,7 @@ class RagasLocalEvaluator:
 
         if self._is_llm_online():
             try:
-                from src.agentic.llm.gateway import get_llm
+                from evals._v2_bridge import get_llm
 
                 llm = get_llm(alias=self.model_alias, temperature=0.0, max_tokens=512, timeout=120.0)
                 structured = llm.with_structured_output(RagasContextPrecisionOutput)
@@ -323,7 +323,7 @@ class RagasLocalEvaluator:
 
         if self._is_llm_online():
             try:
-                from src.agentic.llm.gateway import get_llm
+                from evals._v2_bridge import get_llm
 
                 llm = get_llm(alias=self.model_alias, temperature=0.0, max_tokens=512, timeout=120.0)
                 structured = llm.with_structured_output(RagasContextRecallOutput)
@@ -881,7 +881,7 @@ async def run_ragas_benchmark(
         thresholds = dict(SMOKE_THRESHOLDS)
         print(f">> {PROXY_BANNER}; no production-readiness claim is made.")
 
-    from src.agentic.cache.rag_cache import get_rag_cache
+    from evals._v2_bridge import get_rag_cache
 
     get_rag_cache().clear()
 

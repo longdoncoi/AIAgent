@@ -11,9 +11,9 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from evals._v2_bridge import redact_pii
 from evals.answer_generator import NO_CONTEXT_MARKER
 from evals.ragas_runner import _is_negative_ground_truth, _looks_like_refusal
-from src.agentic.core.redaction import redact_pii
 
 _REQUIRED_PLAN_KEYS = {"goal", "steps"}
 _REQUIRED_STEP_KEYS = {"id", "description", "agent", "input_query", "risk_level"}

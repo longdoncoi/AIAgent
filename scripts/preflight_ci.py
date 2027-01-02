@@ -7,12 +7,22 @@ import glob
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from scripts.audit_production_dependencies import (  # noqa: E402
+    PIP_AUDIT_IGNORES,
+    build_audit_command,
+    build_export_command,
+)
+
 REQUIRED_K8S_RESOURCES = (
     "namespace.yaml",
     "ingress.yaml",
@@ -27,8 +37,6 @@ REQUIRED_K8S_RESOURCES = (
     "external-secret.yaml",
     "backup.yaml",
 )
-# Keep aligned with .github/workflows/ci.yml pip-audit step.
-PIP_AUDIT_IGNORES = ("CVE-2026-137940",)
 
 
 def _run(label: str, cmd: list[str]) -> bool:
@@ -83,31 +91,15 @@ def _check_deploy_yaml_and_invariants() -> bool:
 def _run_pip_audit() -> bool:
     with tempfile.TemporaryDirectory(prefix="agentic-preflight-audit-") as tmp_dir:
         req_file = Path(tmp_dir) / "production-requirements.txt"
-        export_cmd = [
-            "uv",
-            "export",
-            "--frozen",
-            "--no-dev",
-            "--no-emit-project",
-            "--output-file",
-            str(req_file),
-        ]
-        if not _run("uv export (production)", export_cmd):
+        if not _run(
+            "uv export (production + neural)",
+            build_export_command(req_file, include_neural=True),
+        ):
             return False
-        audit_cmd = [
-            "uv",
-            "run",
-            "--no-sync",
-            "pip-audit",
-            "--desc",
-            "on",
-            "--no-deps",
-            "--disable-pip",
-        ]
-        for vuln in PIP_AUDIT_IGNORES:
-            audit_cmd.extend(["--ignore-vuln", vuln])
-        audit_cmd.extend(["--requirement", str(req_file)])
-        return _run("pip-audit (production)", audit_cmd)
+        return _run(
+            "pip-audit (production + neural)",
+            build_audit_command(req_file, ignores=PIP_AUDIT_IGNORES),
+        )
 
 
 def main() -> int:
@@ -115,7 +107,10 @@ def main() -> int:
     parser.add_argument(
         "--full",
         action="store_true",
-        help="Also run pip-audit, kustomize overlay renders, and full pytest suite (--no-cov).",
+        help=(
+            "Also run pip-audit (+ neural), kustomize renders, smoke evals, "
+            "and full pytest suite with coverage thresholds."
+        ),
     )
     args = parser.parse_args()
 
@@ -154,23 +149,31 @@ def main() -> int:
         ),
         (
             "Architecture contract",
-            ["uv", "run", "--no-sync", "python", "-m", "src.agentic.core.architecture_contract"],
+            ["uv", "run", "--no-sync", "python", "scripts/check_architecture.py", "--strict-v2"],
         ),
         (
             "Static security scan (bandit)",
             ["uv", "run", "--no-sync", "bandit", "-r", "src/", "-lll", "-q"],
         ),
         (
-            "Quality budgets",
+            "Quality budgets & CI regression guards",
             [
                 "uv",
                 "run",
                 "--no-sync",
                 "pytest",
                 "tests/unit/test_quality_budgets.py",
+                "tests/unit/test_deploy_hardening_v3.py",
+                "tests/unit/test_source_readiness_v12.py",
+                "tests/v2/test_ci_regression_guards.py",
+                "tests/v2/test_deploy_invariants.py",
                 "-q",
                 "--no-cov",
             ],
+        ),
+        (
+            "Restore drill smoke check",
+            ["uv", "run", "--no-sync", "python", "scripts/restore_drill.py", "--smoke"],
         ),
     ]
 
@@ -193,11 +196,47 @@ def main() -> int:
                     [kubectl, "kustomize", str(overlay_path)],
                 ):
                     return 1
-        if not _run(
-            "Full pytest suite (--no-cov)",
-            ["uv", "run", "--no-sync", "python", "-m", "pytest", "tests/", "-n", "auto", "-q", "--no-cov"],
-        ):
-            return 1
+        full_checks: list[tuple[str, list[str]]] = [
+            (
+                "Full pytest suite (line & branch coverage)",
+                [
+                    "uv",
+                    "run",
+                    "--no-sync",
+                    "python",
+                    "-m",
+                    "pytest",
+                    "tests/",
+                    "-n",
+                    "auto",
+                    "-q",
+                    "--cov=src",
+                    "--cov-branch",
+                    "--cov-report=term-missing",
+                    "--cov-report=json:coverage.json",
+                    "--cov-fail-under=85",
+                ],
+            ),
+            (
+                "Coverage thresholds",
+                ["uv", "run", "--no-sync", "python", "scripts/check_coverage_thresholds.py", "coverage.json"],
+            ),
+            (
+                "Smoke benchmark (evals/run_eval.py)",
+                ["uv", "run", "--no-sync", "python", "evals/run_eval.py", "--mode", "smoke"],
+            ),
+            (
+                "Promptfoo smoke check",
+                ["uv", "run", "--no-sync", "python", "evals/promptfoo_runner.py", "--mode", "smoke"],
+            ),
+            (
+                "Red-teaming defense benchmark",
+                ["uv", "run", "--no-sync", "python", "evals/red_teaming_runner.py"],
+            ),
+        ]
+        for label, cmd in full_checks:
+            if not _run(label, cmd):
+                return 1
 
     print("[preflight] ALL CHECKS PASSED", flush=True)
     return 0

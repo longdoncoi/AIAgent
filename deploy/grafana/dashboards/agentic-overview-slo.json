@@ -44,7 +44,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "1 - (sum(rate(agent_request_duration_seconds_count{component=\"api\",status=\"error\"}[5m])) / clamp_min(sum(rate(agent_request_duration_seconds_count{component=\"api\"}[5m])), 1e-9))"
+          "expr": "1 - (sum(rate(agent_request_duration_seconds_count{status=~\"5..\"}[5m])) / clamp_min(sum(rate(agent_request_duration_seconds_count[5m])), 1e-9))"
         }
       ]
     },
@@ -58,7 +58,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(rate(agent_request_duration_seconds_count{component=\"api\"}[5m]))"
+          "expr": "sum(rate(agent_request_duration_seconds_count[5m]))"
         }
       ]
     },
@@ -107,19 +107,19 @@
           "refId": "A",
           "exemplar": true,
           "legendFormat": "P50",
-          "expr": "histogram_quantile(0.50, sum(rate(agent_request_duration_seconds_bucket{component=\"api\"}[5m])) by (le))"
+          "expr": "histogram_quantile(0.50, sum(rate(agent_request_duration_seconds_bucket[5m])) by (le))"
         },
         {
           "refId": "B",
           "exemplar": true,
           "legendFormat": "P95",
-          "expr": "histogram_quantile(0.95, sum(rate(agent_request_duration_seconds_bucket{component=\"api\"}[5m])) by (le))"
+          "expr": "histogram_quantile(0.95, sum(rate(agent_request_duration_seconds_bucket[5m])) by (le))"
         },
         {
           "refId": "C",
           "exemplar": true,
           "legendFormat": "P99",
-          "expr": "histogram_quantile(0.99, sum(rate(agent_request_duration_seconds_bucket{component=\"api\"}[5m])) by (le))"
+          "expr": "histogram_quantile(0.99, sum(rate(agent_request_duration_seconds_bucket[5m])) by (le))"
         }
       ]
     },
@@ -133,18 +133,18 @@
       "targets": [
         {
           "refId": "A",
-          "legendFormat": "P50 {{endpoint}}",
-          "expr": "histogram_quantile(0.50, sum(rate(agent_time_to_first_token_seconds_bucket[5m])) by (le, endpoint))"
+          "legendFormat": "P50 {{model_alias}}",
+          "expr": "histogram_quantile(0.50, sum(rate(agent_time_to_first_token_seconds_bucket[5m])) by (le, model_alias))"
         },
         {
           "refId": "B",
-          "legendFormat": "P95 {{endpoint}}",
-          "expr": "histogram_quantile(0.95, sum(rate(agent_time_to_first_token_seconds_bucket[5m])) by (le, endpoint))"
+          "legendFormat": "P95 {{model_alias}}",
+          "expr": "histogram_quantile(0.95, sum(rate(agent_time_to_first_token_seconds_bucket[5m])) by (le, model_alias))"
         },
         {
           "refId": "C",
-          "legendFormat": "P99 {{endpoint}}",
-          "expr": "histogram_quantile(0.99, sum(rate(agent_time_to_first_token_seconds_bucket[5m])) by (le, endpoint))"
+          "legendFormat": "P99 {{model_alias}}",
+          "expr": "histogram_quantile(0.99, sum(rate(agent_time_to_first_token_seconds_bucket[5m])) by (le, model_alias))"
         }
       ]
     },
@@ -187,13 +187,13 @@
       "targets": [
         {
           "refId": "A",
-          "legendFormat": "{{target_agent}} ({{status}})",
-          "expr": "sum(rate(agent_a2a_requests_total[5m])) by (target_agent, status)"
+          "legendFormat": "{{agent}} ({{status}})",
+          "expr": "sum(rate(agent_a2a_requests_total[5m])) by (agent, status)"
         },
         {
           "refId": "B",
-          "legendFormat": "SSE parse err {{target_agent}}",
-          "expr": "sum(rate(agent_a2a_sse_parse_errors_total[5m])) by (target_agent)"
+          "legendFormat": "SSE parse err {{agent}}",
+          "expr": "sum(rate(agent_a2a_sse_parse_errors_total[5m])) by (agent)"
         }
       ]
     },

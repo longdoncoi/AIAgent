@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 # Multi-architecture OCI indexes pinned by digest; see Dockerfile.api.
-ARG PYTHON_BUILD=cgr.dev/chainguard/python:latest-dev@sha256:70f24621cb7ba9e617eef004b9e195978024dcb0f2cfa0ef9f8f73928bc5e808
-ARG PYTHON_RUNTIME=cgr.dev/chainguard/python:latest@sha256:d490e5ff929cbdd22e93dc99c11eb67d568360d054e8675f2f3f6dc643341bc9
+ARG PYTHON_BUILD=cgr.dev/chainguard/python:latest-dev@sha256:ddadf277d6c6b976870f996a390e1fc912e3a7f685d83a75182f42a739027f89
+ARG PYTHON_RUNTIME=cgr.dev/chainguard/python:latest@sha256:07df561794ce9b796f55ec89c29de77550fdf758c666790822d8dd7485aa70f3
 ARG UV_VERSION=0.13.10@sha256:a3ea1357342c1a4bf9a0c53a3deb1b55379aefa037338d8113d5771efa01774f
 
 FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv
@@ -26,6 +26,7 @@ COPY src ./src
 # Production enforces the neural reranker + embedding service: ship them.
 RUN uv sync --frozen --no-dev --extra neural --active
 # Bridge Python 3.15 stdlib dataclasses._MISSING_TYPE removal for huggingface_hub
+# (no-op if dataclasses._MISSING_TYPE is already present).
 RUN python -c "import pathlib, site; p = pathlib.Path(site.getsitepackages()[0]) / '_py315_dataclasses_compat.pth'; p.write_text('import dataclasses; hasattr(dataclasses, \"_MISSING_TYPE\") or setattr(dataclasses, \"_MISSING_TYPE\", type(dataclasses.MISSING))\n')" && \
     mkdir -p /opt/hf-cache && \
     HF_HOME="/opt/hf-cache" python -c "import rank_bm25, sentence_transformers; from sentence_transformers import CrossEncoder; CrossEncoder('BAAI/bge-reranker-v2-m3', revision='953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e')"
@@ -44,7 +45,7 @@ COPY --chown=65532:65532 . /app
 USER 65532:65532
 ENTRYPOINT []
 
-ENV AGENT_MODULE="src.agentic.agents.chat.server"
+ENV A2A_SERVER_MODULE="src.agentic.entrypoints.a2a.server"
 ENV AGENT_PORT=9100
 ENV HF_HOME="/opt/hf-cache"
 ENV HF_HUB_OFFLINE="1"
@@ -54,8 +55,7 @@ ENV LITELLM_LOG="ERROR"
 
 EXPOSE 9100 9101 9102
 
-# A2A servers expose GET /health (create_a2a_server). No auth token needed.
 HEALTHCHECK --interval=15s --timeout=5s --start-period=15s --retries=3 \
-    CMD ["python", "-c", "import os,urllib.request; urllib.request.urlopen('http://127.0.0.1:'+os.environ['AGENT_PORT']+'/health', timeout=5)"]
+    CMD ["python", "-c", "import os,urllib.request; urllib.request.urlopen('http://127.0.0.1:'+os.environ['AGENT_PORT']+'/healthz', timeout=5)"]
 
-CMD ["python", "-m", "src.agentic.runtime_entrypoint", "agent"]
+CMD ["python", "-m", "src.agentic.entrypoints.launcher", "a2a"]

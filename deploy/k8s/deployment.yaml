@@ -87,7 +87,6 @@ spec:
                 secretKeyRef:
                   name: agentic-metrics-token
                   key: token
-                  optional: true
           envFrom:
             - configMapRef:
                 name: agentic-config
@@ -229,16 +228,19 @@ spec:
               value: "chat_agent"
             - name: ENABLE_QDRANT
               value: "false"
-            - name: AGENT_MODULE
-              value: "src.agentic.agents.chat.server"
+            - name: A2A_SERVER_MODULE
+              value: "src.agentic.entrypoints.a2a.server"
             - name: AGENT_PORT
               value: "9100"
+            - name: A2A_MODE
+              value: "inprocess"
+            - name: A2A_AGENT
+              value: "chat"
             - name: METRICS_AUTH_TOKEN
               valueFrom:
                 secretKeyRef:
                   name: agentic-metrics-token
                   key: token
-                  optional: true
           envFrom:
             - configMapRef:
                 name: agentic-config
@@ -255,13 +257,13 @@ spec:
               memory: "2Gi"
           livenessProbe:
             httpGet:
-              path: /health
+              path: /healthz
               port: 9100
             initialDelaySeconds: 10
             periodSeconds: 15
           readinessProbe:
             httpGet:
-              path: /ready
+              path: /readyz
               port: 9100
             initialDelaySeconds: 5
             periodSeconds: 5
@@ -385,10 +387,14 @@ spec:
               value: "agentic-rag-agent"
             - name: S2S_SERVICE_NAME
               value: "rag_agent"
-            - name: AGENT_MODULE
-              value: "src.agentic.agents.rag.server"
+            - name: A2A_SERVER_MODULE
+              value: "src.agentic.entrypoints.a2a.server"
             - name: AGENT_PORT
               value: "9101"
+            - name: A2A_MODE
+              value: "inprocess"
+            - name: A2A_AGENT
+              value: "rag"
             - name: HF_HOME
               value: "/opt/hf-cache"
             - name: HF_HUB_OFFLINE
@@ -398,7 +404,6 @@ spec:
                 secretKeyRef:
                   name: agentic-metrics-token
                   key: token
-                  optional: true
           envFrom:
             - configMapRef:
                 name: agentic-config
@@ -415,19 +420,19 @@ spec:
               memory: "4Gi"
           livenessProbe:
             httpGet:
-              path: /health
+              path: /healthz
               port: 9101
             initialDelaySeconds: 10
             periodSeconds: 15
           readinessProbe:
             httpGet:
-              path: /ready
+              path: /readyz
               port: 9101
             initialDelaySeconds: 5
             periodSeconds: 5
           startupProbe:
             httpGet:
-              path: /ready
+              path: /readyz
               port: 9101
             failureThreshold: 60
             periodSeconds: 10
@@ -548,16 +553,19 @@ spec:
               value: "coding_agent"
             - name: ENABLE_QDRANT
               value: "false"
-            - name: AGENT_MODULE
-              value: "src.agentic.agents.coding.server"
+            - name: A2A_SERVER_MODULE
+              value: "src.agentic.entrypoints.a2a.server"
             - name: AGENT_PORT
               value: "9102"
+            - name: A2A_MODE
+              value: "inprocess"
+            - name: A2A_AGENT
+              value: "coding"
             - name: METRICS_AUTH_TOKEN
               valueFrom:
                 secretKeyRef:
                   name: agentic-metrics-token
                   key: token
-                  optional: true
           envFrom:
             - configMapRef:
                 name: agentic-config
@@ -574,13 +582,13 @@ spec:
               memory: "4Gi"
           livenessProbe:
             httpGet:
-              path: /health
+              path: /healthz
               port: 9102
             initialDelaySeconds: 10
             periodSeconds: 15
           readinessProbe:
             httpGet:
-              path: /ready
+              path: /readyz
               port: 9102
             initialDelaySeconds: 5
             periodSeconds: 5
@@ -691,7 +699,7 @@ spec:
             - name: S2S_SERVICE_NAME
               value: "mcp_code_exec"
             - name: MCP_SERVER_MODULE
-              value: "src.agentic.tools.servers.code_exec_server"
+              value: "src.agentic.entrypoints.mcp.code_exec_server"
             - name: MCP_PORT
               value: "9001"
             - name: MCP_TRANSPORT
@@ -813,7 +821,7 @@ spec:
             - name: S2S_SERVICE_NAME
               value: "mcp_repo"
             - name: MCP_SERVER_MODULE
-              value: "src.agentic.tools.servers.repo_server"
+              value: "src.agentic.entrypoints.mcp.repo_server"
             - name: MCP_PORT
               value: "9002"
             - name: MCP_TRANSPORT
@@ -923,7 +931,7 @@ spec:
             - name: S2S_SERVICE_NAME
               value: "mcp_web_search"
             - name: MCP_SERVER_MODULE
-              value: "src.agentic.tools.servers.web_search_server"
+              value: "src.agentic.entrypoints.mcp.web_search_server"
             - name: MCP_PORT
               value: "9003"
             - name: MCP_TRANSPORT

@@ -13,8 +13,8 @@ from tests.load.quality_gate import load_gate_failures
 
 ROOT = Path(__file__).resolve().parents[2]
 CI = ROOT / ".github" / "workflows" / "ci.yml"
-MEMORY_LIFECYCLE = ROOT / "src" / "agentic" / "memory" / "data_lifecycle.py"
-CODE_EXEC = ROOT / "src" / "agentic" / "tools" / "servers" / "code_exec_server.py"
+MEMORY_LIFECYCLE = ROOT / "src" / "agentic" / "application" / "services.py"
+CODE_EXEC = ROOT / "src" / "agentic" / "entrypoints" / "mcp" / "code_exec_server.py"
 
 
 def test_production_overlay_is_a_sibling_of_the_kustomize_base() -> None:

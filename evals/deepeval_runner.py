@@ -30,6 +30,7 @@ if str(PROJECT_ROOT) not in sys.path:
 import yaml
 from pydantic import BaseModel, Field
 
+from evals._v2_bridge import get_settings
 from evals.answer_generator import (
     PROXY_BANNER,
     generate_answer,
@@ -59,7 +60,6 @@ from evals.report import (
     write_eval_report,
 )
 from evals.run_eval import RELEASE_DEFAULT_THRESHOLDS, resolve_mode
-from src.agentic.core.config import get_settings
 
 logger = logging.getLogger(__name__)
 
@@ -189,7 +189,7 @@ class LocalJudge:
 
         if self._is_online():
             try:
-                from src.agentic.llm.gateway import get_llm
+                from evals._v2_bridge import get_llm
 
                 judge_timeout = 1.0 if self.settings.environment == "test" else 120.0
                 llm = get_llm(
@@ -222,7 +222,7 @@ class LocalJudge:
 
         if self._is_online():
             try:
-                from src.agentic.llm.gateway import get_llm
+                from evals._v2_bridge import get_llm
 
                 judge_timeout = 1.0 if self.settings.environment == "test" else 120.0
                 llm = get_llm(
@@ -303,7 +303,7 @@ async def _run_real_deepeval_detailed(
     from deepeval.models import DeepEvalBaseLLM
     from deepeval.test_case import LLMTestCase
 
-    from src.agentic.llm.gateway import get_llm
+    from evals._v2_bridge import get_llm
 
     cfg = deepeval_cfg or load_eval_config().deepeval_config
     mp = cfg.metric_params
@@ -967,10 +967,7 @@ async def run_deepeval_benchmark(
 
     from langchain_core.messages import HumanMessage
 
-    from src.agentic.orchestrator.nodes.planner import planner_node
-    from src.agentic.orchestrator.state import AgentState
-    from src.agentic.rag.tools import asearch_policy
-    from src.agentic.safety.policy import get_policy_manager
+    from evals._v2_bridge import AgentState, asearch_policy, get_policy_manager, planner_node
 
     routing_scores: list[float] = []
     tool_scores: list[float] = []

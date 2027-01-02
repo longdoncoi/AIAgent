@@ -1,13 +1,14 @@
-"""Locust load testing suite for Agentic Platform.
+"""Locust load testing suite aligned with AIAgent v2 API contract.
 
-Simulates concurrent user chats, SSE token streaming, and HITL approvals.
-Release gate: locust -f tests/load/locustfile.py --headless -u 100 -r 10 --run-time 5m --host http://localhost:8000
-For staging/production runs, provide ``LOCUST_AUTH_TOKEN`` (or ``LOCUST_JWT_SECRET``).
+Release gate:
+    locust -f tests/load/locustfile.py --headless -u 100 -r 10 --run-time 5m --host https://...
+Requires ``LOCUST_AUTH_TOKEN`` (or ``LOCUST_JWT_SECRET`` in non-strict staging tests).
 """
 
 import os
 import random
 import time
+import uuid
 from typing import Any, ClassVar
 
 from locust import HttpUser, between, events, task
@@ -38,10 +39,9 @@ def _resolve_bearer_token() -> str:
         return jwt.encode(
             {
                 "sub": "locust-load-tester",
-                "role": "user",
+                "tenant_id": os.environ.get("LOCUST_TENANT_ID", "load-test"),
                 "roles": ["user"],
                 "department": "engineering",
-                "client_id": "load-test",
                 "aud": os.environ.get("JWT_AUDIENCE", "agentic-api"),
                 "iss": os.environ.get("JWT_ISSUER", "agentic-platform"),
                 "iat": now,
@@ -50,7 +50,7 @@ def _resolve_bearer_token() -> str:
             jwt_secret,
             algorithm="HS256",
         )
-    return "admin_token"
+    raise RuntimeError("LOCUST_AUTH_TOKEN (or LOCUST_JWT_SECRET) is required; refusing default token.")
 
 
 class AgenticUser(HttpUser):
@@ -65,40 +65,16 @@ class AgenticUser(HttpUser):
     ]
 
     def on_start(self) -> None:
-        """Sets up default authentication token."""
         self.headers = {
             "Authorization": f"Bearer {_resolve_bearer_token()}",
             "Content-Type": "application/json",
         }
 
-    @task(3)
-    def test_standard_chat(self) -> None:
-        """Sends normal synchronous chat request."""
-        query = random.choice(self.SAMPLE_QUERIES)
-        payload = {
-            "query": query,
-            "metadata": {"test_client": "locust"},
-        }
-        with self.client.post(
-            "/api/v1/chat", json=payload, headers=self.headers, catch_response=True
-        ) as resp:
-            if resp.status_code == 200:
-                data = resp.json()
-                if "answer" in data:
-                    resp.success()
-                else:
-                    resp.failure("Missing 'answer' field in response")
-            elif resp.status_code == 429:
-                resp.failure("Rate limited during the nominal release load profile")
-            else:
-                resp.failure(f"Status code: {resp.status_code}")
-
-    @task(2)
+    @task(4)
     def test_sse_streaming(self) -> None:
-        """Sends streaming chat request over SSE."""
         payload = {
-            "query": "Tóm tắt ngắn gọn các chính sách bảo mật thông tin.",
-            "metadata": {"stream": True},
+            "query": random.choice(self.SAMPLE_QUERIES),
+            "thread_id": f"locust-{uuid.uuid4().hex[:16]}",
         }
         with self.client.post(
             "/api/v1/chat/stream",
@@ -108,16 +84,21 @@ class AgenticUser(HttpUser):
             catch_response=True,
         ) as resp:
             if resp.status_code == 200:
+                saw_terminal = False
                 for line in resp.iter_lines():
-                    if line:
-                        decoded = line.decode("utf-8")
-                        if (
-                            "event: final" in decoded
-                            or "event: hitl_required" in decoded
-                            or "event: error" in decoded
-                        ):
-                            break
-                resp.success()
+                    if not line:
+                        continue
+                    decoded = line.decode("utf-8", errors="replace")
+                    if "event: error" in decoded:
+                        resp.failure("SSE stream emitted error event")
+                        return
+                    if "event: final" in decoded or "event: hitl_required" in decoded:
+                        saw_terminal = True
+                        break
+                if saw_terminal:
+                    resp.success()
+                else:
+                    resp.failure("SSE stream closed without terminal event")
             elif resp.status_code == 429:
                 resp.failure("Rate limited during the nominal release load profile")
             else:
@@ -125,5 +106,4 @@ class AgenticUser(HttpUser):
 
     @task(1)
     def test_health_check(self) -> None:
-        """Pings readiness check endpoint."""
         self.client.get("/readyz")

@@ -180,7 +180,7 @@ spec:
                 - |
                   import hashlib, json, os, pathlib, time, urllib.request
                   base = f"http://{os.environ.get('QDRANT_HOST', 'qdrant-svc')}:{os.environ.get('QDRANT_PORT', '6333')}"
-                  col = os.environ.get("QDRANT_COLLECTION_NAME", "agentic_knowledge")
+                  col = os.environ.get("QDRANT_COLLECTION", os.environ.get("QDRANT_COLLECTION_NAME", "agentic_knowledge"))
                   headers = {"api-key": os.environ["QDRANT_API_KEY"]} if os.environ.get("QDRANT_API_KEY") else {}
                   req = urllib.request.Request(f"{base}/collections/{col}/snapshots?wait=true", method="POST", headers=headers)
                   with urllib.request.urlopen(req, timeout=60) as resp:

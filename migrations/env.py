@@ -1,60 +1,52 @@
-"""Alembic environment configuration for Agentic Platform."""
+"""Pure-SQLAlchemy Alembic environment (zero imports from src.agentic.*)."""
 
-import sys
+from __future__ import annotations
+
+import os
 from logging.config import fileConfig
-from pathlib import Path
 
 from alembic import context
 from sqlalchemy import engine_from_config, pool
-
-# Add project root to sys.path
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-
-from src.agentic.core.config import get_settings
 
 config = context.config
 
 if config.config_file_name is not None:
     fileConfig(config.config_file_name, disable_existing_loggers=False)
 
-# Override sqlalchemy.url with runtime application settings
-settings = get_settings()
-pg_uri = settings.postgres_uri
+pg_uri = (
+    os.environ.get("POSTGRES_MIGRATION_URI")
+    or os.environ.get("DB__POSTGRES_URI")
+    or os.environ.get("POSTGRES_URI")
+    or config.get_main_option("sqlalchemy.url")
+    or "postgresql://postgres:postgres@localhost:5432/agentic_db"
+)
 if pg_uri.startswith("postgresql://"):
     pg_uri = pg_uri.replace("postgresql://", "postgresql+psycopg://", 1)
-config.set_main_option("sqlalchemy.url", pg_uri)
+# Escape '%' for configparser interpolation (e.g. URL-encoded DB passwords).
+config.set_main_option("sqlalchemy.url", pg_uri.replace("%", "%%"))
 
 target_metadata = None
 
 
 def run_migrations_offline() -> None:
-    """Run migrations in 'offline' mode."""
-    url = config.get_main_option("sqlalchemy.url")
     context.configure(
-        url=url,
+        url=config.get_main_option("sqlalchemy.url"),
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
     )
-
     with context.begin_transaction():
         context.run_migrations()
 
 
 def run_migrations_online() -> None:
-    """Run migrations in 'online' mode."""
     connectable = engine_from_config(
         config.get_section(config.config_ini_section, {}),
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
     )
-
     with connectable.connect() as connection:
-        context.configure(
-            connection=connection,
-            target_metadata=target_metadata,
-        )
-
+        context.configure(connection=connection, target_metadata=target_metadata)
         with context.begin_transaction():
             context.run_migrations()
 

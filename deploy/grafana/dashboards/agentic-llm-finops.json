@@ -66,8 +66,8 @@
       "targets": [
         {
           "refId": "A",
-          "legendFormat": "{{requested_alias}} -> {{observed_model}}",
-          "expr": "sum(rate(agent_model_proxy_fallback_total[5m])) by (requested_alias, observed_model)"
+          "legendFormat": "{{model_alias}} -> {{fallback_alias}}",
+          "expr": "sum(rate(agent_model_proxy_fallback_total[5m])) by (model_alias, fallback_alias)"
         }
       ]
     },
@@ -80,8 +80,8 @@
       "targets": [
         {
           "refId": "A",
-          "legendFormat": "{{result}}",
-          "expr": "sum(rate(agent_llm_client_cache_total[5m])) by (result)"
+          "legendFormat": "{{outcome}}",
+          "expr": "sum(rate(agent_llm_client_cache_total[5m])) by (outcome)"
         }
       ]
     },

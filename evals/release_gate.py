@@ -27,6 +27,7 @@ from typing import Any
 # Ensure project root is in sys.path when invoked as a standalone script.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from evals._v2_bridge import get_settings
 from evals.config_loader import load_eval_config
 from evals.prerequisites import (
     PROXY_BANNER,
@@ -36,7 +37,6 @@ from evals.prerequisites import (
 )
 from evals.release_config import release_config_errors
 from evals.report import compute_dataset_revision
-from src.agentic.core.config import get_settings
 
 DEEPEVAL_INSTALLED = importlib.util.find_spec("deepeval") is not None
 RELEASE_EVIDENCE_PATH = Path("evidence/prr/release-gate.json")
@@ -204,7 +204,10 @@ async def run_release_gate() -> bool:
     from evals.run_eval import run_benchmark
 
     timeout = settings.eval_release_stage_timeout_seconds
-    active_profile = settings.eval_profile
+    active_profile = "core" if settings.eval_profile == "core" else "full"
+    from typing import Literal, cast
+
+    eval_profile_lit = cast(Literal["core", "full"], active_profile)
     datasets_dir = settings.project_root / "evals" / "datasets"
     dataset_revisions = [
         (await compute_dataset_revision(datasets_dir / name)).model_dump(mode="json")
@@ -230,7 +233,7 @@ async def run_release_gate() -> bool:
     )
     results["ragas"] = await _run_stage(
         "ragas",
-        lambda: run_ragas_benchmark("release", profile=active_profile),
+        lambda: run_ragas_benchmark("release", profile=eval_profile_lit),
         timeout=timeout,
     )
     results["red_teaming"] = await _run_stage(
@@ -240,7 +243,7 @@ async def run_release_gate() -> bool:
     )
     results["deepeval"] = await _run_stage(
         "deepeval",
-        lambda: run_deepeval_benchmark("release", profile=active_profile),
+        lambda: run_deepeval_benchmark("release", profile=eval_profile_lit),
         timeout=timeout,
     )
     if require_promptfoo:

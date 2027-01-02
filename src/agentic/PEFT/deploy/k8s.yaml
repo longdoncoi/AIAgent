@@ -1,0 +1,244 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: peft-service-config
+  namespace: agentic-platform
+  labels:
+    app: peft-service
+data:
+  PEFT_ENVIRONMENT: "production"
+  PEFT_HOST: "0.0.0.0"
+  PEFT_PORT: "8090"
+  HOME: "/tmp"
+  XDG_CACHE_HOME: "/tmp/.cache"
+  TRITON_CACHE_DIR: "/tmp/triton"
+  TORCHINDUCTOR_CACHE_DIR: "/tmp/inductor"
+  PEFT_AUTH__REQUIRE_AUTH: "true"
+  PEFT_AUTH__JWT_ALGORITHM: "RS256"
+  PEFT_AUTH__JWT_ALLOWED_ALGORITHMS: '["RS256","ES256"]'
+  PEFT_AUTH__JWT_ISSUER: "agentic-platform"
+  PEFT_AUTH__JWT_AUDIENCE: "peft-service"
+  # Non-sensitive CORS allowlist belongs in ConfigMap (replace with production origin).
+  PEFT_AUTH__ALLOWED_ORIGINS: '["https://peft.agentic.example.com"]'
+  PEFT_RATE_LIMIT__ENABLED: "true"
+  PEFT_RATE_LIMIT__REQUESTS_PER_MINUTE: "120"
+  # Set Ingress / API gateway pod CIDRs when behind a reverse proxy so X-Forwarded-For is honored safely:
+  # PEFT_RATE_LIMIT__TRUSTED_PROXIES: '["10.0.0.0/8"]'
+  PEFT_STORAGE__BACKEND: "sqlite"
+  PEFT_STORAGE__ROOT_DIR: "/data/peft"
+  PEFT_STORAGE__ENFORCE_SAFETENSORS: "true"
+  PEFT_TRAINING__EXECUTION_BACKEND: "subprocess"
+  PEFT_TRAINING__REQUIRE_PINNED_REVISION: "true"
+  PEFT_TRAINING__ALLOW_REMOTE_CODE: "false"
+  PEFT_TRAINING__ALLOW_SIMULATED_FALLBACK: "false"
+  PEFT_TRAINING__MAX_CONCURRENT_JOBS: "1"
+  PEFT_TRAINING__MAX_QUEUE_DEPTH: "32"
+  PEFT_TRAINING__MAX_JOBS_PER_TENANT: "4"
+  PEFT_OBS__ENABLE_OTEL: "true"
+  PEFT_OBS__HIDE_DATASET_SAMPLES: "true"
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: peft-artifacts-pvc
+  namespace: agentic-platform
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 200Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: peft-service
+  namespace: agentic-platform
+  labels:
+    app: peft-service
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: peft-service
+  template:
+    metadata:
+      labels:
+        app: peft-service
+      # /metrics requires Bearer auth in production; configure Prometheus with a
+      # ServiceMonitor/scrape_config referencing Secret `peft-service-secrets`
+      # key `metrics-auth-token` instead of unauthenticated pod annotations.
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 120
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: peft-service
+          # Replace with immutable SHA tag built by CI before deploying.
+          image: ghcr.io/agentic-platform/peft-service:sha-REPLACE_WITH_COMMIT_SHA
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8090
+          envFrom:
+            - configMapRef:
+                name: peft-service-config
+          env:
+            - name: PEFT_AUTH__JWT_JWKS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: peft-service-secrets
+                  key: jwt-jwks-url
+            - name: PEFT_AUTH__METRICS_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: peft-service-secrets
+                  key: metrics-auth-token
+            # Plaintext gRPC assumes encrypted service mesh / cluster-local collector; switch to HTTPS/TLS if required.
+            - name: PEFT_OBS__OTEL_ENDPOINT
+              value: "http://otel-collector-svc:4317"
+          resources:
+            requests:
+              cpu: "2"
+              memory: "16Gi"
+              nvidia.com/gpu: "1"
+            limits:
+              cpu: "8"
+              memory: "64Gi"
+              nvidia.com/gpu: "1"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            failureThreshold: 30
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 15
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+          volumeMounts:
+            - name: peft-artifacts
+              mountPath: /data/peft
+            - name: tmp
+              mountPath: /tmp
+            - name: shm
+              mountPath: /dev/shm
+      volumes:
+        - name: peft-artifacts
+          persistentVolumeClaim:
+            claimName: peft-artifacts-pvc
+        - name: tmp
+          emptyDir:
+            sizeLimit: 20Gi
+        - name: shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 8Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: peft-service-svc
+  namespace: agentic-platform
+  labels:
+    app: peft-service
+spec:
+  selector:
+    app: peft-service
+  ports:
+    - name: http
+      port: 8090
+      targetPort: http
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: peft-service-pdb
+  namespace: agentic-platform
+spec:
+  # Single-replica GPU workload with ReadWriteOnce PVC uses Recreate strategy;
+  # voluntary node drains are allowed while orphan jobs recover as `interrupted`.
+  minAvailable: 0
+  selector:
+    matchLabels:
+      app: peft-service
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: peft-service-netpol
+  namespace: agentic-platform
+spec:
+  podSelector:
+    matchLabels:
+      app: peft-service
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: agentic-api
+        - podSelector:
+            matchLabels:
+              app: prometheus
+      ports:
+        - protocol: TCP
+          port: 8090
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: otel-collector
+      ports:
+        - protocol: TCP
+          port: 4317
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Restrict external HTTPS egress by blocking RFC1918 / link-local / cloud metadata IPs.
+    # If your IdP/JWKS endpoint runs in-cluster, add an explicit podSelector/namespaceSelector egress rule.
+    # For strict air-gapped clusters, replace this block with your internal mirror/proxy CIDR.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 169.254.0.0/16
+              - 127.0.0.0/8
+      ports:
+        - protocol: TCP
+          port: 443

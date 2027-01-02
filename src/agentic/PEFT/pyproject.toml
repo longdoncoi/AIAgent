@@ -1,0 +1,47 @@
+[project]
+name = "agentic-peft-service"
+version = "1.0.0"
+description = "Production-grade Parameter-Efficient Fine-Tuning (PEFT) microservice supporting LoRA, QLoRA, DoRA, rsLoRA, PiSSA, LoftQ, EVA, CorDA, AdaLoRA, LoHa, LoKr, VeRA, RandLoRA, VBLoRA, MiSS, FourierFT, RoAd, OFT, BOFT, IA3, LN-Tuning, Prompt/Prefix/P-Tuning, Poly, and xLoRA."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115.0,<1.0.0",
+    "uvicorn[standard]>=0.31.0,<1.0.0",
+    "pydantic>=2.10.0,<3.0.0",
+    "pydantic-settings>=2.6.0,<3.0.0",
+    "prometheus-client>=0.21.0,<1.0.0",
+    "pyjwt>=2.15.1,<3.0.0",
+    "cryptography>=43.0.0",
+]
+
+[project.optional-dependencies]
+train = [
+    "torch>=2.6.0,<3.0.0",
+    # CVE-2026-145808: model-pin bypass in transformers < 5.25.0.
+    "transformers>=5.25.0,<6.0.0",
+    "peft>=0.22.0,<1.0.0",
+    "accelerate>=1.16.0,<2.0.0",
+    "safetensors>=0.8.0,<1.0.0",
+    "datasets>=3.0.0,<6.0.0",
+    "trl>=1.21.0,<2.0.0",
+]
+qlora = [
+    "bitsandbytes>=0.51.0,<1.0.0",
+]
+otel = [
+    "opentelemetry-api>=1.27.0,<2.0.0",
+    "opentelemetry-sdk>=1.27.0,<2.0.0",
+    "opentelemetry-exporter-otlp>=1.27.0,<2.0.0",
+    "opentelemetry-instrumentation-fastapi>=0.48b0,<1.0.0",
+]
+dev = [
+    "httpx>=0.28.0,<1.0.0",
+    "pytest>=8.3.3,<9.0.0",
+    "pytest-asyncio>=0.24.0,<1.0.0",
+    "ruff>=0.6.9",
+    "mypy>=1.11.2",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]

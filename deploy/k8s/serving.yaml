@@ -55,8 +55,6 @@ spec:
             - "--tool-call-parser"
             - "hermes"
             - "--enable-prefix-caching"
-            - "--api-key"
-            - "$(VLLM_API_KEY)"
           ports:
             - containerPort: 8001
               name: http
@@ -146,8 +144,6 @@ spec:
             - "--tool-call-parser"
             - "hermes"
             - "--enable-prefix-caching"
-            - "--api-key"
-            - "$(VLLM_API_KEY)"
           ports: [{containerPort: 8002, name: http}]
           readinessProbe:
             httpGet: {path: /health, port: 8002}
@@ -246,8 +242,12 @@ spec:
           resources:
             requests: {cpu: "2", memory: "8Gi"}
             limits: {cpu: "8", memory: "20Gi"}
-          volumeMounts: [{name: models, mountPath: /models, readOnly: true}]
-      volumes: [{name: models, persistentVolumeClaim: {claimName: agentic-model-cache}}]
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - {name: models, persistentVolumeClaim: {claimName: agentic-model-cache}}
+        - {name: tmp, emptyDir: {}}
 ---
 apiVersion: v1
 kind: Service
@@ -318,8 +318,12 @@ spec:
           resources:
             requests: {cpu: "1", memory: "4Gi"}
             limits: {cpu: "4", memory: "10Gi"}
-          volumeMounts: [{name: models, mountPath: /models, readOnly: true}]
-      volumes: [{name: models, persistentVolumeClaim: {claimName: agentic-model-cache}}]
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - {name: models, persistentVolumeClaim: {claimName: agentic-model-cache}}
+        - {name: tmp, emptyDir: {}}
 ---
 apiVersion: v1
 kind: Service
@@ -371,6 +375,8 @@ spec:
             - "0.0.0.0"
             - "--port"
             - "8081"
+            - "--model"
+            - "/models/bge-m3-Q8_0.gguf"
             - "--embedding"
             - "--pooling"
             - "cls"
@@ -379,9 +385,13 @@ spec:
           ports:
             - containerPort: 8081
               name: http
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
           securityContext:
             allowPrivilegeEscalation: false
             runAsNonRoot: true
+            readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
             seccompProfile:
@@ -405,6 +415,9 @@ spec:
             limits:
               cpu: "2"
               memory: "4Gi"
+      volumes:
+        - {name: models, persistentVolumeClaim: {claimName: agentic-model-cache}}
+        - {name: tmp, emptyDir: {}}
 ---
 apiVersion: v1
 kind: Service
@@ -453,5 +466,8 @@ spec:
         - podSelector:
             matchLabels:
               tier: maintenance
+        - podSelector:
+            matchLabels:
+              app: agentic-temporal-worker
       ports:
         - {protocol: TCP, port: 8081}

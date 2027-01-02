@@ -71,17 +71,20 @@ jobs:
       - name: Type Check (mypy)
         run: uv run --no-sync mypy src/ evals/ scripts/
 
-      - name: Architecture Contract (layering, core isolation, cycles)
-        run: uv run --no-sync python -m src.agentic.core.architecture_contract
+      - name: Architecture Contract (strict v2 Hexagonal DAG, cycles, migrations)
+        run: uv run --no-sync python scripts/check_architecture.py --strict-v2
 
       - name: Static Security Scan (bandit High-Severity Gate)
         run: uv run --no-sync bandit -r src/ -lll -q
 
-      - name: Production Dependency Vulnerability Scan (pip-audit)
+      - name: Production & Neural Dependency Vulnerability Scan (pip-audit)
         run: |
-          # uv.lock already resolves and pins the complete transitive graph.
+          # uv.lock already resolves and pins the complete transitive graph,
+          # including --extra neural shipped in Dockerfile.agent (so packages
+          # like transformers fail fast here instead of late in Trivy).
           # Do not let pip-audit re-resolve it against a mutable package index.
-          uv export --frozen --no-dev --no-emit-project \
+          uv export --frozen --no-dev --extra neural --no-emit-project \
+            --format requirements-txt \
             --output-file "$RUNNER_TEMP/production-requirements.txt"
           # Temporary exception: CVE-2026-137940 / GHSA-rr9w-vmjp-9cg9 (MODERATE,
           # published 2026-12-22T00:26Z) affects Pillow <= 13.0.0 (latest PyPI
@@ -381,11 +384,9 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: Smoke-Verify Container Python Runtime (${{ matrix.component.name }})
-        # Verifies imports and stdlib quirks directly on the Chainguard Python runtime
-        # so runtime/CI Python version skew (3.12 CI vs Chainguard Python) cannot hide defects.
         run: |
           docker run --rm --entrypoint python ${{ matrix.component.name }}:local-test -c \
-            "import sys, dataclasses, src.agentic.core.config, src.agentic.safety.approvals; print('Runtime Python:', sys.version, 'has _MISSING_TYPE:', hasattr(dataclasses, '_MISSING_TYPE'))"
+            "import sys, src.agentic.domain.config, src.agentic.infrastructure.security.approvals; print('Runtime Python:', sys.version)"
 
       - name: Run Trivy Vulnerability Scanner
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
@@ -439,7 +440,17 @@ jobs:
       CHECKPOINT_HMAC_SECRET: ${{ secrets.CHECKPOINT_HMAC_SECRET }}
       APPROVAL_PRIVATE_KEY: ${{ secrets.APPROVAL_PRIVATE_KEY }}
       POSTGRES_URI: ${{ secrets.POSTGRES_URI }}
+      REDIS_STATE_URL: ${{ secrets.REDIS_STATE_URL }}
       NEO4J_PASSWORD: ${{ secrets.NEO4J_PASSWORD }}
+      REASONING_LLM_API_BASE: ${{ vars.REASONING_LLM_API_BASE }}
+      FAST_LLM_API_BASE: ${{ vars.FAST_LLM_API_BASE }}
+      CODING_LLM_API_BASE: ${{ vars.CODING_LLM_API_BASE }}
+      EMBEDDING_API_BASE: ${{ vars.EMBEDDING_API_BASE }}
+      VLLM_API_KEY: ${{ secrets.VLLM_API_KEY }}
+      LLAMA_API_KEY: ${{ secrets.LLAMA_API_KEY }}
+      EMBEDDING_API_KEY: ${{ secrets.EMBEDDING_API_KEY }}
+      APPROVAL_PUBLIC_KEY: ${{ secrets.APPROVAL_PUBLIC_KEY }}
+      METRICS_AUTH_TOKEN: ${{ secrets.METRICS_AUTH_TOKEN }}
       LITELLM_BASE_URL: ${{ vars.LITELLM_BASE_URL }}
       LITELLM_API_KEY: ${{ secrets.LITELLM_API_KEY }}
       LLAMA_EMBED_BASE_URL: ${{ vars.LLAMA_EMBED_BASE_URL }}

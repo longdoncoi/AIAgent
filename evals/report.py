@@ -16,7 +16,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from src.agentic.core.redaction import redact_credentials, redact_pii
+from evals._v2_bridge import redact_credentials, redact_pii
 
 logger = logging.getLogger(__name__)
 
@@ -123,7 +123,7 @@ def sanitize_text(text: str) -> str:
     """Redact credentials, DSNs, and PII before persisting report or log strings."""
     if not text:
         return ""
-    return redact_pii(redact_credentials(text))
+    return str(redact_pii(redact_credentials(text)))
 
 
 def _compute_dataset_revision_sync(path: Path) -> DatasetRevision:
@@ -308,7 +308,7 @@ def log_langsmith_report_feedback(
     run_ids_by_case: dict[str, str] | None = None,
 ) -> int:
     """Log PII-redacted official metric scores to LangSmith for valid UUID runs."""
-    from src.agentic.observability.langsmith_tracer import (
+    from evals._v2_bridge import (
         get_langsmith_client,
         is_langsmith_enabled,
         log_feedback,

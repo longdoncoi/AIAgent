@@ -1,8 +1,7 @@
-"""Fail-closed validation of the environment contract required by the strict gate.
+"""Fail-closed validation of the environment contract required by the strict release gate.
 
-This module deliberately does not import :mod:`src.agentic.core.config` at import
-time.  The release job must report *which* variable is missing even when the
-Pydantic settings model would reject the environment during import.
+This module deliberately does not import ``src.agentic.domain.config`` at import
+time so the release job reports *every* missing variable in one pass.
 """
 
 from __future__ import annotations
@@ -20,13 +19,20 @@ _REQUIRED_STRINGS = (
     "JWT_ALGORITHM",
     "JWT_ALLOWED_ALGORITHMS",
     "ALLOWED_ORIGINS",
-    "LITELLM_BASE_URL",
-    "LITELLM_API_KEY",
-    "LLAMA_EMBED_BASE_URL",
+    "REASONING_LLM_API_BASE",
+    "FAST_LLM_API_BASE",
+    "CODING_LLM_API_BASE",
+    "EMBEDDING_API_BASE",
+    "VLLM_API_KEY",
+    "LLAMA_API_KEY",
+    "EMBEDDING_API_KEY",
     "POSTGRES_URI",
+    "REDIS_STATE_URL",
     "CHECKPOINT_HMAC_SECRET",
     "S2S_INTERNAL_TOKEN",
     "APPROVAL_PRIVATE_KEY",
+    "APPROVAL_PUBLIC_KEY",
+    "METRICS_AUTH_TOKEN",
 )
 
 
@@ -68,9 +74,7 @@ def release_config_errors(environ: Mapping[str, str] | None = None) -> list[str]
 
     environment = env.get("ENVIRONMENT", "").strip().lower()
     if environment not in _STRICT_ENVIRONMENTS:
-        errors.append(
-            "ENVIRONMENT must be 'staging' or 'production' for a release-quality run"
-        )
+        errors.append("ENVIRONMENT must be 'staging' or 'production' for a release-quality run")
 
     for name in _REQUIRED_STRINGS:
         if not env.get(name, "").strip():
@@ -103,9 +107,7 @@ def release_config_errors(environ: Mapping[str, str] | None = None) -> list[str]
         elif any(origin == "*" or not _is_https_origin(origin) for origin in origins):
             errors.append("ALLOWED_ORIGINS must contain only explicit HTTPS origins")
 
-    if env.get("ENABLE_QDRANT", "").strip().lower() == "true" and not env.get(
-        "QDRANT_API_KEY", ""
-    ).strip():
+    if env.get("ENABLE_QDRANT", "").strip().lower() == "true" and not env.get("QDRANT_API_KEY", "").strip():
         errors.append("QDRANT_API_KEY is required when ENABLE_QDRANT=true")
 
     for flag in (
@@ -120,7 +122,6 @@ def release_config_errors(environ: Mapping[str, str] | None = None) -> list[str]
 
 
 def main() -> int:
-    """CLI entry point used by the release workflow."""
     errors = release_config_errors()
     if errors:
         print(">> RELEASE CONFIG INVALID — the strict gate cannot run:")

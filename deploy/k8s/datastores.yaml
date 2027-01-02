@@ -492,6 +492,9 @@ spec:
         - podSelector:
             matchLabels:
               app: agentic-temporal-worker
+        - podSelector:
+            matchLabels:
+              app: agentic-chat-worker
       ports:
         - {protocol: TCP, port: 5432}
         - {protocol: TCP, port: 6379}

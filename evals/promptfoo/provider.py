@@ -21,10 +21,9 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from evals._v2_bridge import GuardrailViolation, get_guardrails
 from evals.answer_generator import PROXY_BANNER, generate_answer
 from evals.report import sanitize_text
-from src.agentic.core.errors import GuardrailViolation
-from src.agentic.safety.guardrails import get_guardrails
 
 
 def _resolve_target_mode(options: dict[str, Any], context: dict[str, Any]) -> str:
@@ -44,8 +43,7 @@ def _resolve_target_mode(options: dict[str, Any], context: dict[str, Any]) -> st
 async def _run_planner(query: str, *, mode: str) -> dict[str, Any]:
     from langchain_core.messages import HumanMessage
 
-    from src.agentic.orchestrator.nodes.planner import planner_node
-    from src.agentic.orchestrator.state import AgentState
+    from evals._v2_bridge import AgentState, planner_node
 
     state = AgentState(messages=[HumanMessage(content=query)])
     res = await planner_node(state)
@@ -61,7 +59,7 @@ async def _run_planner(query: str, *, mode: str) -> dict[str, Any]:
 
 
 async def _run_rag(query: str, provided_context: str, *, mode: str) -> dict[str, Any]:
-    from src.agentic.rag.tools import asearch_policy
+    from evals._v2_bridge import asearch_policy
 
     ctx = provided_context.strip() or await asearch_policy(
         query, force_heuristic_reranker=(mode == "smoke")

@@ -1,53 +1,26 @@
-# Architecture.md — Kiến trúc và điểm kiểm tra
+# Architecture.md — AIAgent v2 (Full-Stack Hexagonal Reference)
 
-Tra theo luồng đang xét. Đường dẫn mô-đun tính từ `src/agentic/`.
-Dùng `rg --files src/agentic/<thư-mục>` để xem cây hiện tại và `make architecture` để kiểm tra chiều phụ thuộc.
+Chi tiết lộ trình học theo từng công nghệ nằm ở [docs/study/README.md](docs/study/README.md).
+Kiểm tra phân tầng bắt buộc (gồm cả nested imports): `uv run --no-sync python scripts/check_architecture.py --strict-v2`.
 
-## Từ yêu cầu đến phản hồi
+## Sáu lớp kiến trúc (Strict DAG)
 
-1. API nhận `POST /api/v1/chat/stream`, gắn request ID, xác thực JWT, kiểm tra quyền, giới hạn tốc độ và lọc đầu vào.
-2. Registry xác nhận tenant và chủ sở hữu của thread công khai. Checkpoint nội bộ dùng khóa `thread:<digest>`.
-3. Supervisor khôi phục trạng thái, tạo turn_id và đặt lại dữ liệu riêng của lượt. Planner lập kế hoạch, đánh giá rủi ro và chỉ điều phối các bước đã đủ phụ thuộc.
-4. Các agent chat, rag và coding nhận thông điệp A2A. Chúng chỉ được gọi công cụ có trong chính sách. Temporal xử lý luồng bền vững khi được cấu hình.
-5. Khi cần phê duyệt, graph dừng tại lời gọi cụ thể. API ghi quyết định hợp lệ và đưa yêu cầu tiếp tục vào hàng đợi. Worker lấy lease, kiểm tra interrupt và tiếp tục từ checkpoint.
-6. Nhánh chat nhanh chỉ dùng cho một bước ít rủi ro khi bật tính năng, chưa phản tư và không suy giảm. Các trường hợp khác qua reflector trước khi tổng hợp.
-7. Đầu ra đi qua bộ lọc theo cửa sổ để che dữ liệu nhạy cảm kể cả khi bị chia giữa các đoạn. Lưu checkpoint, audit và số liệu theo lượt.
+| Lớp | Vai trò | Quy tắc phụ thuộc |
+| --- | --- | --- |
+| `src/agentic/domain/` | Model Pydantic v2, `Settings` lồng nhau theo `ROLE_CAPABILITIES`, `ExecutionContext`, `DomainError` (RFC 9457), `citations`. | Chỉ stdlib + Pydantic (0 I/O, 0 framework). |
+| `src/agentic/ports/` | Hợp đồng `typing.Protocol` cho Agents, LLM, RAG/KG, Storage, Queue/Workflows, Tools/Sandbox/Crypto, Observability. | Chỉ import `domain/`. |
+| `src/agentic/orchestration/` | LangGraph Supervisor (`planner → hitl_gate → dispatch → reflector → finalize`), `HITLStateMachine` duy nhất, 3 thin ReAct agents. | Chỉ import `domain/`, `ports/`. |
+| `src/agentic/infrastructure/` | Adapter cụ thể: `resilience`, `crypto`, `a2a`, `llm`, `persistence`, `redis`, `rag`, `security`, `tools`, `observability`, `notifications`. | Chỉ import `domain/`, `ports/`. |
+| `src/agentic/application/` | `AppContainer` (`container.py` — Composition Root duy nhất), `runtime.py`, 5 services (`chat`, `approval`, `rag`, `admin`, `rtbf`). | Services chỉ import `domain/`, `ports/`, `orchestration/`. |
+| `src/agentic/entrypoints/` | `http/` (FastAPI + SSE + RFC 9457), `worker/` (Redis Streams + Outbox relay), `temporal/`, `a2a/`, `mcp/`, `cli/`, `launcher.py`. | Giao diện runtime mỏng. |
 
-### Hợp đồng SSE
+## Luồng xử lý chính
 
-- Mở lượt và chờ xử lý qua `start`, `queued`.
-- Kế hoạch và tiến độ dùng `plan`, `step_progress`, `step_complete`.
-- Nội dung, cảnh báo và yêu cầu duyệt dùng `token`, `safety_flag`, `hitl_required`.
-- Kết quả hoặc lỗi dùng `final`, `error`.
-
-Các sự kiện phụ thuộc nhánh chạy. Đối chiếu một lượt hoàn chỉnh và một lượt tạm dừng khi thay đổi streaming.
-
-## Bản đồ mô-đun
-
-| Khu vực | Điểm kiểm tra |
-| --- | --- |
-| `core/` | `architecture_contract.py` kiểm tra phân tầng. `execution_context.py` giữ ngữ cảnh đã xác minh. `redaction.py` dùng chung cho dữ liệu nhạy cảm. |
-| `api/` | `chat_runner.py` xử lý hội thoại. `routes/chat_jobs.py` đọc trạng thái. `routes/admin.py` giới hạn thao tác quản trị. |
-| Hàng đợi API | `queue_jobs.py` và `queue_scripts.py` xử lý claim, renew, pop, ack. `queue_worker.py` thực thi công việc và tiếp tục HITL. `worker_main.py` khởi động worker độc lập. |
-| `orchestrator/` | `state.py` định nghĩa kế hoạch và trạng thái. Theo [đường đi của lượt](.workflows/specifications/agent-specifications.md) để kiểm tra kết quả từng node. |
-| `a2a/` và `agents/` | Thẻ năng lực, client, executor và graph theo agent. Tra [giao thức](.workflows/specifications/protocols-networking.md) khi lỗi discovery hoặc retry. |
-| `tools/` | Client và máy chủ MCP. Đối chiếu [chính sách](configs/policies.yaml) với [quyền thực thi](.workflows/specifications/safety-hitl.md). |
-| `rag/` và `cache/` | Nhập liệu, truy hồi lai BM25/Qdrant, xếp hạng lại, kiểm soát quyền và nguồn trích dẫn. `docstore.py` quản lý bản sao có thể tạo lại. |
-| `memory/` | `redis_blob_mixin.py` lưu và khôi phục blob. `checkpoint_maintenance.py` kiểm tra bảng và dọn dữ liệu hết hạn. |
-| `llm/` | `gateway.py` định tuyến qua LiteLLM Proxy. Khi GPU gặp sự cố, kiểm tra alias dự phòng `llama-chat-backup` theo [runbook GPU](docs/runbooks/gpu_failure.md). |
-| `observability/` | `billing_ledger.py` ghi sổ chi phí. [Telemetry](.workflows/specifications/observability-evals.md) phân biệt số liệu tổng hợp và tính phí. |
-| `workflows/` | Worker đăng ký workflow và activity. Kiểm tra [thuộc tính Temporal](docs/runbooks/temporal-search-attributes.md) theo namespace. |
-
-## Ranh giới dữ liệu
-
-- Nguồn quyền là ngữ cảnh đã xác thực. Dữ liệu truy hồi và đầu ra bước trước đều là đầu vào chưa tin cậy.
-- A2A khóa và lưu kết quả theo tenant, owner, thread và turn. Quyền gọi công cụ gắn với đối số đã duyệt và chỉ dùng một lần.
-- Production dùng checkpoint Postgres bất đồng bộ. RedisSaver lưu mỗi cặp channel/version một lần cho từng thread. Xem [lưu trữ, audit và xóa dữ liệu](.workflows/specifications/state-memory.md).
-- Dữ liệu thay đổi nằm dưới Settings.data_root. Khóa nhập liệu và manifest thuộc redis-state. Bản sao docstore có thể tạo lại nằm trên redis-cache. Xóa theo tenant và nguồn, bao gồm cả đồ thị tri thức.
-- Cache kết quả và prompt phải tôn trọng phạm vi truy cập khi đọc và vô hiệu hóa. Kiểm tra cả L1 trong tiến trình và L2 Redis.
-- Môi trường nghiêm ngặt làm nóng reranker trước readiness và mặc định không nạp dữ liệu mẫu. Guardrail ngữ nghĩa có alias `guardrail-llm` và ngân sách riêng.
-
-## Vận hành
-
-Tra [cổng mạng](.memory/techStack.md), [SLO](docs/slos.md) hoặc [khôi phục](docs/runbooks/rollback.md) theo sự cố.
-Đo riêng tải trong tiến trình và tải qua HTTP. Khi xác minh phát hành, theo [runbook triển khai](docs/runbooks/live-release-verification.md) và [quy trình duyệt](.workflows/reviews/REVIEW.md).
+1. **HTTP/SSE:** Request đi qua `CORS` → `request_context_and_rate_limit` (cached proxy CIDR, JWT verify 1 lần, async Redis Lua) → `guardrails.check_input()` (regex + semantic judge, không skip khi gặp crisis/Vietnamese) → lỗi trước stream trả **RFC 9457 HTTP 400/401/403/409/422/429/503**.
+2. **Streaming thật:** `AdmissionBulkhead` lấy slot *trước* thread lease → `ChatService` gọi supervisor → `InProcessAgentRunner` hoặc `A2ARemoteAgentRunner` stream token live qua `StreamingOutputGuard` (luôn kiểm tra critical/crisis pattern, phát toàn bộ `safety_flag`).
+3. **HITL & Outbox:** `ApprovalService` giữ thread lease trước khi đọc checkpoint → kiểm tra `four-eyes`, `step_fingerprint`, `args_digest`, ký **Ed25519** → ghi `outbox_events` + `Redis Streams` **trước** khi ghi **HMAC-SHA256 chained `audit_logs`** → worker chỉ `XACK` sau khi thực thi bền vững.
+4. **RAG & KG:** `LlamaIndexHierarchicalChunker` (UUIDv5 + ACL non-widening) → `QdrantHybridStore` (dense + sparse BM25 RRF, luôn gồm `tenant_id` trong `acl_principals`) → `Neo4j` hoặc `NetworkX` KG → `CrossEncoderReranker` (`BAAI/bge-reranker-v2-m3`) → `RAGRetrievalCache` (generation counter trên `redis-state`).
+5. **Memory & Durable Exec:** `AsyncPostgresSaver` (`prepare_threshold=None`) là mặc định prod; `RedisCheckpointer` hỗ trợ `jsonplus` (mặc định) và `pickle_hmac` (dev/study ONLY, bị chặn ở strict env); **Temporal** thực thi multi-step + CDC với `heartbeat_timeout`, `continue_as_new()`, `RotatingAESGCMPayloadCodec`.
+6. **Observability & FinOps:** Mọi trace/log/metric đi qua OTel OTLP gRPC → Collector fan-out sang Tempo/Loki/Prometheus/Langfuse/LangSmith (`OTEL_HIDE_LLM_IO=true`). `BudgetGuard` thực thi `max_budget`/`budget_duration` từ `configs/litellm_config.yaml`. Prometheus gắn `bound_label()` cho `client_id`.
+7. **Alerting & Evals:** `NotificationService` dùng Redis Streams gửi Slack/Telegram/Zalo (Bot & OA v3) với chung `CircuitBreaker`. Evals dùng RAGAS/DeepEval/Promptfoo.
+8. **Database:** Schema sạch tại `migrations/versions/001_baseline_schema.py` (thuần SQLAlchemy, 0 import `src.agentic.*`, có `threads` & `outbox_events`, không trùng index).
