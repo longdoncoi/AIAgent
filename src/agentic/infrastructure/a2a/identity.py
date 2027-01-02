@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 import uuid
+from collections import OrderedDict
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from redis.asyncio import Redis
@@ -15,6 +16,8 @@ from src.agentic.infrastructure.crypto import (
     sign_jws_ed25519,
     verify_jws_ed25519,
 )
+
+_MAX_LOCAL_NONCES = 10_000
 
 
 class A2AEnvelopeSigner:
@@ -68,7 +71,7 @@ class A2AEnvelopeVerifier:
         }
         self._redis = redis
         self._strict = strict
-        self._seen: set[str] = set()
+        self._seen: OrderedDict[str, float] = OrderedDict()
 
     async def verify_once(self, token: str) -> dict[str, object]:
         if not token:
@@ -91,7 +94,13 @@ class A2AEnvelopeVerifier:
         elif self._strict:
             raise AuthenticationError("State Redis required for A2A replay protection.")
         else:
+            mono_now = time.monotonic()
+            expired = [k for k, exp_at in self._seen.items() if exp_at <= mono_now]
+            for k in expired:
+                self._seen.pop(k, None)
             if jti in self._seen:
                 raise AuthenticationError("A2A envelope replay detected.")
-            self._seen.add(jti)
+            self._seen[jti] = mono_now + max(30, exp - now + 30)
+            while len(self._seen) > _MAX_LOCAL_NONCES:
+                self._seen.popitem(last=False)
         return claims

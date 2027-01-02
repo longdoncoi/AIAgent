@@ -7,7 +7,7 @@ groups:
       # 1. API Error Rate Alert
       - alert: HighAPIErrorRate
         expr: |
-          sum(rate(agent_request_duration_seconds_count{status="error"}[5m]))
+          sum(rate(agent_request_duration_seconds_count{status=~"5.."}[5m]))
           /
           sum(rate(agent_request_duration_seconds_count[5m])) > 0.001
         for: 2m
@@ -21,10 +21,10 @@ groups:
       - alert: APIErrorBudgetFastBurn
         expr: |
           (
-            sum(rate(agent_request_duration_seconds_count{status="error"}[5m]))
+            sum(rate(agent_request_duration_seconds_count{status=~"5.."}[5m]))
             / sum(rate(agent_request_duration_seconds_count[5m])) > (14.4 * 0.001)
           ) and (
-            sum(rate(agent_request_duration_seconds_count{status="error"}[1h]))
+            sum(rate(agent_request_duration_seconds_count{status=~"5.."}[1h]))
             / sum(rate(agent_request_duration_seconds_count[1h])) > (14.4 * 0.001)
           )
         for: 2m
@@ -152,7 +152,7 @@ groups:
       # 8. Rate limiter unavailable (Redis outage)
       - alert: RateLimitUnavailable
         expr: |
-          increase(agent_rate_limit_rejections_total{layer="unavailable"}[5m]) > 0
+          increase(agent_rate_limit_rejections_total{scope=~".*_unavailable|.*_error"}[5m]) > 0
         for: 1m
         labels:
           severity: critical
@@ -185,7 +185,7 @@ groups:
           tier: l6-memory
         annotations:
           summary: "Scheduled PostgreSQL checkpoint retention failed"
-          description: "Verify Alembic migration 002_checkpoint_retention is applied and PostgreSQL is healthy."
+          description: "Verify Alembic migration 001_baseline_schema is applied and PostgreSQL is healthy."
 
       # 11. Durable billing ledger write/buffer failures
       - alert: BillingLedgerErrors
@@ -197,7 +197,7 @@ groups:
           tier: finops
         annotations:
           summary: "Billing ledger encountered write failures or buffer overflow"
-          description: "Inspect agent_billing_ledger table migrations (006_billing_ledger) and PostgreSQL pool health."
+          description: "Inspect agent_billing_ledger table migrations (001_baseline_schema) and PostgreSQL pool health."
 
   - name: otel_collector_and_backends
     rules:

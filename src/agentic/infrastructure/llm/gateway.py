@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import time
 from collections.abc import AsyncIterator, Sequence
@@ -22,13 +24,15 @@ from src.agentic.infrastructure.llm.pricing import (
 )
 from src.agentic.infrastructure.observability.metrics import (
     CIRCUIT_OPEN_GAUGE,
+    COST_ALLOCATION_TOTAL,
     COST_BILLING_TOTAL,
+    MODEL_PROXY_FALLBACK_TOTAL,
     TOKEN_COST_TOTAL,
     TOKENS_TOTAL,
     TTFT_DURATION,
     bound_label,
 )
-from src.agentic.infrastructure.resilience import CircuitBreaker
+from src.agentic.infrastructure.resilience import CircuitBreaker, retry_async
 from src.agentic.ports.llm import EmbeddingProtocol
 from src.agentic.ports.storage import BillingLedgerProtocol, BillingRecord
 
@@ -75,6 +79,10 @@ class ModelGateway:
 
     def _effective_alias(self, alias: str) -> tuple[str, bool]:
         if alias != self._config.fallback_model and not self._breaker.allow(alias):
+            MODEL_PROXY_FALLBACK_TOTAL.labels(
+                model_alias=bounded_alias(alias),
+                fallback_alias=bounded_alias(self._config.fallback_model),
+            ).inc()
             return self._config.fallback_model, True
         return alias, False
 
@@ -98,6 +106,13 @@ class ModelGateway:
             alias=alias, prompt_tokens=prompt_tokens, completion_tokens=completion_tokens
         )
         TOKEN_COST_TOTAL.labels(model_alias=b_alias, token_type="total").inc(est_cost)
+        b_client = bound_label("client_id", tenant_id)
+        b_dept = bound_label("department", department)
+        COST_ALLOCATION_TOTAL.labels(
+            client_id=b_client,
+            department=b_dept,
+            env=self._env,
+        ).inc(est_cost)
 
         resolved_cost, source = self._pricing.resolve(
             alias=alias,
@@ -106,10 +121,9 @@ class ModelGateway:
             provider_cost_usd=provider_cost,
         )
         if source in {"provider", "tariff"}:
-            # Fixed v1 unbounded Prometheus label cardinality!
             COST_BILLING_TOTAL.labels(
-                client_id=bound_label("client_id", tenant_id),
-                department=bound_label("department", department),
+                client_id=b_client,
+                department=b_dept,
                 env=self._env,
             ).inc(resolved_cost)
         await self._budget.record_spend(alias, resolved_cost)
@@ -125,6 +139,14 @@ class ModelGateway:
                 cost_source=source,
             )
         )
+
+    @staticmethod
+    def _semantic_context_hash(messages: Sequence[dict[str, object]]) -> str:
+        # Hash all prior messages (system prompt + conversation history) so semantic
+        # cache hits can NEVER cross distinct system instructions or chat turns.
+        prefix = list(messages[:-1]) if len(messages) > 1 else []
+        encoded = json.dumps(prefix, sort_keys=True, ensure_ascii=False, default=str)
+        return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
     async def complete_text(
         self,
@@ -143,7 +165,7 @@ class ModelGateway:
         eff_dept = ctx.principal.department if ctx else "unknown"
         agent = ctx.agent_name if ctx else "supervisor"
 
-        # 1. Exact L1/L2 prompt cache
+        # 1. Exact L1/L2 prompt cache (always isolated by alias, messages, temp, tenant, owner).
         cache_key = self._prompt_cache.make_key(
             alias=alias, messages=messages, temperature=temperature, tenant_id=eff_tenant, owner_id=eff_owner
         )
@@ -151,16 +173,33 @@ class ModelGateway:
         if cached is not None:
             return cached
 
-        # 2. Optional semantic cache (domain-threshold guarded)
+        # 2. Optional semantic cache — skipped for control/judge aliases and multi-turn replies.
         query_vec: list[float] | None = None
-        if self._embeddings is not None and temperature <= 0.3 and messages:
-            last_content = str(messages[-1].get("content", ""))
-            if last_content:
-                vecs = await self._embeddings.embed_texts([last_content])
-                query_vec = vecs[0] if vecs else None
+        ctx_hash = self._semantic_context_hash(messages)
+        allow_semantic = (
+            self._embeddings is not None
+            and self._config.enable_semantic_cache
+            and temperature <= 0.3
+            and bool(messages)
+            and alias != self._config.guardrail_model
+            and sum(1 for m in messages if str(m.get("role", "")) == "user") == 1
+        )
+        if allow_semantic and self._embeddings is not None:
+            last_content = str(messages[-1].get("content", "")).strip()
+            if len(last_content) >= 12:
+                try:
+                    vecs = await self._embeddings.embed_texts([last_content])
+                    query_vec = vecs[0] if vecs else None
+                except Exception:
+                    logger.debug("Semantic cache embedding lookup skipped", exc_info=True)
                 if query_vec:
                     sem_hit = self._semantic_cache.lookup(
-                        tenant_id=eff_tenant, domain=domain, query_embedding=query_vec
+                        tenant_id=eff_tenant,
+                        owner_id=eff_owner,
+                        alias=alias,
+                        context_hash=ctx_hash,
+                        domain=domain,
+                        query_embedding=query_vec,
                     )
                     if sem_hit is not None:
                         return sem_hit
@@ -171,14 +210,17 @@ class ModelGateway:
             tenant_id=eff_tenant, agent_name=agent, enabled=self._config.enable_kv_prefix_headers
         )
         try:
-            response = await self._router.acompletion(
-                model=target_alias,
-                messages=list(messages),
-                temperature=temperature,
-                max_tokens=max_tokens or self._config.max_output_tokens,
-                timeout=self._config.request_timeout_seconds,
-                extra_headers=headers or None,
-            )
+            async def _call() -> Any:
+                return await self._router.acompletion(
+                    model=target_alias,
+                    messages=list(messages),
+                    temperature=temperature,
+                    max_tokens=max_tokens or self._config.max_output_tokens,
+                    timeout=self._config.request_timeout_seconds,
+                    extra_headers=headers or None,
+                )
+
+            response = await retry_async(_call, max_attempts=max(1, self._config.max_retries + 1))
             self._breaker.record_success(target_alias)
         except Exception:
             self._breaker.record_failure(target_alias)
@@ -199,7 +241,13 @@ class ModelGateway:
         await self._prompt_cache.set(cache_key, text, temperature=temperature)
         if query_vec:
             self._semantic_cache.store(
-                tenant_id=eff_tenant, domain=domain, query_embedding=query_vec, answer=text
+                tenant_id=eff_tenant,
+                owner_id=eff_owner,
+                alias=alias,
+                context_hash=ctx_hash,
+                domain=domain,
+                query_embedding=query_vec,
+                answer=text,
             )
         return text
 

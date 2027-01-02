@@ -11,7 +11,12 @@ from src.agentic.domain.config import ProtocolsConfig
 from src.agentic.domain.context import ExecutionContext
 from src.agentic.domain.models import AgentName
 from src.agentic.infrastructure.a2a.identity import A2AEnvelopeSigner
-from src.agentic.infrastructure.observability.metrics import AGENT_REQUESTS_TOTAL
+from src.agentic.infrastructure.observability.metrics import (
+    A2A_SSE_PARSE_ERRORS_TOTAL,
+    AGENT_REQUESTS_TOTAL,
+    CIRCUIT_OPEN_GAUGE,
+)
+from src.agentic.infrastructure.resilience import CircuitBreaker, retry_async
 from src.agentic.ports.agents import AgentChunk, AgentResult
 
 
@@ -36,6 +41,14 @@ class A2ARemoteAgentRunner:
             "coding": config.a2a_coding_url.rstrip("/"),
         }
         self._signer = signer
+        self._max_retries = max(0, config.a2a_max_retries)
+        self._breaker = CircuitBreaker(
+            failure_threshold=3,
+            cooldown_seconds=30.0,
+            on_state_change=lambda target, opened: CIRCUIT_OPEN_GAUGE.labels(
+                subsystem="a2a", target=target
+            ).set(1 if opened else 0),
+        )
         self._http = httpx.AsyncClient(timeout=config.a2a_coding_timeout_seconds)
 
     def _headers(self, context: ExecutionContext, idempotency_key: str) -> dict[str, str]:
@@ -84,17 +97,29 @@ class A2ARemoteAgentRunner:
             },
         }
         url = self._urls[agent]
+        if not self._breaker.allow(agent):
+            AGENT_REQUESTS_TOTAL.labels(agent=agent, mode="a2a", status="circuit_open").inc()
+            raise RuntimeError(f"A2A circuit breaker open for agent '{agent}'.")
         collected: list[str] = []
         completed_tools: list[str] = []
         tool_outputs: list[str] = []
         try:
-            async with self._http.stream(
-                "POST",
-                url,
-                json=payload,
-                headers=self._headers(context, idempotency_key),
-                timeout=timeout_seconds,
-            ) as resp:
+            async def _open_and_stream() -> httpx.Response:
+                req = self._http.build_request(
+                    "POST",
+                    url,
+                    json=payload,
+                    headers=self._headers(context, idempotency_key),
+                    timeout=timeout_seconds,
+                )
+                return await self._http.send(req, stream=True)
+
+            resp = await retry_async(
+                _open_and_stream,
+                max_attempts=self._max_retries + 1,
+                retryable=(httpx.ConnectError, httpx.ReadTimeout, httpx.PoolTimeout, TimeoutError, ConnectionError),
+            )
+            try:
                 resp.raise_for_status()
                 async for line in resp.aiter_lines():
                     if not line.startswith("data:"):
@@ -102,7 +127,11 @@ class A2ARemoteAgentRunner:
                     raw = line.removeprefix("data:").strip()
                     if not raw or raw == "[DONE]":
                         continue
-                    event = json.loads(raw)
+                    try:
+                        event = json.loads(raw)
+                    except json.JSONDecodeError:
+                        A2A_SSE_PARSE_ERRORS_TOTAL.labels(agent=agent).inc()
+                        continue
                     ev_kind = str(event.get("kind", "token"))
                     if ev_kind == "token":
                         piece = str(event.get("text", ""))
@@ -116,6 +145,7 @@ class A2ARemoteAgentRunner:
                             tool_outputs.append(str(meta["output"]))
                         yield AgentChunk(kind="tool_end", text=name, metadata=dict(meta) if isinstance(meta, dict) else {})
                     elif ev_kind == "approval_required":
+                        self._breaker.record_success(agent)
                         AGENT_REQUESTS_TOTAL.labels(agent=agent, mode="a2a", status="hitl").inc()
                         meta = event.get("metadata") or {}
                         yield AgentChunk(
@@ -128,6 +158,7 @@ class A2ARemoteAgentRunner:
                         )
                         return
                     elif ev_kind == "final":
+                        self._breaker.record_success(agent)
                         text = str(event.get("text", "")) or "".join(collected)
                         AGENT_REQUESTS_TOTAL.labels(agent=agent, mode="a2a", status="ok").inc()
                         yield AgentChunk(
@@ -136,6 +167,9 @@ class A2ARemoteAgentRunner:
                             metadata={"completed_tool_calls": completed_tools, "tool_outputs": tool_outputs},
                         )
                         return
+            finally:
+                await resp.aclose()
+            self._breaker.record_success(agent)
             AGENT_REQUESTS_TOTAL.labels(agent=agent, mode="a2a", status="ok").inc()
             yield AgentChunk(
                 kind="final",
@@ -143,6 +177,7 @@ class A2ARemoteAgentRunner:
                 metadata={"completed_tool_calls": completed_tools, "tool_outputs": tool_outputs},
             )
         except Exception:
+            self._breaker.record_failure(agent)
             AGENT_REQUESTS_TOTAL.labels(agent=agent, mode="a2a", status="error").inc()
             raise
 

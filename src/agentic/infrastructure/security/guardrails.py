@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 import unicodedata
 from dataclasses import dataclass, field
 from urllib.parse import unquote
@@ -11,7 +12,11 @@ from urllib.parse import unquote
 from src.agentic.domain.config import SafetyConfig
 from src.agentic.domain.errors import GuardrailViolationError
 from src.agentic.domain.models import SafetyFlag
-from src.agentic.infrastructure.observability.metrics import GUARDRAIL_DECISIONS_TOTAL
+from src.agentic.infrastructure.observability.metrics import (
+    GUARDRAIL_DECISIONS_TOTAL,
+    GUARDRAIL_SEMANTIC_DURATION,
+    GUARDRAIL_SEMANTIC_FALLBACK_TOTAL,
+)
 from src.agentic.infrastructure.resilience import CircuitBreaker
 from src.agentic.infrastructure.security.redaction import (
     decode_base64_candidates,
@@ -152,6 +157,7 @@ class GuardrailsService:
         ):
             return None
         if not self._breaker.allow("semantic_judge"):
+            GUARDRAIL_SEMANTIC_FALLBACK_TOTAL.labels(reason="circuit_open").inc()
             return (
                 SafetyFlag(
                     category="semantic_judge_unavailable",
@@ -162,6 +168,7 @@ class GuardrailsService:
                 if self._strict
                 else None
             )
+        started = time.monotonic()
         try:
             raw = await self._llm.complete_text(
                 self._judge_alias,
@@ -180,6 +187,7 @@ class GuardrailsService:
                 )
         except Exception:
             self._breaker.record_failure("semantic_judge")
+            GUARDRAIL_SEMANTIC_FALLBACK_TOTAL.labels(reason="judge_error").inc()
             if self._strict:
                 return SafetyFlag(
                     category="semantic_judge_error",
@@ -187,6 +195,8 @@ class GuardrailsService:
                     message="Semantic guardrail unavailable (fail-closed).",
                     blocked=True,
                 )
+        finally:
+            GUARDRAIL_SEMANTIC_DURATION.observe(max(0.0, time.monotonic() - started))
         return None
 
     async def check_input(self, text: str) -> GuardrailResult:

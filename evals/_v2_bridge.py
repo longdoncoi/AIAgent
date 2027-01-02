@@ -5,8 +5,14 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sys
 from functools import lru_cache
+from pathlib import Path
 from typing import Any
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
 from langchain_core.messages import AIMessage
 
@@ -98,6 +104,23 @@ class _EvalSettingsCompat:
     @property
     def eval_max_retries(self) -> int:
         return int(os.environ.get("EVAL_MAX_RETRIES", "3"))
+
+    @property
+    def eval_profile(self) -> str:
+        raw = os.environ.get("EVAL_PROFILE", "full").strip().lower()
+        return raw if raw in {"core", "full"} else "full"
+
+    @property
+    def enable_qdrant(self) -> bool:
+        return self._inner.rag.enable_qdrant
+
+    @property
+    def qdrant_host(self) -> str:
+        return self._inner.rag.qdrant_host
+
+    @property
+    def qdrant_port(self) -> int:
+        return self._inner.rag.qdrant_port
 
     @property
     def eval_smoke_sample_timeout_seconds(self) -> float:

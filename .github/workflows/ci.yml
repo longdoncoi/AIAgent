@@ -77,11 +77,14 @@ jobs:
       - name: Static Security Scan (bandit High-Severity Gate)
         run: uv run --no-sync bandit -r src/ -lll -q
 
-      - name: Production Dependency Vulnerability Scan (pip-audit)
+      - name: Production & Neural Dependency Vulnerability Scan (pip-audit)
         run: |
-          # uv.lock already resolves and pins the complete transitive graph.
+          # uv.lock already resolves and pins the complete transitive graph,
+          # including --extra neural shipped in Dockerfile.agent (so packages
+          # like transformers fail fast here instead of late in Trivy).
           # Do not let pip-audit re-resolve it against a mutable package index.
-          uv export --frozen --no-dev --no-emit-project \
+          uv export --frozen --no-dev --extra neural --no-emit-project \
+            --format requirements-txt \
             --output-file "$RUNNER_TEMP/production-requirements.txt"
           # Temporary exception: CVE-2026-137940 / GHSA-rr9w-vmjp-9cg9 (MODERATE,
           # published 2026-12-22T00:26Z) affects Pillow <= 13.0.0 (latest PyPI
@@ -437,7 +440,17 @@ jobs:
       CHECKPOINT_HMAC_SECRET: ${{ secrets.CHECKPOINT_HMAC_SECRET }}
       APPROVAL_PRIVATE_KEY: ${{ secrets.APPROVAL_PRIVATE_KEY }}
       POSTGRES_URI: ${{ secrets.POSTGRES_URI }}
+      REDIS_STATE_URL: ${{ secrets.REDIS_STATE_URL }}
       NEO4J_PASSWORD: ${{ secrets.NEO4J_PASSWORD }}
+      REASONING_LLM_API_BASE: ${{ vars.REASONING_LLM_API_BASE }}
+      FAST_LLM_API_BASE: ${{ vars.FAST_LLM_API_BASE }}
+      CODING_LLM_API_BASE: ${{ vars.CODING_LLM_API_BASE }}
+      EMBEDDING_API_BASE: ${{ vars.EMBEDDING_API_BASE }}
+      VLLM_API_KEY: ${{ secrets.VLLM_API_KEY }}
+      LLAMA_API_KEY: ${{ secrets.LLAMA_API_KEY }}
+      EMBEDDING_API_KEY: ${{ secrets.EMBEDDING_API_KEY }}
+      APPROVAL_PUBLIC_KEY: ${{ secrets.APPROVAL_PUBLIC_KEY }}
+      METRICS_AUTH_TOKEN: ${{ secrets.METRICS_AUTH_TOKEN }}
       LITELLM_BASE_URL: ${{ vars.LITELLM_BASE_URL }}
       LITELLM_API_KEY: ${{ secrets.LITELLM_API_KEY }}
       LLAMA_EMBED_BASE_URL: ${{ vars.LLAMA_EMBED_BASE_URL }}

@@ -204,7 +204,10 @@ async def run_release_gate() -> bool:
     from evals.run_eval import run_benchmark
 
     timeout = settings.eval_release_stage_timeout_seconds
-    active_profile = settings.eval_profile
+    active_profile = "core" if settings.eval_profile == "core" else "full"
+    from typing import Literal, cast
+
+    eval_profile_lit = cast(Literal["core", "full"], active_profile)
     datasets_dir = settings.project_root / "evals" / "datasets"
     dataset_revisions = [
         (await compute_dataset_revision(datasets_dir / name)).model_dump(mode="json")
@@ -230,7 +233,7 @@ async def run_release_gate() -> bool:
     )
     results["ragas"] = await _run_stage(
         "ragas",
-        lambda: run_ragas_benchmark("release", profile=active_profile),
+        lambda: run_ragas_benchmark("release", profile=eval_profile_lit),
         timeout=timeout,
     )
     results["red_teaming"] = await _run_stage(
@@ -240,7 +243,7 @@ async def run_release_gate() -> bool:
     )
     results["deepeval"] = await _run_stage(
         "deepeval",
-        lambda: run_deepeval_benchmark("release", profile=active_profile),
+        lambda: run_deepeval_benchmark("release", profile=eval_profile_lit),
         timeout=timeout,
     )
     if require_promptfoo:

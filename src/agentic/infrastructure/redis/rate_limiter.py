@@ -15,17 +15,31 @@ from src.agentic.ports.queue import RateLimitResult
 
 logger = logging.getLogger(__name__)
 
-_FIXED_WINDOW_LUA = """
-local current = redis.call('INCRBY', KEYS[1], tonumber(ARGV[1]))
-if current == tonumber(ARGV[1]) then
-    redis.call('EXPIRE', KEYS[1], tonumber(ARGV[2]))
+# Atomic sliding-window counter (interpolates previous window to prevent 2x boundary bursts).
+_SLIDING_WINDOW_LUA = """
+local cur_key = KEYS[1]
+local prev_key = KEYS[2]
+local amount = tonumber(ARGV[1])
+local window = tonumber(ARGV[2])
+local limit = tonumber(ARGV[3])
+local elapsed = tonumber(ARGV[4])
+
+local prev_count = tonumber(redis.call('GET', prev_key) or '0')
+local cur_count = tonumber(redis.call('GET', cur_key) or '0')
+local weight = (window - elapsed) / window
+local projected = (prev_count * weight) + cur_count + amount
+
+if projected > limit then
+    local retry = math.max(1, window - elapsed)
+    return {0, 0, retry}
 end
-local ttl = redis.call('TTL', KEYS[1])
-if current > tonumber(ARGV[3]) then
-    redis.call('DECRBY', KEYS[1], tonumber(ARGV[1]))
-    return {0, 0, ttl}
+
+local updated = redis.call('INCRBY', cur_key, amount)
+if updated == amount then
+    redis.call('EXPIRE', cur_key, window * 2 + 5)
 end
-return {1, tonumber(ARGV[3]) - current, ttl}
+local remaining = math.max(0, math.floor(limit - ((prev_count * weight) + updated)))
+return {1, remaining, 0}
 """
 
 _REFUND_LUA = """
@@ -56,26 +70,37 @@ def parse_trusted_proxies(cidrs: list[str]) -> tuple[Network, ...]:
     return tuple(parsed)
 
 
+def _is_trusted(addr: str, trusted_proxies: tuple[Network, ...]) -> bool:
+    try:
+        ip_obj = ip_address(addr)
+    except ValueError:
+        return False
+    return any(ip_obj in net for net in trusted_proxies)
+
+
 def resolve_client_ip(
     direct_peer: str,
     x_forwarded_for: str | None,
     trusted_proxies: tuple[Network, ...],
 ) -> str:
-    """Only trust X-Forwarded-For when direct peer belongs to trusted_proxies."""
+    """Walk X-Forwarded-For from RIGHT to LEFT stripping trusted proxies (anti-spoofing)."""
     if not trusted_proxies or not x_forwarded_for:
         return direct_peer or "unknown"
-    try:
-        peer_ip = ip_address(direct_peer)
-    except ValueError:
-        return direct_peer or "unknown"
-    if not any(peer_ip in net for net in trusted_proxies):
+    if not _is_trusted(direct_peer, trusted_proxies):
         return direct_peer
-    first_hop = x_forwarded_for.split(",", 1)[0].strip()
-    return first_hop or direct_peer
+    hops = [part.strip() for part in x_forwarded_for.split(",") if part.strip()]
+    for hop in reversed(hops):
+        try:
+            ip_address(hop)
+        except ValueError:
+            return direct_peer
+        if not _is_trusted(hop, trusted_proxies):
+            return hop
+    return hops[0] if hops else direct_peer
 
 
 class RedisRateLimiter:
-    """Fail-closed async rate limiter with zero sync Redis calls on the event loop."""
+    """Fail-closed async sliding-window rate limiter with zero sync Redis calls."""
 
     def __init__(self, redis: Redis | None, config: RedisConfig, *, strict: bool) -> None:
         self._redis = redis
@@ -83,16 +108,29 @@ class RedisRateLimiter:
         self._strict = strict
         self._window_seconds = 60
 
-    async def _consume(self, key: str, amount: int, limit: int, scope: str) -> RateLimitResult:
+    async def _consume(
+        self, key: str, amount: int, limit: int, scope: str, *, bucket: int | None = None
+    ) -> RateLimitResult:
         if self._redis is None:
             if self._strict:
                 RATE_LIMIT_REJECTIONS_TOTAL.labels(scope=f"{scope}_unavailable").inc()
                 return RateLimitResult(False, 0, 5.0, "rate_limiter_unavailable")
             return RateLimitResult(True, limit)
-        window_key = f"rl:{scope}:{key}:{int(time.time()) // self._window_seconds}"
+        now = time.time()
+        cur_bucket = int(now) // self._window_seconds if bucket is None else bucket
+        elapsed = int(now) % self._window_seconds
+        cur_key = f"rl:{scope}:{key}:{cur_bucket}"
+        prev_key = f"rl:{scope}:{key}:{cur_bucket - 1}"
         try:
             raw = await self._redis.eval(
-                _FIXED_WINDOW_LUA, 1, window_key, str(amount), str(self._window_seconds + 5), str(limit)
+                _SLIDING_WINDOW_LUA,
+                2,
+                cur_key,
+                prev_key,
+                str(amount),
+                str(self._window_seconds),
+                str(limit),
+                str(elapsed),
             )
             allowed = int(raw[0]) == 1
             remaining = max(0, int(raw[1]))
@@ -121,11 +159,14 @@ class RedisRateLimiter:
         amount = max(1, int(estimated_tokens))
         return await self._consume(user_key, amount, self._config.token_rate_limit_per_minute, "tokens")
 
-    async def refund_tokens(self, *, user_key: str, unused_tokens: int) -> None:
-        """Refund unused pre-reserved tokens using ACTUAL LLM usage (not response bytes)."""
+    async def refund_tokens(
+        self, *, user_key: str, unused_tokens: int, bucket: int | None = None
+    ) -> None:
+        """Refund unused pre-reserved tokens into the original minute bucket."""
         if self._redis is None or unused_tokens <= 0:
             return
-        window_key = f"rl:tokens:{user_key}:{int(time.time()) // self._window_seconds}"
+        target_bucket = int(time.time()) // self._window_seconds if bucket is None else bucket
+        window_key = f"rl:tokens:{user_key}:{target_bucket}"
         try:
             await self._redis.eval(_REFUND_LUA, 1, window_key, str(int(unused_tokens)))
         except (RedisError, OSError):

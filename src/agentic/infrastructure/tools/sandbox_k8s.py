@@ -46,7 +46,12 @@ class KubernetesGVisorSandbox:
         ext = "py" if language == "python" else "sh"
         cmd = ["python3", f"/script/run.{ext}"] if language == "python" else ["sh", f"/script/run.{ext}"]
         image = "python:3.12-slim" if language == "python" else "busybox:1.36"
-        labels = {"app": "agentic-sandbox", "agentic.io/tenant": tenant_id[:63], "agentic.io/run": run_id}
+        labels = {
+            "app": "agentic-sandbox",
+            "sandbox": "untrusted",
+            "agentic.io/tenant": tenant_id[:63],
+            "agentic.io/run": run_id,
+        }
 
         cm = client.V1ConfigMap(
             metadata=client.V1ObjectMeta(name=cm_name, namespace=ns, labels=labels),

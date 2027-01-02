@@ -8,6 +8,11 @@ from collections.abc import Sequence
 
 import httpx
 
+from src.agentic.infrastructure.observability.metrics import (
+    RAG_EMBED_PROBE_ERRORS_TOTAL,
+    RAG_RETRIEVAL_DEGRADED_TOTAL,
+)
+
 
 def deterministic_dev_embedding(text: str, dimension: int) -> list[float]:
     """Clearly labeled deterministic dev/test embedding when no embedding server runs."""
@@ -46,8 +51,12 @@ class OpenAICompatEmbeddingClient:
         return self._dim
 
     async def probe(self) -> bool:
-        vecs = await self.embed_texts(["dimension probe"])
-        return bool(vecs and len(vecs[0]) == self._dim)
+        try:
+            vecs = await self.embed_texts(["dimension probe"])
+            return bool(vecs and len(vecs[0]) == self._dim)
+        except Exception:
+            RAG_EMBED_PROBE_ERRORS_TOTAL.inc()
+            return False
 
     async def embed_texts(self, texts: Sequence[str]) -> list[list[float]]:
         if not texts:
@@ -65,7 +74,9 @@ class OpenAICompatEmbeddingClient:
                 raise ValueError(f"Embedding dimension mismatch (expected {self._dim}).")
             return vectors
         except Exception as exc:
+            RAG_RETRIEVAL_DEGRADED_TOTAL.labels(reason="embedding_fallback").inc()
             if self._required:
+                RAG_EMBED_PROBE_ERRORS_TOTAL.inc()
                 raise RuntimeError(f"Required embedding service unavailable: {exc}") from exc
             return [deterministic_dev_embedding(t, self._dim) for t in texts]
 

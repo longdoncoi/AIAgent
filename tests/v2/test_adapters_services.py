@@ -8,7 +8,6 @@ import subprocess
 import sys
 import types
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -281,16 +280,18 @@ async def test_a2a_remote_and_inprocess_runners() -> None:
             for line in lines:
                 yield line
 
-    @asynccontextmanager
-    async def _stream(*args: Any, **kwargs: Any) -> AsyncIterator[_FakeResp]:
-        yield _FakeResp()
+        async def aclose(self) -> None:
+            return None
 
-    with patch.object(runner._http, "stream", side_effect=_stream):
+    async def _send(*args: Any, **kwargs: Any) -> _FakeResp:
+        return _FakeResp()
+
+    with patch.object(runner._http, "send", side_effect=_send):
         res = await runner.run_step("chat", "hi", context=_ctx("chat", grant="g"), idempotency_key="k1", timeout_seconds=5.0)
         assert res.output == "Hi there" and res.completed_tool_calls == ["search"]
 
     lines[:] = ["data: " + json.dumps({"kind": "approval_required", "text": "need approval", "metadata": {"tool_name": "exec"}})]
-    with patch.object(runner._http, "stream", side_effect=_stream):
+    with patch.object(runner._http, "send", side_effect=_send):
         res_h = await runner.run_step("coding", "run", context=_ctx("coding"), idempotency_key="k2", timeout_seconds=5.0)
         assert res_h.approval_required is not None and res_h.approval_required["tool_name"] == "exec"
     await runner.aclose()

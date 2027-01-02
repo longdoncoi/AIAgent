@@ -1,9 +1,10 @@
-"""Unified FastAPI route handlers (chat SSE, approvals, admin, webhooks, health, metrics)."""
+"""Unified FastAPI route handlers (chat SSE, approvals, admin, DLQ, webhooks, health, metrics)."""
 
 from __future__ import annotations
 
 import asyncio
 import hmac
+import time
 import uuid
 from typing import Any
 
@@ -14,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from src.agentic.application.container import AppContainer
 from src.agentic.domain.context import ExecutionContext, Principal
-from src.agentic.domain.errors import AuthenticationError, AuthorizationError
+from src.agentic.domain.errors import AuthenticationError, AuthorizationError, RateLimitError
 from src.agentic.domain.models import ApprovalDecision
 from src.agentic.entrypoints.http.sse import encode_safe_sse_stream
 from src.agentic.infrastructure.observability.metrics import REGISTRY
@@ -97,7 +98,6 @@ async def metrics(
         expected = f"Bearer {token_secret.get_secret_value()}"
         if not authorization or not hmac.compare_digest(authorization, expected):
             raise AuthenticationError("Invalid metrics bearer token.")
-    # Offload generate_latest() so it never blocks the event loop.
     payload = await asyncio.to_thread(generate_latest, REGISTRY)
     return Response(content=payload, media_type=CONTENT_TYPE_LATEST)
 
@@ -110,19 +110,28 @@ async def chat_stream(
     container: AppContainer = Depends(get_container),
 ) -> StreamingResponse:
     assert container.guardrails is not None and container.chat_service is not None
-    # Pre-stream checks raise typed DomainError -> proper HTTP 400/429/503 RFC 9457 (NOT HTTP 200 SSE!).
+    # Pre-stream checks raise typed DomainError -> proper HTTP 400/429/503 RFC 9457.
     guarded = await container.guardrails.check_input(body.query)
+    if container.rate_limiter is not None:
+        est_tokens = max(64, len(guarded.text) // 4 + 256)
+        tok_rl = await container.rate_limiter.check_tokens(
+            user_key=f"{principal.tenant_id}:{principal.subject}",
+            estimated_tokens=est_tokens,
+        )
+        if not tok_rl.allowed:
+            raise RateLimitError(tok_rl.reason or "Token rate limit exceeded.")
+
     request_id = str(getattr(request.state, "request_id", uuid.uuid4().hex))
     ctx = ExecutionContext(
         principal=principal,
         request_id=request_id,
         turn_id=uuid.uuid4().hex,
         thread_id=body.thread_id,
+        deadline_monotonic=time.monotonic() + float(container.settings.safety.graph_execution_timeout_seconds),
     )
 
     async def _gen() -> Any:
         assert container.chat_service is not None and container.guardrails is not None
-        # Acquire admission slot BEFORE thread lease (fixes v1 queued-client lease starvation!).
         async with container.bulkhead.acquire():
             stream = container.chat_service.stream_turn(
                 query=guarded.text,
@@ -132,6 +141,8 @@ async def chat_stream(
             )
             safe_guard = container.guardrails.new_streaming_guard()
             async for chunk in encode_safe_sse_stream(stream, guard=safe_guard):
+                if await request.is_disconnected():
+                    break
                 yield chunk
 
     return StreamingResponse(_gen(), media_type="text/event-stream")
@@ -189,16 +200,51 @@ async def signal_workflow(
     )
 
 
+@router.get("/api/v1/admin/notifications/dlq")
+async def inspect_notifications_dlq(
+    limit: int = 50,
+    principal: Principal = Depends(get_principal),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, object]:
+    if not principal.is_admin:
+        raise AuthorizationError("Admin role required.")
+    safe_limit = max(1, min(limit, 200))
+    if container.redis_pools is None:
+        return {"count": 0, "items": []}
+    state_redis = container.redis_pools.state_client()
+    dlq_key = container.settings.notifications.dlq_key
+    depth = int(await state_redis.xlen(dlq_key))
+    entries = await state_redis.xrevrange(dlq_key, max="+", min="-", count=safe_limit)
+    items = [
+        {
+            "id": eid.decode("utf-8") if isinstance(eid, bytes) else str(eid),
+            "fields": {
+                (k.decode("utf-8") if isinstance(k, bytes) else str(k)): (
+                    v.decode("utf-8") if isinstance(v, bytes) else str(v)
+                )
+                for k, v in fields.items()
+            },
+        }
+        for eid, fields in (entries or [])
+        if isinstance(fields, dict)
+    ]
+    return {"count": depth, "items": items}
+
+
 @router.post("/api/v1/admin/rtbf/purge")
 async def purge_user(
     body: RTBFRequest,
     principal: Principal = Depends(get_principal),
     container: AppContainer = Depends(get_container),
 ) -> dict[str, object]:
-    if not principal.is_admin and (
-        principal.tenant_id != body.tenant_id or principal.subject != body.owner_id
-    ):
-        raise AuthorizationError("Cannot purge another principal's data.")
+    same_tenant = principal.tenant_id == body.tenant_id
+    allowed = (
+        principal.is_platform_admin
+        or (principal.is_admin and same_tenant)
+        or (same_tenant and principal.subject == body.owner_id)
+    )
+    if not allowed:
+        raise AuthorizationError("Cannot purge another tenant or principal's data.")
     assert container.rtbf_service is not None
     report = await container.rtbf_service.purge(
         tenant_id=body.tenant_id, owner_id=body.owner_id, dry_run=body.dry_run

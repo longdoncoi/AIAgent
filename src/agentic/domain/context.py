@@ -51,8 +51,12 @@ class Principal:
         object.__setattr__(self, "roles", tuple(sorted({r.strip().lower() for r in self.roles if r.strip()})))
 
     @property
+    def is_platform_admin(self) -> bool:
+        return "platform_admin" in self.roles
+
+    @property
     def is_admin(self) -> bool:
-        return "admin" in self.roles or "platform_admin" in self.roles
+        return "admin" in self.roles or self.is_platform_admin
 
     @property
     def is_approver(self) -> bool:

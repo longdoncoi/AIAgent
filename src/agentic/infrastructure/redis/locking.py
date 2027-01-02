@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -11,6 +12,11 @@ from contextlib import asynccontextmanager
 from redis.asyncio import Redis
 
 from src.agentic.domain.errors import ConflictError, QueueFullError
+from src.agentic.infrastructure.observability.metrics import (
+    CHAT_ACTIVE_EXECUTIONS,
+    CHAT_QUEUE_REJECTIONS_TOTAL,
+    CHAT_QUEUE_WAIT_DURATION,
+)
 
 _RENEW_LUA = """
 if redis.call('GET', KEYS[1]) == ARGV[1] then
@@ -93,19 +99,25 @@ class AdmissionBulkhead:
     @asynccontextmanager
     async def acquire(self) -> AsyncIterator[None]:
         if self._waiting >= self._max_waiting:
+            CHAT_QUEUE_REJECTIONS_TOTAL.labels(reason="queue_full").inc()
             raise QueueFullError("Execution admission queue is full; please retry shortly.")
+        wait_started = time.monotonic()
         self._waiting += 1
         try:
             await asyncio.wait_for(self._semaphore.acquire(), timeout=self._wait_timeout)
         except TimeoutError as exc:
+            CHAT_QUEUE_REJECTIONS_TOTAL.labels(reason="wait_timeout").inc()
             raise QueueFullError("Timed out waiting for an execution slot.") from exc
         finally:
             self._waiting -= 1
+            CHAT_QUEUE_WAIT_DURATION.observe(max(0.0, time.monotonic() - wait_started))
         self._active += 1
+        CHAT_ACTIVE_EXECUTIONS.inc()
         try:
             yield
         finally:
             self._active -= 1
+            CHAT_ACTIVE_EXECUTIONS.dec()
             self._semaphore.release()
 
     def stats(self) -> dict[str, int]:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any
 
@@ -87,13 +88,15 @@ class MCPClientManager:
         url = self._urls[server_key]
 
         try:
-            # Fixed v1 bug: ephemeral sessions use a scoped AsyncClient instead of
-            # closing self._http (which broke concurrent pooled calls!).
             if self._ephemeral:
                 async with httpx.AsyncClient(timeout=timeout_seconds) as temp_client:
-                    output = await self._call_streamable(temp_client, url, tool_name, args, context)
+                    output = await self._call_streamable(
+                        temp_client, url, tool_name, args, context, timeout_seconds=timeout_seconds
+                    )
             else:
-                output = await self._call_streamable(self._http, url, tool_name, args, context)
+                output = await self._call_streamable(
+                    self._http, url, tool_name, args, context, timeout_seconds=timeout_seconds
+                )
             TOOL_EXECUTIONS_TOTAL.labels(tool_name=tool_name, risk_level=risk, status="ok").inc()
             return output
         except Exception:
@@ -107,6 +110,8 @@ class MCPClientManager:
         tool_name: str,
         args: dict[str, object],
         context: ExecutionContext,
+        *,
+        timeout_seconds: float,
     ) -> str:
         payload: dict[str, Any] = {
             "jsonrpc": "2.0",
@@ -114,9 +119,14 @@ class MCPClientManager:
             "method": "tools/call",
             "params": {"name": tool_name, "arguments": args},
         }
-        resp = await client.post(url, json=payload, headers=self._headers(context))
+        headers = {**self._headers(context), "Accept": "application/json, text/event-stream"}
+        resp = await client.post(url, json=payload, headers=headers, timeout=timeout_seconds)
         resp.raise_for_status()
-        data = resp.json()
+        content_type = resp.headers.get("content-type", "").lower()
+        if "text/event-stream" in content_type:
+            data = self._parse_sse_jsonrpc(resp.text)
+        else:
+            data = resp.json()
         if "error" in data:
             raise RuntimeError(f"MCP error calling {tool_name}: {data['error']}")
         result = data.get("result") or {}
@@ -125,6 +135,22 @@ class MCPClientManager:
         content = result.get("content") or []
         parts = [str(item.get("text", "")) for item in content if isinstance(item, dict)]
         return "\n".join(parts)
+
+    @staticmethod
+    def _parse_sse_jsonrpc(body: str) -> dict[str, Any]:
+        last_payload: dict[str, Any] | None = None
+        for line in body.splitlines():
+            if not line.startswith("data:"):
+                continue
+            raw = line.removeprefix("data:").strip()
+            if not raw or raw == "[DONE]":
+                continue
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                last_payload = parsed
+        if last_payload is None:
+            raise RuntimeError("Empty SSE response from MCP server.")
+        return last_payload
 
     async def aclose(self) -> None:
         await self._http.aclose()

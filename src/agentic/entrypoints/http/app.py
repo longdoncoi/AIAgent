@@ -1,4 +1,4 @@
-"""FastAPI application factory with RFC 9457 errors, CORS outermost, and AppContainer lifespan."""
+"""FastAPI application factory with security headers, body cap, RFC 9457, and bounded metrics."""
 
 from __future__ import annotations
 
@@ -15,9 +15,19 @@ from src.agentic.application.container import AppContainer, build_container
 from src.agentic.domain.config import Settings, load_settings
 from src.agentic.domain.errors import DomainError
 from src.agentic.entrypoints.http.routes import router
-from src.agentic.infrastructure.observability.logging import REQUEST_ID_VAR
+from src.agentic.infrastructure.observability.logging import REQUEST_ID_VAR, TENANT_ID_VAR
 from src.agentic.infrastructure.observability.metrics import HTTP_REQUEST_DURATION
 from src.agentic.infrastructure.redis.rate_limiter import resolve_client_ip
+
+_MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB API limit
+
+
+def _route_label(request: Request) -> str:
+    route = request.scope.get("route")
+    template = getattr(route, "path", None)
+    if isinstance(template, str) and template:
+        return template
+    return "unmatched"
 
 
 def create_app(settings: Settings | None = None, *, container: AppContainer | None = None) -> FastAPI:
@@ -59,9 +69,34 @@ def create_app(settings: Settings | None = None, *, container: AppContainer | No
         req_id = request.headers.get("X-Request-Id") or uuid.uuid4().hex
         request.state.request_id = req_id
         tok = REQUEST_ID_VAR.set(req_id)
+        tenant_tok = TENANT_ID_VAR.set("-")
         started = time.monotonic()
         status_code = 500
         try:
+            content_length = request.headers.get("content-length")
+            if content_length:
+                try:
+                    if int(content_length) > _MAX_REQUEST_BODY_BYTES:
+                        status_code = 413
+                        return JSONResponse(
+                            status_code=413,
+                            content={
+                                "type": "https://agentic-platform.local/problems/payload_too_large",
+                                "title": "Payload Too Large",
+                                "status": 413,
+                                "detail": "Request body exceeds maximum allowed size.",
+                                "request_id": req_id,
+                            },
+                            media_type="application/problem+json",
+                        )
+                except ValueError:
+                    status_code = 400
+                    return JSONResponse(
+                        status_code=400,
+                        content={"status": 400, "detail": "Invalid Content-Length header."},
+                        media_type="application/problem+json",
+                    )
+
             if (
                 request.url.path not in {"/healthz", "/readyz", "/metrics"}
                 and request.method != "OPTIONS"
@@ -80,7 +115,9 @@ def create_app(settings: Settings | None = None, *, container: AppContainer | No
                         principal = await app_container.jwt_verifier.verify_bearer(auth_header)
                         request.state.principal = principal
                         user_key = f"{principal.tenant_id}:{principal.subject}"
+                        TENANT_ID_VAR.set(principal.tenant_id)
                     except DomainError as exc:
+                        status_code = exc.status_code
                         return JSONResponse(
                             status_code=exc.status_code,
                             content=exc.to_problem(instance=str(request.url.path), request_id=req_id),
@@ -88,6 +125,7 @@ def create_app(settings: Settings | None = None, *, container: AppContainer | No
                         )
                 rl = await app_container.rate_limiter.check_request(user_key=user_key, ip_key=client_ip)
                 if not rl.allowed:
+                    status_code = 429
                     return JSONResponse(
                         status_code=429,
                         headers={"Retry-After": str(int(max(1, rl.retry_after_seconds)))},
@@ -104,13 +142,20 @@ def create_app(settings: Settings | None = None, *, container: AppContainer | No
             response = await call_next(request)
             status_code = response.status_code
             response.headers["X-Request-Id"] = req_id
+            response.headers["X-Content-Type-Options"] = "nosniff"
+            response.headers["X-Frame-Options"] = "DENY"
+            response.headers["Referrer-Policy"] = "no-referrer"
+            response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
+            if cfg.is_strict:
+                response.headers["Strict-Transport-Security"] = "max-age=63072000; includeSubDomains"
             return response
         finally:
             HTTP_REQUEST_DURATION.labels(
                 method=request.method,
-                route=request.url.path,
+                route=_route_label(request),
                 status=str(status_code),
             ).observe(time.monotonic() - started)
+            TENANT_ID_VAR.reset(tenant_tok)
             REQUEST_ID_VAR.reset(tok)
 
     # CORS MUST be outermost so 401/429/503 carry Access-Control-* headers.

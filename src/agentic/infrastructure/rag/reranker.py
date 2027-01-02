@@ -8,6 +8,10 @@ from collections.abc import Sequence
 from typing import Any
 
 from src.agentic.domain.citations import lexical_terms
+from src.agentic.infrastructure.observability.metrics import (
+    RAG_RERANKER_FALLBACK_TOTAL,
+    RAG_RETRIEVAL_DEGRADED_TOTAL,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +50,8 @@ class CrossEncoderReranker:
                     f"Required neural reranker {self._model_name}@{self._revision} failed to load: {exc}"
                 ) from exc
             logger.warning("Neural reranker unavailable; using lexical_heuristic dev mode: %s", exc)
+            RAG_RERANKER_FALLBACK_TOTAL.inc()
+            RAG_RETRIEVAL_DEGRADED_TOTAL.labels(reason="reranker_fallback").inc()
             self._mode = "lexical_heuristic"
         return self._mode
 

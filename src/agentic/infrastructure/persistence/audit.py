@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 from collections.abc import Sequence
+from typing import Any
 
 from src.agentic.infrastructure.crypto import derive_subkey, hmac_sha256_hex, verify_hmac_hex
 from src.agentic.infrastructure.persistence.postgres import PostgresManager
@@ -74,10 +75,11 @@ class PostgresAuditLog:
         event_type: str,
         payload: dict[str, object],
         request_id: str = "",
+        conn: Any | None = None,
     ) -> str:
-        async with self._pg.pool.connection() as conn, conn.transaction():
-            await conn.execute("SELECT pg_advisory_xact_lock(%s)", (_advisory_lock_id(tenant_id),))
-            cur = await conn.execute(
+        async def _write(active_conn: Any) -> tuple[int, str]:
+            await active_conn.execute("SELECT pg_advisory_xact_lock(%s)", (_advisory_lock_id(tenant_id),))
+            cur = await active_conn.execute(
                 "SELECT chain_seq, entry_hash FROM audit_logs WHERE tenant_id = %s "
                 "ORDER BY chain_seq DESC LIMIT 1",
                 (tenant_id,),
@@ -95,7 +97,7 @@ class PostgresAuditLog:
                 prev_hash=prev_hash,
             )
             entry_hash = hmac_sha256_hex(self._active_key, canonical)
-            await conn.execute(
+            await active_conn.execute(
                 """
                 INSERT INTO audit_logs (
                     tenant_id, chain_seq, actor_id, event_type, request_id,
@@ -114,41 +116,59 @@ class PostgresAuditLog:
                     self._key_id,
                 ),
             )
+            return next_seq, entry_hash
+
+        if conn is not None:
+            next_seq, entry_hash = await _write(conn)
+        else:
+            async with self._pg.pool.connection() as managed_conn, managed_conn.transaction():
+                next_seq, entry_hash = await _write(managed_conn)
         # Log the ACTUAL chained DB hash (fixes v1 logging unchained hash).
         logger.info("audit event=%s tenant=%s seq=%s hash=%s", event_type, tenant_id, next_seq, entry_hash[:16])
         return entry_hash
 
-    async def verify_chain(self, *, tenant_id: str) -> tuple[bool, int, str | None]:
+    async def verify_chain(self, *, tenant_id: str, page_size: int = 500) -> tuple[bool, int, str | None]:
+        """Verify tenant audit chain via bounded keyset pagination (no full-table fetchall OOM)."""
         expected_prev = GENESIS_HASH
         checked = 0
+        last_seq = 0
+        batch_limit = max(1, min(page_size, 5000))
         async with self._pg.pool.connection() as conn:
-            cur = await conn.execute(
-                "SELECT chain_seq, actor_id, event_type, request_id, payload, prev_hash, entry_hash, key_id "
-                "FROM audit_logs WHERE tenant_id = %s ORDER BY chain_seq ASC",
-                (tenant_id,),
-            )
-            rows = await cur.fetchall()
-        for row in rows:
-            checked += 1
-            if int(row["chain_seq"]) != checked:
-                return False, checked, f"sequence gap at seq={row['chain_seq']} expected={checked}"
-            if str(row["prev_hash"]) != expected_prev:
-                return False, checked, f"broken prev_hash link at seq={checked}"
-            key = self._keys.get(str(row["key_id"]))
-            if key is None:
-                return False, checked, f"unknown key_id={row['key_id']!r} at seq={checked}"
-            canonical = _canonical_entry(
-                tenant_id=tenant_id,
-                chain_seq=checked,
-                actor_id=str(row["actor_id"]),
-                event_type=str(row["event_type"]),
-                request_id=str(row["request_id"]),
-                payload=dict(row["payload"] or {}),
-                prev_hash=expected_prev,
-            )
-            if not verify_hmac_hex(key, canonical, str(row["entry_hash"])):
-                return False, checked, f"HMAC mismatch at seq={checked}"
-            expected_prev = str(row["entry_hash"])
+            while True:
+                cur = await conn.execute(
+                    "SELECT chain_seq, actor_id, event_type, request_id, payload, prev_hash, entry_hash, key_id "
+                    "FROM audit_logs WHERE tenant_id = %s AND chain_seq > %s "
+                    "ORDER BY chain_seq ASC LIMIT %s",
+                    (tenant_id, last_seq, batch_limit),
+                )
+                rows = await cur.fetchall()
+                if not rows:
+                    break
+                for row in rows:
+                    checked += 1
+                    row_seq = int(row["chain_seq"])
+                    last_seq = row_seq
+                    if row_seq != checked:
+                        return False, checked, f"sequence gap at seq={row_seq} expected={checked}"
+                    if str(row["prev_hash"]) != expected_prev:
+                        return False, checked, f"broken prev_hash link at seq={checked}"
+                    key = self._keys.get(str(row["key_id"]))
+                    if key is None:
+                        return False, checked, f"unknown key_id={row['key_id']!r} at seq={checked}"
+                    canonical = _canonical_entry(
+                        tenant_id=tenant_id,
+                        chain_seq=checked,
+                        actor_id=str(row["actor_id"]),
+                        event_type=str(row["event_type"]),
+                        request_id=str(row["request_id"]),
+                        payload=dict(row["payload"] or {}),
+                        prev_hash=expected_prev,
+                    )
+                    if not verify_hmac_hex(key, canonical, str(row["entry_hash"])):
+                        return False, checked, f"HMAC mismatch at seq={checked}"
+                    expected_prev = str(row["entry_hash"])
+                if len(rows) < batch_limit:
+                    break
         return True, checked, None
 
 
@@ -168,7 +188,9 @@ class InMemoryAuditLog:
         event_type: str,
         payload: dict[str, object],
         request_id: str = "",
+        conn: Any | None = None,
     ) -> str:
+        del conn
         chain = self._rows.setdefault(tenant_id, [])
         seq = len(chain) + 1
         prev_hash = str(chain[-1]["entry_hash"]) if chain else GENESIS_HASH

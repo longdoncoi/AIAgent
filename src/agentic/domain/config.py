@@ -8,7 +8,6 @@ import json
 import os
 import secrets
 from collections.abc import Mapping
-from contextlib import suppress
 from ipaddress import ip_address
 from pathlib import Path
 from typing import Any, Literal
@@ -40,58 +39,27 @@ class RoleCapabilities(BaseModel, frozen=True):
 
 ROLE_CAPABILITIES: dict[ServiceRole, RoleCapabilities] = {
     "all": RoleCapabilities(
-        needs_http=True,
-        needs_postgres=True,
-        needs_redis_state=True,
-        needs_redis_cache=True,
-        needs_qdrant=True,
-        needs_llm=True,
-        needs_approval_signing=True,
-        needs_approval_verify=True,
+        needs_http=True, needs_postgres=True, needs_redis_state=True, needs_redis_cache=True,
+        needs_qdrant=True, needs_llm=True, needs_approval_signing=True, needs_approval_verify=True,
     ),
     "api": RoleCapabilities(
-        needs_http=True,
-        needs_postgres=True,
-        needs_redis_state=True,
-        needs_redis_cache=True,
-        needs_qdrant=True,
-        needs_llm=True,
-        needs_approval_signing=True,
-        needs_approval_verify=True,
+        needs_http=True, needs_postgres=True, needs_redis_state=True, needs_redis_cache=True,
+        needs_qdrant=True, needs_llm=True, needs_approval_signing=True, needs_approval_verify=True,
     ),
     "worker": RoleCapabilities(
-        needs_postgres=True,
-        needs_redis_state=True,
-        needs_redis_cache=True,
-        needs_qdrant=True,
-        needs_llm=True,
-        needs_approval_signing=True,
-        needs_approval_verify=True,
+        needs_postgres=True, needs_redis_state=True, needs_redis_cache=True,
+        needs_qdrant=True, needs_llm=True, needs_approval_signing=True, needs_approval_verify=True,
     ),
     "temporal": RoleCapabilities(
-        needs_postgres=True,
-        needs_redis_state=True,
-        needs_redis_cache=True,
-        needs_qdrant=True,
-        needs_llm=True,
-        needs_approval_verify=True,
+        needs_postgres=True, needs_redis_state=True, needs_redis_cache=True,
+        needs_qdrant=True, needs_llm=True, needs_approval_verify=True,
     ),
     "agent": RoleCapabilities(
-        needs_redis_state=True,
-        needs_redis_cache=True,
-        needs_qdrant=True,
-        needs_llm=True,
-        needs_approval_verify=True,
+        needs_redis_state=True, needs_redis_cache=True, needs_qdrant=True, needs_llm=True, needs_approval_verify=True,
     ),
-    "mcp": RoleCapabilities(
-        needs_redis_state=True,
-        needs_approval_verify=True,
-    ),
+    "mcp": RoleCapabilities(needs_redis_state=True, needs_approval_verify=True),
     "maintenance": RoleCapabilities(
-        needs_postgres=True,
-        needs_redis_state=True,
-        needs_qdrant=True,
-        needs_llm=True,
+        needs_postgres=True, needs_redis_state=True, needs_qdrant=True, needs_llm=True,
     ),
 }
 
@@ -187,10 +155,12 @@ def _validate_https_url(url: str, *, field_name: str, allow_private: bool = Fals
     if not allow_private:
         if host == "localhost":
             raise ValueError(f"{field_name} must not target localhost in strict mode")
-        with suppress(ValueError):
+        try:
             ip = ip_address(host)
-            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
-                raise ValueError(f"{field_name} must not target private/loopback IP in strict mode")
+        except ValueError:
+            ip = None
+        if ip is not None and (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved):
+            raise ValueError(f"{field_name} must not target private/loopback IP in strict mode")
 
 
 class AuthConfig(BaseModel):
@@ -635,11 +605,35 @@ class Settings(BaseSettings):
         )
         if self.rag.enable_qdrant and caps.needs_qdrant and not self.rag.qdrant_api_key:
             raise ValueError("rag.qdrant_api_key is required when Qdrant is enabled in strict environments.")
-        if self.notifications.enabled and self.notifications.slack_enabled:
-            url = self.notifications.slack_webhook_url
-            if not url or not url.get_secret_value().strip():
-                raise ValueError("notifications.slack_webhook_url is required when Slack is enabled.")
-            _validate_https_url(url.get_secret_value(), field_name="notifications.slack_webhook_url")
+        if self.rag.enable_kg and self.rag.kg_backend == "neo4j" and not self.rag.neo4j_password.get_secret_value().strip():
+            raise ValueError("rag.neo4j_password is required when Neo4j KG is enabled in strict environments.")
+        if self.service_role == "temporal" and self.protocols.temporal_enabled and not (
+            self.protocols.temporal_payload_key and self.protocols.temporal_payload_key.get_secret_value().strip()
+        ):
+            raise ValueError("protocols.temporal_payload_key is required for Temporal workers in strict environments.")
+        if self.service_role == "mcp" and not self.auth.s2s_accepted_tokens:
+            raise ValueError("auth.s2s_accepted_tokens is required for MCP servers in strict environments.")
+        if self.notifications.enabled:
+            n = self.notifications
+            if n.slack_enabled:
+                url = n.slack_webhook_url
+                if not url or not url.get_secret_value().strip():
+                    raise ValueError("notifications.slack_webhook_url is required when Slack is enabled.")
+                _validate_https_url(url.get_secret_value(), field_name="notifications.slack_webhook_url")
+            checks = [
+                *([("telegram_api_base_url", n.telegram_api_base_url)] if n.telegram_enabled else []),
+                *(
+                    [
+                        ("zalo_bot_api_base_url", n.zalo_bot_api_base_url),
+                        ("zalo_oa_api_base_url", n.zalo_oa_api_base_url),
+                        ("zalo_oa_oauth_url", n.zalo_oa_oauth_url),
+                    ]
+                    if n.zalo_enabled
+                    else []
+                ),
+            ]
+            for name, value in checks:
+                _validate_https_url(value, field_name=f"notifications.{name}")
         return self
 
 

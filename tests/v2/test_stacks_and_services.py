@@ -48,6 +48,33 @@ from src.agentic.infrastructure.resilience import CircuitBreaker
 from src.agentic.ports.observability import NotificationEvent
 
 
+class _FakePipeline:
+    def __init__(self, redis: _FakeAsyncRedis) -> None:
+        self._redis = redis
+        self._ops: list[Any] = []
+
+    async def __aenter__(self) -> _FakePipeline:
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        return None
+
+    def set(self, key: str, value: Any, ex: int | None = None, nx: bool = False) -> _FakePipeline:
+        self._ops.append(lambda: self._redis.set(key, value, ex=ex, nx=nx))
+        return self
+
+    def zadd(self, key: str, mapping: dict[str, float]) -> _FakePipeline:
+        self._ops.append(lambda: self._redis.zadd(key, mapping))
+        return self
+
+    def expire(self, key: str, ttl: int) -> _FakePipeline:
+        self._ops.append(lambda: self._redis.expire(key, ttl))
+        return self
+
+    async def execute(self) -> list[Any]:
+        return [await op() for op in self._ops]
+
+
 class _FakeAsyncRedis:
     """Minimal async Redis fake supporting checkpointer/cache tests cleanly."""
 
@@ -88,6 +115,9 @@ class _FakeAsyncRedis:
 
     async def expire(self, key: str, ttl: int) -> bool:
         return True
+
+    def pipeline(self, transaction: bool = True) -> _FakePipeline:
+        return _FakePipeline(self)
 
     async def delete(self, *keys: str) -> int:
         for k in keys:

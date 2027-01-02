@@ -382,6 +382,30 @@ async def test_redis_checkpointer_full_lifecycle() -> None:
             if key.startswith(prefix):
                 yield key
 
+    class _FakePipe:
+        def __init__(self) -> None:
+            self._ops: list[Any] = []
+
+        async def __aenter__(self) -> _FakePipe:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        def set(self, k: str, v: str, ex: int | None = None) -> _FakePipe:
+            self._ops.append(lambda: _set(k, v, ex=ex))
+            return self
+
+        def zadd(self, k: str, mapping: dict[str, float]) -> _FakePipe:
+            self._ops.append(lambda: _zadd(k, mapping))
+            return self
+
+        def expire(self, k: str, ttl: int) -> _FakePipe:
+            return self
+
+        async def execute(self) -> list[Any]:
+            return [await op() for op in self._ops]
+
     async def _delete(*keys: str) -> None:
         for k in keys:
             store.pop(k, None)
@@ -393,6 +417,7 @@ async def test_redis_checkpointer_full_lifecycle() -> None:
     redis.zrevrange.side_effect = _zrevrange
     redis.hset.side_effect = _hset
     redis.hgetall.side_effect = _hgetall
+    redis.pipeline = MagicMock(side_effect=lambda transaction=True: _FakePipe())
     redis.scan_iter = _scan_iter
     redis.delete.side_effect = _delete
 

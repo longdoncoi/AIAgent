@@ -7,14 +7,14 @@ import os
 import sys
 from pathlib import Path
 
-from alembic import command
-from alembic.config import Config
-
-from src.agentic.domain.config import load_settings
-
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+from alembic import command  # noqa: E402
+from alembic.config import Config  # noqa: E402
+
+from src.agentic.domain.config import load_settings  # noqa: E402
 
 
 def _alembic_cfg() -> Config:

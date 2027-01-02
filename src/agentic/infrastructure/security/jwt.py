@@ -64,11 +64,19 @@ class JWTVerifier:
         if jti and self._config.jwt_revocation_check and await self._is_revoked(jti):
             raise AuthenticationError("JWT token has been revoked.")
 
+        raw_tenant = claims.get("tenant_id")
+        if raw_tenant is None or not str(raw_tenant).strip():
+            if self._strict:
+                raise AuthenticationError("JWT token missing required tenant_id claim.")
+            tenant_id = "default"
+        else:
+            tenant_id = str(raw_tenant).strip()
+
         roles_raw = claims.get("roles", ())
         roles = tuple(str(r) for r in roles_raw) if isinstance(roles_raw, (list, tuple)) else ()
         return Principal(
             subject=str(claims["sub"]),
-            tenant_id=str(claims.get("tenant_id", "default")),
+            tenant_id=tenant_id,
             department=str(claims.get("department", "")),
             roles=roles,
             token_jti=jti,

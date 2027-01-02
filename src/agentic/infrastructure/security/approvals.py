@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hmac
 import time
 import uuid
+from collections import OrderedDict
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from redis.asyncio import Redis
@@ -16,6 +18,9 @@ from src.agentic.infrastructure.crypto import (
     sign_jws_ed25519,
     verify_jws_ed25519,
 )
+from src.agentic.infrastructure.observability.metrics import APPROVAL_GRANTS_TOTAL
+
+_MAX_LOCAL_NONCES = 10_000
 
 
 class Ed25519ApprovalCrypto:
@@ -42,7 +47,7 @@ class Ed25519ApprovalCrypto:
             self._keyring[self._kid] = self._private_key.public_key()
         for old_kid, encoded in config.approval_previous_public_keys.items():
             self._keyring[old_kid] = load_ed25519_public_key(encoded)
-        self._local_nonces: set[str] = set()
+        self._local_nonces: OrderedDict[str, float] = OrderedDict()
 
     def sign_grant(
         self,
@@ -71,6 +76,7 @@ class Ed25519ApprovalCrypto:
             "iat": now,
             "exp": now + max(10, ttl_seconds),
         }
+        APPROVAL_GRANTS_TOTAL.labels(outcome="issued").inc()
         return sign_jws_ed25519(claims, private_key=self._private_key, kid=self._kid)
 
     async def verify_and_consume(
@@ -80,31 +86,54 @@ class Ed25519ApprovalCrypto:
         expected_tenant_id: str,
         expected_tool_name: str,
         expected_args_digest: str,
+        expected_owner_id: str | None = None,
+        expected_turn_id: str | None = None,
+        expected_step_fingerprint: str | None = None,
     ) -> dict[str, object]:
         if not self._keyring:
+            APPROVAL_GRANTS_TOTAL.labels(outcome="rejected").inc()
             raise ApprovalDeniedError("No Ed25519 public keyring configured.")
         try:
             claims = verify_jws_ed25519(token, keyring=self._keyring)
         except ValueError as exc:
+            APPROVAL_GRANTS_TOTAL.labels(outcome="rejected").inc()
             raise ApprovalDeniedError(f"Invalid approval capability token: {exc}") from exc
 
         now = int(time.time())
         exp = int(str(claims.get("exp", 0)))
         if exp <= now:
+            APPROVAL_GRANTS_TOTAL.labels(outcome="expired").inc()
             raise ApprovalDeniedError("Approval capability token has expired.")
         if claims.get("tenant_id") != expected_tenant_id:
+            APPROVAL_GRANTS_TOTAL.labels(outcome="rejected").inc()
             raise ApprovalDeniedError("Approval grant tenant mismatch.")
         if claims.get("tool_name") != expected_tool_name:
+            APPROVAL_GRANTS_TOTAL.labels(outcome="rejected").inc()
             raise ApprovalDeniedError("Approval grant tool mismatch.")
-        if claims.get("args_digest") != expected_args_digest:
+        if not hmac.compare_digest(str(claims.get("args_digest", "")), expected_args_digest):
+            APPROVAL_GRANTS_TOTAL.labels(outcome="rejected").inc()
             raise ApprovalDeniedError("Approval grant arguments digest mismatch.")
+        if expected_owner_id is not None and claims.get("owner_id") != expected_owner_id:
+            APPROVAL_GRANTS_TOTAL.labels(outcome="rejected").inc()
+            raise ApprovalDeniedError("Approval grant owner mismatch.")
+        if expected_turn_id is not None and claims.get("turn_id") != expected_turn_id:
+            APPROVAL_GRANTS_TOTAL.labels(outcome="rejected").inc()
+            raise ApprovalDeniedError("Approval grant turn mismatch.")
+        if expected_step_fingerprint is not None and not hmac.compare_digest(
+            str(claims.get("step_fingerprint", "")), expected_step_fingerprint
+        ):
+            APPROVAL_GRANTS_TOTAL.labels(outcome="rejected").inc()
+            raise ApprovalDeniedError("Approval grant step fingerprint mismatch.")
 
         jti = str(claims.get("jti", "")).strip()
         if not jti:
+            APPROVAL_GRANTS_TOTAL.labels(outcome="rejected").inc()
             raise ApprovalDeniedError("Approval grant missing jti nonce.")
         ttl = max(30, exp - now + 30)
         if not await self._consume_nonce(jti, ttl):
+            APPROVAL_GRANTS_TOTAL.labels(outcome="replay").inc()
             raise ApprovalDeniedError("Approval grant nonce has already been used (replay blocked).")
+        APPROVAL_GRANTS_TOTAL.labels(outcome="verified").inc()
         return claims
 
     async def _consume_nonce(self, jti: str, ttl_seconds: int) -> bool:
@@ -113,7 +142,13 @@ class Ed25519ApprovalCrypto:
             return bool(await self._redis.set(key, "1", nx=True, ex=ttl_seconds))
         if self._strict:
             raise ApprovalDeniedError("State Redis required for replay-safe nonce consumption.")
+        now = time.monotonic()
+        expired = [k for k, exp_at in self._local_nonces.items() if exp_at <= now]
+        for k in expired:
+            self._local_nonces.pop(k, None)
         if jti in self._local_nonces:
             return False
-        self._local_nonces.add(jti)
+        self._local_nonces[jti] = now + ttl_seconds
+        while len(self._local_nonces) > _MAX_LOCAL_NONCES:
+            self._local_nonces.popitem(last=False)
         return True

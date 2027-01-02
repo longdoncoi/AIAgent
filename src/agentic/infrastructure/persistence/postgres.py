@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 
 from psycopg.rows import dict_row
@@ -47,6 +49,12 @@ class PostgresManager:
         self._pool = pool
         logger.info("Opened Postgres AsyncConnectionPool (max=%s).", self._config.pool_max_size)
         return pool
+
+    @asynccontextmanager
+    async def transaction(self) -> AsyncIterator[Any]:
+        """Yield a connection inside an explicit Postgres transaction (for atomic outbox+audit)."""
+        async with self.pool.connection() as conn, conn.transaction():
+            yield conn
 
     async def health(self) -> bool:
         if self._pool is None:

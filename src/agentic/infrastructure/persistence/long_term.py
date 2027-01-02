@@ -51,7 +51,8 @@ class PostgresLongTermMemory:
         limit: int = 5,
     ) -> list[MemoryEntry]:
         terms = lexical_terms(query)
-        like_pattern = f"%{query.strip()}%"
+        escaped = query.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        like_pattern = f"%{escaped}%"
         async with self._pg.pool.connection() as conn:
             if category:
                 cur = await conn.execute(
@@ -59,7 +60,7 @@ class PostgresLongTermMemory:
                     SELECT id, tenant_id, owner_id, category, content, metadata, created_at
                     FROM long_term_memories
                     WHERE tenant_id = %s AND owner_id = %s AND category = %s
-                      AND (content ILIKE %s OR to_tsvector('simple', content) @@ plainto_tsquery('simple', %s))
+                      AND (content ILIKE %s ESCAPE '\\' OR to_tsvector('simple', content) @@ plainto_tsquery('simple', %s))
                     ORDER BY created_at DESC LIMIT %s
                     """,
                     (tenant_id, owner_id, category, like_pattern, " ".join(terms) or query, max(1, limit)),
@@ -70,7 +71,7 @@ class PostgresLongTermMemory:
                     SELECT id, tenant_id, owner_id, category, content, metadata, created_at
                     FROM long_term_memories
                     WHERE tenant_id = %s AND owner_id = %s
-                      AND (content ILIKE %s OR to_tsvector('simple', content) @@ plainto_tsquery('simple', %s))
+                      AND (content ILIKE %s ESCAPE '\\' OR to_tsvector('simple', content) @@ plainto_tsquery('simple', %s))
                     ORDER BY created_at DESC LIMIT %s
                     """,
                     (tenant_id, owner_id, like_pattern, " ".join(terms) or query, max(1, limit)),

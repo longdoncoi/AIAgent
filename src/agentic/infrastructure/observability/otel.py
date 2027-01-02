@@ -35,15 +35,20 @@ class TelemetryManager:
         if self._provider is not None:
             return self._provider
         cfg = self._settings.obs
-        resource = Resource.create(
-            {
-                "service.name": cfg.otel_service_name,
-                "service.namespace": "agentic-platform",
-                "service.version": cfg.otel_service_version,
-                "deployment.environment.name": self._settings.environment,
-                "agentic.service_role": self._settings.service_role,
-            }
-        )
+        resource_attrs: dict[str, str] = {
+            "service.name": cfg.otel_service_name,
+            "service.namespace": "agentic-platform",
+            "service.version": cfg.otel_service_version,
+            "deployment.environment.name": self._settings.environment,
+            "agentic.service_role": self._settings.service_role,
+        }
+        if cfg.otel_resource_attributes.strip():
+            for pair in cfg.otel_resource_attributes.split(","):
+                if "=" in pair:
+                    k, v = pair.split("=", 1)
+                    if k.strip() and v.strip():
+                        resource_attrs[k.strip()] = v.strip()
+        resource = Resource.create(resource_attrs)
         provider = TracerProvider(resource=resource)
         provider.add_span_processor(GenAIContextSpanProcessor(cfg, strict=self._settings.is_strict))
         if cfg.enable_tracing:

@@ -30,6 +30,13 @@ from src.agentic.infrastructure.llm.router import build_litellm_router
 from src.agentic.infrastructure.notifications.service import NotificationService
 from src.agentic.infrastructure.observability.langsmith_feedback import LangSmithFeedbackAdapter
 from src.agentic.infrastructure.observability.logging import configure_json_logging
+from src.agentic.infrastructure.observability.metrics import (
+    HITL_DECISIONS_TOTAL,
+    HITL_PENDING_GAUGE,
+    MANUAL_REVIEW_REQUIRED_TOTAL,
+    NODE_DURATION,
+    REFLECTION_FALLBACK_TOTAL,
+)
 from src.agentic.infrastructure.observability.otel import TelemetryManager
 from src.agentic.infrastructure.persistence.audit import InMemoryAuditLog, PostgresAuditLog
 from src.agentic.infrastructure.persistence.billing import (
@@ -76,6 +83,8 @@ from src.agentic.infrastructure.security.approvals import Ed25519ApprovalCrypto
 from src.agentic.infrastructure.security.guardrails import GuardrailsService
 from src.agentic.infrastructure.security.jwt import JWTVerifier
 from src.agentic.infrastructure.security.policy import PolicyManager
+from src.agentic.infrastructure.temporal_client import TemporalWorkflowEngine
+from src.agentic.infrastructure.tools.agent_tools import build_agent_tools
 from src.agentic.infrastructure.tools.mcp_client import MCPClientManager
 from src.agentic.orchestration.agents.base import build_react_agent
 from src.agentic.orchestration.supervisor import SupervisorDeps, build_supervisor_graph
@@ -336,6 +345,28 @@ class AppContainer:
             self.agent_runner = A2ARemoteAgentRunner(self.settings.protocols, signer=signer)
         elif self.llm is not None:
             raw_router = self.llm.raw_router
+            rag_svc = self.rag_service
+
+            async def _rag_search(query: str, ctx: Any, top_k: int) -> str:
+                if rag_svc is None:
+                    return ""
+                chunks, citations = await rag_svc.retrieve(query, context=ctx, top_k=top_k)
+                if not chunks:
+                    return ""
+                body = "\n\n".join(c.text for c in chunks)
+                return f"{body}\n\n{citations}" if citations else body
+
+            def _make_tools(agent_name: Any) -> list[Any]:
+                return build_agent_tools(
+                    agent_name,
+                    policy=self.policy,
+                    mcp_client=self.mcp_client,
+                    rag_search=_rag_search if rag_svc is not None else None,
+                    guardrails=self.guardrails,
+                    require_approval=self.settings.safety.require_tool_approval,
+                    use_remote_mcp=self.settings.protocols.use_remote_mcp,
+                )
+
             self.agent_runner = InProcessAgentRunner(
                 graphs={
                     "chat": lambda: build_react_agent(
@@ -345,7 +376,7 @@ class AppContainer:
                             router=raw_router,
                             max_tokens=self.settings.llm.max_output_tokens,
                         ),
-                        tools=[],
+                        tools=_make_tools("chat"),
                     ),
                     "rag": lambda: build_react_agent(
                         "rag",
@@ -354,7 +385,7 @@ class AppContainer:
                             router=raw_router,
                             max_tokens=self.settings.llm.max_output_tokens,
                         ),
-                        tools=[],
+                        tools=_make_tools("rag"),
                     ),
                     "coding": lambda: build_react_agent(
                         "coding",
@@ -363,7 +394,7 @@ class AppContainer:
                             router=raw_router,
                             max_tokens=self.settings.llm.max_output_tokens,
                         ),
-                        tools=[],
+                        tools=_make_tools("coding"),
                     ),
                 }
             )
@@ -379,6 +410,9 @@ class AppContainer:
                     safety=self.settings.safety,
                     reasoning_model=self.settings.llm.default_reasoning_model,
                     fast_model=self.settings.llm.default_fast_model,
+                    on_node_duration=lambda node, elapsed: NODE_DURATION.labels(node_name=node).observe(elapsed),
+                    on_reflection_fallback=lambda reason: REFLECTION_FALLBACK_TOTAL.labels(reason=reason).inc(),
+                    on_manual_review=lambda reason: MANUAL_REVIEW_REQUIRED_TOTAL.labels(reason=reason).inc(),
                 ),
                 checkpointer=self.checkpointer,
             )
@@ -389,12 +423,19 @@ class AppContainer:
             self.notifications.start_consumer()
 
         # 9. Application use-case services
+        def _pending_delta(delta: int) -> None:
+            if delta >= 0:
+                HITL_PENDING_GAUGE.inc(delta)
+            else:
+                HITL_PENDING_GAUGE.dec(abs(delta))
+
         self.chat_service = ChatService(
             settings=self.settings,
             threads=self.threads,
             audit=self.audit,
             graph_getter=lambda: self.supervisor_graph,
             lock=self.dist_lock,
+            on_hitl_pending=_pending_delta,
         )
         self.approval_service = ApprovalService(
             settings=self.settings,
@@ -406,8 +447,20 @@ class AppContainer:
             lock=self.dist_lock,
             job_queue=self.job_queue,
             notifier=self.notifications,
+            transaction_ctx=self.postgres.transaction if self.postgres is not None else None,
+            on_decision=lambda dec: HITL_DECISIONS_TOTAL.labels(decision=dec).inc(),
+            on_pending_delta=_pending_delta,
         )
-        self.admin_service = AdminService(policy=self.policy)
+        workflows = (
+            TemporalWorkflowEngine(
+                self.settings.protocols,
+                fallback_secret=self.settings.db.checkpoint_hmac_secret.get_secret_value(),
+                strict=self.settings.is_strict,
+            )
+            if self.settings.protocols.temporal_enabled
+            else None
+        )
+        self.admin_service = AdminService(policy=self.policy, workflows=workflows)
         self.rtbf_service = RTBFService(
             threads=self.threads,
             ltm=self.ltm,

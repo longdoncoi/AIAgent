@@ -369,7 +369,8 @@ def test_http_a2a_and_mcp_apps(tmp_path: Path) -> None:
     assert client.post("/api/v1/approvals/th1/ap1/decision", json=dec.model_dump()).status_code == 202
     assert client.post("/api/v1/admin/policy/reload").status_code == 200
     assert client.post("/api/v1/admin/workflows/wf1/signal", json={"signal_name": "pause"}).status_code == 200
-    assert client.post("/api/v1/admin/rtbf/purge", json={"tenant_id": "t1", "owner_id": "u1", "dry_run": True}).status_code == 200
+    assert client.post("/api/v1/admin/rtbf/purge", json={"tenant_id": "t1", "owner_id": "u1", "dry_run": True}).status_code == 403
+    assert client.post("/api/v1/admin/rtbf/purge", json={"tenant_id": "default", "owner_id": "u1", "dry_run": True}).status_code == 200
     assert client.post("/api/v1/webhooks/alertmanager", json={"alerts": []}, headers={"Authorization": "Bearer wrong"}).status_code == 401
     assert client.post(
         "/api/v1/webhooks/alertmanager",

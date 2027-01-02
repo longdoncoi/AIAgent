@@ -23,8 +23,8 @@
         },
         {
           "refId": "B",
-          "legendFormat": "Prompt Cache Hit Rate ({{model_alias}})",
-          "expr": "sum(rate(agent_prompt_cache_hits_total[5m])) by (model_alias) / clamp_min(sum(rate(agent_prompt_cache_hits_total[5m])) by (model_alias) + sum(rate(agent_prompt_cache_misses_total[5m])) by (model_alias), 1e-9)"
+          "legendFormat": "Prompt Cache Hit Rate",
+          "expr": "sum(rate(agent_prompt_cache_hits_total[5m])) / clamp_min(sum(rate(agent_prompt_cache_hits_total[5m])) + sum(rate(agent_prompt_cache_misses_total[5m])), 1e-9)"
         }
       ]
     },
@@ -42,8 +42,8 @@
         },
         {
           "refId": "B",
-          "legendFormat": "Prompt {{model_alias}} {{tier}}",
-          "expr": "sum(rate(agent_prompt_cache_tier_hits_total[5m])) by (model_alias, tier)"
+          "legendFormat": "Prompt {{tier}}",
+          "expr": "sum(rate(agent_prompt_cache_tier_hits_total[5m])) by (tier)"
         }
       ]
     },
@@ -55,10 +55,10 @@
       "gridPos": { "h": 7, "w": 12, "x": 0, "y": 7 },
       "targets": [
         { "refId": "A", "legendFormat": "degraded {{reason}}", "expr": "sum(rate(agent_rag_retrieval_degraded_total[5m])) by (reason)" },
-        { "refId": "B", "legendFormat": "dense_err {{reason}}", "expr": "sum(rate(agent_rag_dense_retrieval_errors_total[5m])) by (reason)" },
-        { "refId": "C", "legendFormat": "reranker_fb {{reason}}", "expr": "sum(rate(agent_rag_reranker_fallback_total[5m])) by (reason)" },
-        { "refId": "D", "legendFormat": "embed_err {{reason}}", "expr": "sum(rate(agent_rag_embed_probe_errors_total[5m])) by (reason)" },
-        { "refId": "E", "legendFormat": "bm25_trunc {{reason}}", "expr": "sum(rate(agent_rag_bm25_truncations_total[5m])) by (reason)" }
+        { "refId": "B", "legendFormat": "dense_err", "expr": "sum(rate(agent_rag_dense_retrieval_errors_total[5m]))" },
+        { "refId": "C", "legendFormat": "reranker_fb", "expr": "sum(rate(agent_rag_reranker_fallback_total[5m]))" },
+        { "refId": "D", "legendFormat": "embed_err", "expr": "sum(rate(agent_rag_embed_probe_errors_total[5m]))" },
+        { "refId": "E", "legendFormat": "bm25_trunc", "expr": "sum(rate(agent_rag_bm25_truncations_total[5m]))" }
       ]
     },
     {
@@ -68,9 +68,9 @@
       "datasource": { "type": "prometheus", "uid": "prometheus-uid" },
       "gridPos": { "h": 7, "w": 12, "x": 12, "y": 7 },
       "targets": [
-        { "refId": "A", "legendFormat": "decision {{path}}/{{outcome}}", "expr": "sum(rate(agent_guardrail_semantic_decisions_total[5m])) by (path, outcome)" },
-        { "refId": "B", "legendFormat": "fallback {{mode}}", "expr": "sum(rate(agent_guardrail_semantic_fallback_total[5m])) by (mode)" },
-        { "refId": "C", "legendFormat": "p95s {{path}}", "expr": "histogram_quantile(0.95, sum(rate(agent_guardrail_semantic_duration_seconds_bucket[5m])) by (le, path))" }
+        { "refId": "A", "legendFormat": "decision {{stage}}/{{decision}}", "expr": "sum(rate(agent_guardrail_semantic_decisions_total[5m])) by (stage, decision)" },
+        { "refId": "B", "legendFormat": "fallback {{reason}}", "expr": "sum(rate(agent_guardrail_semantic_fallback_total[5m])) by (reason)" },
+        { "refId": "C", "legendFormat": "p95s", "expr": "histogram_quantile(0.95, sum(rate(agent_guardrail_semantic_duration_seconds_bucket[5m])) by (le))" }
       ]
     },
     {
@@ -100,7 +100,7 @@
       "datasource": { "type": "prometheus", "uid": "prometheus-uid" },
       "gridPos": { "h": 6, "w": 9, "x": 6, "y": 14 },
       "targets": [
-        { "refId": "A", "legendFormat": "hitl {{decision}}/{{risk_level}}", "expr": "sum(rate(agent_hitl_approvals_total[5m])) by (decision, risk_level)" },
+        { "refId": "A", "legendFormat": "hitl {{decision}}", "expr": "sum(rate(agent_hitl_approvals_total[5m])) by (decision)" },
         { "refId": "B", "legendFormat": "grant {{outcome}}", "expr": "sum(rate(agent_approval_grants_total[5m])) by (outcome)" },
         { "refId": "C", "legendFormat": "manual_review {{reason}}", "expr": "sum(rate(agent_manual_review_required_total[5m])) by (reason)" },
         { "refId": "D", "legendFormat": "reflect_fb {{reason}}", "expr": "sum(rate(agent_reflection_fallback_total[5m])) by (reason)" }
@@ -113,10 +113,10 @@
       "datasource": { "type": "prometheus", "uid": "prometheus-uid" },
       "gridPos": { "h": 6, "w": 9, "x": 15, "y": 14 },
       "targets": [
-        { "refId": "A", "legendFormat": "chkpt {{backend}}/{{operation}}", "expr": "sum(rate(agent_checkpoint_persist_errors_total[5m])) by (backend, operation)" },
-        { "refId": "B", "legendFormat": "ltm_write {{backend}}", "expr": "sum(rate(agent_ltm_write_errors_total[5m])) by (backend)" },
-        { "refId": "C", "legendFormat": "ltm_recall {{reason}}", "expr": "sum(rate(agent_ltm_recall_errors_total[5m])) by (reason)" },
-        { "refId": "D", "legendFormat": "ratelimit {{layer}}", "expr": "sum(rate(agent_rate_limit_rejections_total[5m])) by (layer)" },
+        { "refId": "A", "legendFormat": "chkpt_err", "expr": "sum(rate(agent_checkpoint_persist_errors_total[5m]))" },
+        { "refId": "B", "legendFormat": "ltm_write_err", "expr": "sum(rate(agent_ltm_write_errors_total[5m]))" },
+        { "refId": "C", "legendFormat": "ltm_recall_err", "expr": "sum(rate(agent_ltm_recall_errors_total[5m]))" },
+        { "refId": "D", "legendFormat": "ratelimit {{scope}}", "expr": "sum(rate(agent_rate_limit_rejections_total[5m])) by (scope)" },
         { "refId": "E", "legendFormat": "tool {{tool_name}}/{{status}}", "expr": "sum(rate(agent_tool_executions_total[5m])) by (tool_name, status)" }
       ]
     }

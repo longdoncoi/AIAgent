@@ -18,10 +18,10 @@ from langgraph.checkpoint.base import (
     CheckpointTuple,
     get_checkpoint_id,
 )
-from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from redis.asyncio import Redis
 
 from src.agentic.infrastructure.crypto import derive_subkey, hmac_sha256_hex, verify_hmac_hex
+from src.agentic.infrastructure.persistence.checkpointer_pg import build_safe_serde
 
 
 class RedisCheckpointer(BaseCheckpointSaver[str]):
@@ -46,7 +46,7 @@ class RedisCheckpointer(BaseCheckpointSaver[str]):
     ) -> None:
         if strict and serializer == "pickle_hmac":
             raise ValueError("pickle_hmac serializer is forbidden in strict staging/production environments.")
-        super().__init__(serde=JsonPlusSerializer())
+        super().__init__(serde=build_safe_serde())
         self._redis = redis
         self._ttl = max(60, ttl_seconds)
         self._prefix = prefix
@@ -186,10 +186,14 @@ class RedisCheckpointer(BaseCheckpointSaver[str]):
         )
         cp_key = self._cp_key(thread_id, ns, cid)
         idx_key = self._idx_key(thread_id, ns)
-        await self._redis.set(cp_key, envelope, ex=self._ttl)
-        seq = await self._redis.incr(f"{self._prefix}:seq:{thread_id}:{ns}")
-        await self._redis.zadd(idx_key, {cid: float(seq)})
-        await self._redis.expire(idx_key, self._ttl)
+        seq_key = f"{self._prefix}:seq:{thread_id}:{ns}"
+        seq = await self._redis.incr(seq_key)
+        async with self._redis.pipeline(transaction=True) as pipe:
+            pipe.set(cp_key, envelope, ex=self._ttl)
+            pipe.zadd(idx_key, {cid: float(seq)})
+            pipe.expire(idx_key, self._ttl)
+            pipe.expire(seq_key, self._ttl)
+            await pipe.execute()
         return {"configurable": {"thread_id": thread_id, "checkpoint_ns": ns, "checkpoint_id": cid}}
 
     async def aput_writes(
@@ -213,8 +217,16 @@ class RedisCheckpointer(BaseCheckpointSaver[str]):
             await self._redis.expire(wkey, self._ttl)
 
     async def adelete_thread(self, thread_id: str) -> None:
-        pattern = f"{self._prefix}:*:{thread_id}*"
-        keys = [k async for k in self._redis.scan_iter(match=pattern, count=200)]
+        """Delete only keys belonging to the exact thread_id (prevents t1 deleting t10)."""
+        patterns = (
+            f"{self._prefix}:cp:{thread_id}:*",
+            f"{self._prefix}:idx:{thread_id}:*",
+            f"{self._prefix}:wr:{thread_id}:*",
+            f"{self._prefix}:seq:{thread_id}:*",
+        )
+        keys: list[Any] = []
+        for pattern in patterns:
+            keys.extend([k async for k in self._redis.scan_iter(match=pattern, count=200)])
         if keys:
             await self._redis.delete(*keys)
 

@@ -12,14 +12,19 @@ from qdrant_client import AsyncQdrantClient, models
 
 from src.agentic.domain.citations import lexical_terms
 from src.agentic.domain.config import RAGConfig
+from src.agentic.infrastructure.observability.metrics import (
+    RAG_DENSE_RETRIEVAL_ERRORS_TOTAL,
+    RAG_RETRIEVAL_DEGRADED_TOTAL,
+)
 from src.agentic.ports.rag import ChunkRecord, RetrievedChunk
 
 _DENSE_NAME = "dense"
 _SPARSE_NAME = "lexical"
+_DEFAULT_AVG_DOC_TERMS = 128.0
 
 
-def _sparse_bm25_vector(text: str) -> models.SparseVector:
-    """Deterministic hashed sparse term vector for native Qdrant hybrid RRF."""
+def _sparse_bm25_vector(text: str, *, k1: float = 1.2, b: float = 0.75) -> models.SparseVector:
+    """Deterministic hashed sparse term vector with BM25 length normalization for Qdrant RRF."""
     terms = lexical_terms(text)
     if not terms:
         return models.SparseVector(indices=[], values=[])
@@ -28,8 +33,8 @@ def _sparse_bm25_vector(text: str) -> models.SparseVector:
         bucket = int.from_bytes(hashlib.blake2b(term.encode("utf-8"), digest_size=4).digest(), "big")
         counts[bucket] += 1
     indices = sorted(counts)
-    # Sublinear TF saturation (BM25-inspired).
-    values = [float(counts[i] / (counts[i] + 1.2)) for i in indices]
+    dl_norm = 1.0 - b + b * (len(terms) / _DEFAULT_AVG_DOC_TERMS)
+    values = [float((counts[i] * (k1 + 1.0)) / (counts[i] + k1 * dl_norm)) for i in indices]
     return models.SparseVector(indices=indices, values=values)
 
 
@@ -147,13 +152,18 @@ class QdrantHybridStore:
             prefetch.append(
                 models.Prefetch(query=sparse_q, using=_SPARSE_NAME, filter=flt, limit=top_k * 2)
             )
-        response = await self._client.query_points(
-            collection_name=self._collection,
-            prefetch=prefetch,
-            query=models.FusionQuery(fusion=models.Fusion.RRF),
-            limit=top_k,
-            with_payload=True,
-        )
+        try:
+            response = await self._client.query_points(
+                collection_name=self._collection,
+                prefetch=prefetch,
+                query=models.FusionQuery(fusion=models.Fusion.RRF),
+                limit=top_k,
+                with_payload=True,
+            )
+        except Exception:
+            RAG_DENSE_RETRIEVAL_ERRORS_TOTAL.inc()
+            RAG_RETRIEVAL_DEGRADED_TOTAL.labels(reason="qdrant_query_error").inc()
+            raise
         results: list[RetrievedChunk] = []
         for pt in response.points:
             score = float(pt.score)
@@ -180,8 +190,9 @@ class QdrantHybridStore:
                 models.FieldCondition(key="source", match=models.MatchValue(value=source_key)),
             ]
         )
+        counted = await self._client.count(collection_name=self._collection, count_filter=flt, exact=True)
         await self._client.delete(collection_name=self._collection, points_selector=flt)
-        return 1
+        return int(counted.count)
 
     async def delete_by_tenant(self, tenant_id: str, *, owner_id: str | None = None) -> int:
         await self.ensure_collection()
@@ -190,11 +201,10 @@ class QdrantHybridStore:
         ]
         if owner_id:
             must.append(models.FieldCondition(key="owner_id", match=models.MatchValue(value=owner_id)))
-        await self._client.delete(
-            collection_name=self._collection,
-            points_selector=models.Filter(must=must),
-        )
-        return 1
+        flt = models.Filter(must=must)
+        counted = await self._client.count(collection_name=self._collection, count_filter=flt, exact=True)
+        await self._client.delete(collection_name=self._collection, points_selector=flt)
+        return int(counted.count)
 
     async def aclose(self) -> None:
         await self._client.close()

@@ -1,4 +1,4 @@
-"""Single canonical A2A v0.3+ HTTP/SSE server (chat | rag | coding) with live streaming."""
+"""Single canonical A2A v0.3+ HTTP/SSE server (chat | rag | coding) with idempotency & backpressure."""
 
 from __future__ import annotations
 
@@ -18,9 +18,11 @@ from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from src.agentic.application.container import AppContainer, build_container
 from src.agentic.domain.config import load_settings
 from src.agentic.domain.context import ExecutionContext, Principal
-from src.agentic.domain.errors import AuthenticationError, DomainError
+from src.agentic.domain.errors import AuthenticationError, DomainError, ValidationDomainError
 from src.agentic.domain.models import AgentName
 from src.agentic.infrastructure.observability.metrics import REGISTRY
+
+_ALLOWED_METHODS = frozenset({"message/stream", "message/send"})
 
 
 def create_a2a_app(agent_name: AgentName, *, container: AppContainer | None = None) -> FastAPI:
@@ -29,6 +31,7 @@ def create_a2a_app(agent_name: AgentName, *, container: AppContainer | None = No
         if container is not None
         else build_container(load_settings(service_role="agent"), role="agent")
     )
+    concurrency_sem = asyncio.Semaphore(max(1, app_container.settings.protocols.a2a_max_concurrent_requests))
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
@@ -44,6 +47,7 @@ def create_a2a_app(agent_name: AgentName, *, container: AppContainer | None = No
 
     @app.exception_handler(DomainError)
     async def _on_domain_error(request: Request, exc: DomainError) -> JSONResponse:
+        del request
         return JSONResponse(status_code=exc.status_code, content=exc.to_problem(), media_type="application/problem+json")
 
     @app.get("/healthz")
@@ -81,7 +85,10 @@ def create_a2a_app(agent_name: AgentName, *, container: AppContainer | None = No
         idempotency_key: str = Header(default=""),
         x_approval_grant: str | None = Header(default=None),
     ) -> StreamingResponse:
-        # Verify Ed25519 envelope EXACTLY ONCE at the server boundary (fixes v1 4x verify!).
+        method = str(body.get("method", "message/stream")).strip()
+        if method not in _ALLOWED_METHODS:
+            raise ValidationDomainError(f"Unsupported A2A method: {method!r}")
+
         if app_container.settings.is_strict or x_a2a_identity:
             if app_container.a2a_verifier is None:
                 raise AuthenticationError("A2A verifier unavailable.")
@@ -97,6 +104,7 @@ def create_a2a_app(agent_name: AgentName, *, container: AppContainer | None = No
         message = params.get("message") or {}
         parts = message.get("parts") or []
         instruction = " ".join(str(p.get("text", "")) for p in parts if isinstance(p, dict)).strip()
+        eff_idem = idempotency_key.strip() or turn_id
         ctx = ExecutionContext(
             principal=Principal(subject=owner_id, tenant_id=tenant_id),
             request_id=str(body.get("id", "req")),
@@ -108,15 +116,32 @@ def create_a2a_app(agent_name: AgentName, *, container: AppContainer | None = No
 
         async def _sse() -> Any:
             assert app_container.agent_runner is not None
-            async for chunk in app_container.agent_runner.stream_step(
-                agent_name,
-                instruction,
-                context=ctx,
-                idempotency_key=idempotency_key or turn_id,
-                timeout_seconds=app_container.settings.protocols.a2a_call_timeout_seconds,
-            ):
-                yield f"data: {json.dumps({'kind': chunk.kind, 'text': chunk.text, 'metadata': chunk.metadata}, ensure_ascii=False)}\n\n"
-            yield "data: [DONE]\n\n"
+            async with concurrency_sem:
+                if app_container.a2a_task_store is not None and idempotency_key.strip():
+                    cached = await app_container.a2a_task_store.get_idempotent(
+                        tenant_id=tenant_id, owner_id=owner_id, idempotency_key=eff_idem
+                    )
+                    if cached is not None:
+                        yield f"data: {json.dumps({'kind': 'final', 'text': cached.get('text', ''), 'metadata': cached.get('metadata', {})}, ensure_ascii=False)}\n\n"
+                        yield "data: [DONE]\n\n"
+                        return
+
+                async for chunk in app_container.agent_runner.stream_step(
+                    agent_name,
+                    instruction,
+                    context=ctx,
+                    idempotency_key=eff_idem,
+                    timeout_seconds=app_container.settings.protocols.a2a_call_timeout_seconds,
+                ):
+                    if chunk.kind == "final" and app_container.a2a_task_store is not None and idempotency_key.strip():
+                        await app_container.a2a_task_store.save_idempotent(
+                            tenant_id=tenant_id,
+                            owner_id=owner_id,
+                            idempotency_key=eff_idem,
+                            payload={"text": chunk.text, "metadata": chunk.metadata},
+                        )
+                    yield f"data: {json.dumps({'kind': chunk.kind, 'text': chunk.text, 'metadata': chunk.metadata}, ensure_ascii=False)}\n\n"
+                yield "data: [DONE]\n\n"
 
         return StreamingResponse(_sse(), media_type="text/event-stream")
 

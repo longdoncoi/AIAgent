@@ -105,6 +105,11 @@ services:
       <<: *dev-env
       MCP_SERVER_MODULE: "src.agentic.entrypoints.mcp.code_exec_server"
       MCP_PORT: 9001
+      REDIS_URL: redis://redis:6379/0
+      REDIS_STATE_URL: redis://redis-state:6379/0
+    depends_on:
+      redis-state:
+        condition: service_healthy
     ports:
       - "127.0.0.1:9001:9001"
 
@@ -170,6 +175,9 @@ services:
       A2A_MODE: "inprocess"
       A2A_AGENT: "rag"
       AGENT_PORT: 9101
+      QDRANT_HOST: qdrant
+      REDIS_URL: redis://redis:6379/0
+      REDIS_STATE_URL: redis://redis-state:6379/0
       USE_REMOTE_MCP: "true"
       ALLOW_LOCAL_AGENT_FALLBACK: "false"
     ports:

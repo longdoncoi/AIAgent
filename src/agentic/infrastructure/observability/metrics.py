@@ -199,6 +199,11 @@ NOTIFICATION_DELIVERIES_TOTAL = Counter(
     labelnames=("channel", "status"),
     registry=REGISTRY,
 )
+NOTIFICATION_DLQ_DEPTH = Gauge(
+    "agent_notification_dlq_depth",
+    "Current depth of the outbound notification dead-letter queue",
+    registry=REGISTRY,
+)
 CIRCUIT_OPEN_GAUGE = Gauge(
     "agent_circuit_breaker_open",
     "Circuit breaker open state (1=open, 0=closed)",

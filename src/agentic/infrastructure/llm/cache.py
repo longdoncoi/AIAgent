@@ -11,7 +11,12 @@ from collections.abc import Sequence
 
 from redis.asyncio import Redis
 
-from src.agentic.infrastructure.observability.metrics import CACHE_OPERATIONS_TOTAL
+from src.agentic.infrastructure.observability.metrics import (
+    CACHE_OPERATIONS_TOTAL,
+    PROMPT_CACHE_HITS_TOTAL,
+    PROMPT_CACHE_MISSES_TOTAL,
+    PROMPT_CACHE_TIER_HITS_TOTAL,
+)
 
 
 def cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
@@ -83,6 +88,8 @@ class MultiTierPromptCache:
             if exp > now:
                 self._l1.move_to_end(key)
                 CACHE_OPERATIONS_TOTAL.labels(cache="prompt", tier="l1", outcome="hit").inc()
+                PROMPT_CACHE_HITS_TOTAL.inc()
+                PROMPT_CACHE_TIER_HITS_TOTAL.labels(tier="l1").inc()
                 return value
             self._l1.pop(key, None)
         if self._redis is not None:
@@ -91,8 +98,11 @@ class MultiTierPromptCache:
                 text = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
                 self._store_l1(key, text)
                 CACHE_OPERATIONS_TOTAL.labels(cache="prompt", tier="l2", outcome="hit").inc()
+                PROMPT_CACHE_HITS_TOTAL.inc()
+                PROMPT_CACHE_TIER_HITS_TOTAL.labels(tier="l2").inc()
                 return text
         CACHE_OPERATIONS_TOTAL.labels(cache="prompt", tier="all", outcome="miss").inc()
+        PROMPT_CACHE_MISSES_TOTAL.inc()
         return None
 
     async def set(self, key: str, value: str, *, temperature: float) -> None:
@@ -110,7 +120,7 @@ class MultiTierPromptCache:
 
 
 class SemanticCache:
-    """Tenant-isolated semantic response cache with per-domain similarity thresholds."""
+    """Tenant-, owner-, model-, and context-isolated semantic response cache."""
 
     def __init__(
         self,
@@ -126,18 +136,46 @@ class SemanticCache:
         self._enabled = enabled
         self._entries: dict[str, list[tuple[float, str, list[float], str]]] = {}
 
+    @staticmethod
+    def scope_key(
+        *,
+        tenant_id: str,
+        owner_id: str = "",
+        alias: str = "",
+        context_hash: str = "",
+    ) -> str:
+        raw = json.dumps(
+            {"tenant": tenant_id, "owner": owner_id, "alias": alias, "ctx": context_hash},
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
     def threshold_for(self, domain: str) -> float:
         return self._thresholds.get(domain.lower(), self._thresholds.get("general", 0.93))
 
     def lookup(
-        self, *, tenant_id: str, domain: str, query_embedding: Sequence[float]
+        self,
+        *,
+        tenant_id: str,
+        domain: str,
+        query_embedding: Sequence[float],
+        owner_id: str = "",
+        alias: str = "",
+        context_hash: str = "",
     ) -> str | None:
         if not self._enabled or not query_embedding:
             return None
         now = time.monotonic()
         threshold = self.threshold_for(domain)
-        bucket = [item for item in self._entries.get(tenant_id, ()) if item[0] > now]
-        self._entries[tenant_id] = bucket
+        key = self.scope_key(
+            tenant_id=tenant_id, owner_id=owner_id, alias=alias, context_hash=context_hash
+        )
+        bucket = [item for item in self._entries.get(key, ()) if item[0] > now]
+        if bucket:
+            self._entries[key] = bucket
+        else:
+            self._entries.pop(key, None)
         best_score = -1.0
         best_val: str | None = None
         for _exp, item_domain, vec, answer in bucket:
@@ -152,11 +190,22 @@ class SemanticCache:
         return best_val
 
     def store(
-        self, *, tenant_id: str, domain: str, query_embedding: Sequence[float], answer: str
+        self,
+        *,
+        tenant_id: str,
+        domain: str,
+        query_embedding: Sequence[float],
+        answer: str,
+        owner_id: str = "",
+        alias: str = "",
+        context_hash: str = "",
     ) -> None:
         if not self._enabled or not query_embedding or not answer:
             return
-        bucket = self._entries.setdefault(tenant_id, [])
+        key = self.scope_key(
+            tenant_id=tenant_id, owner_id=owner_id, alias=alias, context_hash=context_hash
+        )
+        bucket = self._entries.setdefault(key, [])
         bucket.append((time.monotonic() + self._ttl, domain.lower(), list(query_embedding), answer))
         if len(bucket) > self._max_entries:
             del bucket[: len(bucket) - self._max_entries]

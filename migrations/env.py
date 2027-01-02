@@ -22,7 +22,8 @@ pg_uri = (
 )
 if pg_uri.startswith("postgresql://"):
     pg_uri = pg_uri.replace("postgresql://", "postgresql+psycopg://", 1)
-config.set_main_option("sqlalchemy.url", pg_uri)
+# Escape '%' for configparser interpolation (e.g. URL-encoded DB passwords).
+config.set_main_option("sqlalchemy.url", pg_uri.replace("%", "%%"))
 
 target_metadata = None
 

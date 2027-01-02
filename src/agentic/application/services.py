@@ -16,6 +16,7 @@ from src.agentic.domain.models import (
     ApprovalDecision,
     ChatEvent,
     HITLState,
+    Plan,
     SafetyFlag,
 )
 from src.agentic.orchestration.hitl_sm import apply_decision
@@ -168,6 +169,9 @@ class ApprovalService:
         lock: DistributedLockProtocol | None = None,
         job_queue: JobQueueProtocol | None = None,
         notifier: NotificationEmitterProtocol | None = None,
+        transaction_ctx: Callable[[], Any] | None = None,
+        on_decision: Callable[[str], None] | None = None,
+        on_pending_delta: Callable[[int], None] | None = None,
     ) -> None:
         self._settings = settings
         self._threads = threads
@@ -178,6 +182,9 @@ class ApprovalService:
         self._lock = lock
         self._queue = job_queue
         self._notifier = notifier
+        self._transaction_ctx = transaction_ctx
+        self._on_decision = on_decision
+        self._on_pending_delta = on_pending_delta
 
     async def decide(
         self,
@@ -220,44 +227,91 @@ class ApprovalService:
                 strict=self._settings.is_strict,
                 grant_token=grant_token,
             )
-            await graph.aupdate_state(cfg, {"hitl": updated})
+            state_updates: dict[str, object] = {"hitl": updated}
+            plan_obj = values.get("plan")
+            if isinstance(plan_obj, Plan) and hitl.step_id:
+                new_steps = [
+                    s.model_copy(
+                        update={
+                            "status": "pending" if updated.phase == "approved" else "failed",
+                            **({"error": "Rejected by human reviewer."} if updated.phase == "rejected" else {}),
+                        }
+                    )
+                    if s.id == hitl.step_id and s.status == "waiting_approval"
+                    else s
+                    for s in plan_obj.steps
+                ]
+                state_updates["plan"] = Plan(goal=plan_obj.goal, steps=new_steps)
+            await graph.aupdate_state(cfg, state_updates, as_node="hitl_gate")
 
-            # Enqueue via outbox + queue BEFORE emitting audit event (fixes v1 ordering bug!).
+            # Enqueue outbox + chained audit inside a single DB transaction when available.
             job = JobEnvelope(
                 job_id=uuid.uuid4().hex,
                 job_type="hitl_resume",
                 tenant_id=context.tenant_id,
                 owner_id=thread.owner_id,
                 thread_id=thread.thread_id,
-                payload={"approval_id": approval_id, "decision": decision.decision},
-            )
-            event_id = await self._outbox.enqueue(
-                "hitl_resume",
-                {
-                    "job_id": job.job_id,
-                    "tenant_id": job.tenant_id,
-                    "owner_id": job.owner_id,
-                    "thread_id": job.thread_id,
+                payload={
                     "approval_id": approval_id,
                     "decision": decision.decision,
+                    "turn_id": hitl.turn_id or context.turn_id,
+                    "grant_token": grant_token or "",
+                    "step_id": hitl.step_id or "",
+                    "modified_input": decision.modified_input or "",
+                    "comment": decision.comment,
                 },
             )
-            if self._queue is not None:
-                await self._queue.enqueue(job)
-                await self._outbox.mark_published(event_id)
+            outbox_payload: dict[str, object] = {
+                "job_id": job.job_id,
+                "tenant_id": job.tenant_id,
+                "owner_id": job.owner_id,
+                "thread_id": job.thread_id,
+                "approval_id": approval_id,
+                "decision": decision.decision,
+                "turn_id": hitl.turn_id or context.turn_id,
+                "grant_token": grant_token or "",
+                "step_id": hitl.step_id or "",
+            }
+            audit_payload: dict[str, object] = {
+                "thread_id": thread_id,
+                "approval_id": approval_id,
+                "job_id": job.job_id,
+                "step_id": hitl.step_id,
+            }
 
-            audit_hash = await self._audit.record(
-                tenant_id=context.tenant_id,
-                actor_id=context.owner_id,
-                event_type=f"hitl_{decision.decision}",
-                payload={
-                    "thread_id": thread_id,
-                    "approval_id": approval_id,
-                    "job_id": job.job_id,
-                    "step_id": hitl.step_id,
-                },
-                request_id=context.request_id,
-            )
+            if self._transaction_ctx is not None:
+                async with self._transaction_ctx() as conn:
+                    event_id = await self._outbox.enqueue("hitl_resume", outbox_payload, conn=conn)  # type: ignore[call-arg]
+                    audit_hash = await self._audit.record(
+                        tenant_id=context.tenant_id,
+                        actor_id=context.owner_id,
+                        event_type=f"hitl_{decision.decision}",
+                        payload=audit_payload,
+                        request_id=context.request_id,
+                        conn=conn,  # type: ignore[call-arg]
+                    )
+            else:
+                event_id = await self._outbox.enqueue("hitl_resume", outbox_payload)
+                audit_hash = await self._audit.record(
+                    tenant_id=context.tenant_id,
+                    actor_id=context.owner_id,
+                    event_type=f"hitl_{decision.decision}",
+                    payload=audit_payload,
+                    request_id=context.request_id,
+                )
+
+            # Publish to Redis Streams AFTER durable commit (outbox relay recovers on failure).
+            if self._queue is not None:
+                try:
+                    await self._queue.enqueue(job)
+                    await self._outbox.mark_published(event_id)
+                except Exception as exc:
+                    await self._outbox.mark_failed(event_id, str(exc))
+
+            if self._on_decision is not None:
+                self._on_decision(decision.decision)
+            if self._on_pending_delta is not None:
+                self._on_pending_delta(-1)
             if self._notifier is not None:
                 await self._notifier.emit(
                     NotificationEvent(
@@ -381,12 +435,65 @@ class ChatService:
         audit: AuditLogProtocol,
         graph_getter: Callable[[], Any],
         lock: DistributedLockProtocol | None = None,
+        on_hitl_pending: Callable[[int], None] | None = None,
     ) -> None:
         self._settings = settings
         self._threads = threads
         self._audit = audit
         self._graph_getter = graph_getter
         self._lock = lock
+        self._on_hitl_pending = on_hitl_pending
+
+    async def _run_graph_events(
+        self,
+        *,
+        thread_id: str,
+        checkpoint_key: str,
+        query: str,
+        context: ExecutionContext,
+    ) -> AsyncIterator[ChatEvent]:
+        graph = self._graph_getter()
+        state_in = reset_turn_state(query, turn_id=context.turn_id)
+        cfg = {
+            "configurable": {"thread_id": checkpoint_key},
+            "recursion_limit": self._settings.safety.graph_recursion_limit,
+        }
+        with bind_execution_context(context):
+            async for event in graph.astream_events(state_in, config=cfg, version="v2"):
+                kind = event.get("event")
+                name = str(event.get("name", ""))
+                if kind == "on_chain_end" and name == "planner":
+                    plan = event.get("data", {}).get("output", {}).get("plan")
+                    if plan is not None:
+                        yield ChatEvent(event="plan", data=plan.model_dump())
+                elif kind == "on_chain_start" and name == "dispatch":
+                    yield ChatEvent(event="step_progress", data={"stage": "dispatch"})
+                elif kind == "on_chain_end" and name == "hitl_gate":
+                    hitl = event.get("data", {}).get("output", {}).get("hitl")
+                    if hitl is not None and hitl.phase == "pending":
+                        if self._on_hitl_pending is not None:
+                            self._on_hitl_pending(1)
+                        yield ChatEvent(event="hitl_required", data=hitl.model_dump(mode="json"))
+                        return
+                elif kind == "on_chat_model_stream":
+                    chunk = event.get("data", {}).get("chunk")
+                    piece = getattr(chunk, "content", "") if chunk is not None else ""
+                    if isinstance(piece, str) and piece:
+                        yield ChatEvent(event="token", data={"text": piece})
+                elif kind == "on_chain_end" and name == "finalize":
+                    out = event.get("data", {}).get("output", {})
+                    final_answer = str(out.get("final_answer", ""))
+                    await self._audit.record(
+                        tenant_id=context.tenant_id,
+                        actor_id=context.owner_id,
+                        event_type="chat_completed",
+                        payload={"thread_id": thread_id, "turn_id": context.turn_id},
+                        request_id=context.request_id,
+                    )
+                    yield ChatEvent(
+                        event="final",
+                        data={"answer": final_answer, "review_required": bool(out.get("review_required", False))},
+                    )
 
     async def stream_turn(
         self,
@@ -406,43 +513,22 @@ class ChatService:
         for flag in safety_flags or ():
             yield ChatEvent(event="safety_flag", data=flag.model_dump())
 
-        graph = self._graph_getter()
-        state_in = reset_turn_state(query, turn_id=context.turn_id)
-        cfg = {
-            "configurable": {"thread_id": thread.checkpoint_key},
-            "recursion_limit": self._settings.safety.graph_recursion_limit,
-        }
-        with bind_execution_context(context):
-            async for event in graph.astream_events(state_in, config=cfg, version="v2"):
-                kind = event.get("event")
-                name = str(event.get("name", ""))
-                if kind == "on_chain_end" and name == "planner":
-                    plan = event.get("data", {}).get("output", {}).get("plan")
-                    if plan is not None:
-                        yield ChatEvent(event="plan", data=plan.model_dump())
-                elif kind == "on_chain_start" and name == "dispatch":
-                    yield ChatEvent(event="step_progress", data={"stage": "dispatch"})
-                elif kind == "on_chain_end" and name == "hitl_gate":
-                    hitl = event.get("data", {}).get("output", {}).get("hitl")
-                    if hitl is not None and hitl.phase == "pending":
-                        yield ChatEvent(event="hitl_required", data=hitl.model_dump(mode="json"))
-                        return
-                elif kind == "on_chat_model_stream":
-                    chunk = event.get("data", {}).get("chunk")
-                    piece = getattr(chunk, "content", "") if chunk is not None else ""
-                    if isinstance(piece, str) and piece:
-                        yield ChatEvent(event="token", data={"text": piece})
-                elif kind == "on_chain_end" and name == "finalize":
-                    out = event.get("data", {}).get("output", {})
-                    final_answer = str(out.get("final_answer", ""))
-                    await self._audit.record(
-                        tenant_id=context.tenant_id,
-                        actor_id=context.owner_id,
-                        event_type="chat_completed",
-                        payload={"thread_id": thread.thread_id, "turn_id": context.turn_id},
-                        request_id=context.request_id,
-                    )
-                    yield ChatEvent(
-                        event="final",
-                        data={"answer": final_answer, "review_required": bool(out.get("review_required", False))},
-                    )
+        if self._lock is not None:
+            lease_ttl = self._settings.redis.thread_lease_ttl_seconds
+            async with self._lock.hold(f"thread:{thread.checkpoint_key}", ttl_seconds=lease_ttl):
+                async for ev in self._run_graph_events(
+                    thread_id=thread.thread_id,
+                    checkpoint_key=thread.checkpoint_key,
+                    query=query,
+                    context=context,
+                ):
+                    yield ev
+            return
+
+        async for ev in self._run_graph_events(
+            thread_id=thread.thread_id,
+            checkpoint_key=thread.checkpoint_key,
+            query=query,
+            context=context,
+        ):
+            yield ev

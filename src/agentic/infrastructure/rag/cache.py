@@ -9,7 +9,12 @@ from collections.abc import Callable, Sequence
 
 from redis.asyncio import Redis
 
-from src.agentic.infrastructure.observability.metrics import CACHE_OPERATIONS_TOTAL
+from src.agentic.infrastructure.observability.metrics import (
+    CACHE_OPERATIONS_TOTAL,
+    RAG_CACHE_HITS_TOTAL,
+    RAG_CACHE_MISSES_TOTAL,
+    RAG_CACHE_TIER_HITS_TOTAL,
+)
 from src.agentic.ports.rag import RetrievedChunk
 
 
@@ -53,6 +58,8 @@ class RAGRetrievalCache:
             if exp > now and cached_gen == gen:
                 self._l1.move_to_end(key)
                 CACHE_OPERATIONS_TOTAL.labels(cache="rag", tier="l1", outcome="hit").inc()
+                RAG_CACHE_HITS_TOTAL.inc()
+                RAG_CACHE_TIER_HITS_TOTAL.labels(tier="l1").inc()
                 return chunks
             self._l1.pop(key, None)
         if self._cache_redis is not None:
@@ -62,8 +69,11 @@ class RAGRetrievalCache:
                 chunks = [RetrievedChunk(**entry) for entry in data]
                 self._store_l1(key, gen, chunks)
                 CACHE_OPERATIONS_TOTAL.labels(cache="rag", tier="l2", outcome="hit").inc()
+                RAG_CACHE_HITS_TOTAL.inc()
+                RAG_CACHE_TIER_HITS_TOTAL.labels(tier="l2").inc()
                 return chunks
         CACHE_OPERATIONS_TOTAL.labels(cache="rag", tier="all", outcome="miss").inc()
+        RAG_CACHE_MISSES_TOTAL.inc()
         return None
 
     async def set(self, key: str, *, tenant_id: str, chunks: Sequence[RetrievedChunk]) -> None:
